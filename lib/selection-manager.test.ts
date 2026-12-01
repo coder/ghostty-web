@@ -488,6 +488,32 @@ describe('SelectionManager', () => {
 
       term.dispose();
     });
+
+    test('selectAll selects scrollback plus screen, not scrollback-head rows', async () => {
+      if (!container) return;
+
+      const term = await createIsolatedTerminal({ cols: 80, rows: 24, scrollback: 1000 });
+      term.open(container);
+
+      // 50 lines → 26 lines of scrollback over a 24-row viewport.
+      for (let i = 0; i < 50; i++) {
+        term.write(`SB${i.toString().padStart(3, '0')}\r\n`);
+      }
+      expect(term.wasmTerm!.getScrollbackLength()).toBeGreaterThan(0);
+
+      const selMgr = (term as any).selectionManager;
+      selMgr.selectAll();
+      const text = selMgr.getSelection();
+
+      // Whole buffer: oldest scrollback line through the last screen row —
+      // previously this returned rows [viewportY, viewportY+rows) which at
+      // the live bottom is the scrollback head, not the visible content.
+      expect(text).toContain('SB000');
+      expect(text).toContain('SB049');
+      expect(selMgr.hasSelection()).toBe(true);
+
+      term.dispose();
+    });
   });
 
   describe('select() API', () => {
@@ -504,6 +530,27 @@ describe('SelectionManager', () => {
 
       expect(selMgr.hasSelection()).toBe(true);
       expect(selMgr.getSelection()).toBe('Hello');
+
+      term.dispose();
+    });
+
+    test('select() anchors on the viewport, not scrollback-head rows', async () => {
+      if (!container) return;
+
+      const term = await createIsolatedTerminal({ cols: 80, rows: 24, scrollback: 1000 });
+      term.open(container);
+
+      for (let i = 0; i < 50; i++) {
+        term.write(`SB${i.toString().padStart(3, '0')}\r\n`);
+      }
+      expect(term.wasmTerm!.getScrollbackLength()).toBeGreaterThan(0);
+
+      const selMgr = (term as any).selectionManager;
+      // The trailing newline parks the cursor on line 51, so viewport row
+      // 0 is 'SB027' — the buggy absoluteRow = viewportY + row read
+      // scrollback row 0 ('SB000').
+      selMgr.select(0, 0, 5);
+      expect(selMgr.getSelection()).toBe('SB027');
 
       term.dispose();
     });

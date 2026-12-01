@@ -260,9 +260,15 @@ export class SelectionManager {
    */
   selectAll(): void {
     const dims = this.wasmTerm.getDimensions();
-    const viewportY = this.getViewportY();
-    this.selectionStart = { col: 0, absoluteRow: viewportY };
-    this.selectionEnd = { col: dims.cols - 1, absoluteRow: viewportY + dims.rows - 1 };
+    // The whole buffer — scrollback plus screen — not just the visible
+    // viewport. getViewportY() is a distance scrolled back, so the old
+    // [viewportY, viewportY+rows) range landed on scrollback-head rows
+    // whenever scrollback existed.
+    this.selectionStart = { col: 0, absoluteRow: 0 };
+    this.selectionEnd = {
+      col: dims.cols - 1,
+      absoluteRow: this.wasmTerm.getScrollbackLength() + dims.rows - 1,
+    };
     this.requestRender();
     this.selectionChangedEmitter.fire();
   }
@@ -290,10 +296,12 @@ export class SelectionManager {
     // Clamp end row
     endRow = Math.min(endRow, dims.rows - 1);
 
-    // Convert viewport rows to absolute rows
-    const viewportY = this.getViewportY();
-    this.selectionStart = { col: column, absoluteRow: viewportY + row };
-    this.selectionEnd = { col: endCol, absoluteRow: viewportY + endRow };
+    // Convert viewport rows to absolute rows — through the same mapping
+    // selectLines uses, not getViewportY()+row: getViewportY() is the
+    // distance scrolled back, so raw addition anchored on scrollback-head
+    // rows whenever scrollback existed.
+    this.selectionStart = { col: column, absoluteRow: this.viewportRowToAbsolute(row) };
+    this.selectionEnd = { col: endCol, absoluteRow: this.viewportRowToAbsolute(endRow) };
     this.requestRender();
     this.selectionChangedEmitter.fire();
   }
