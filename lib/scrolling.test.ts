@@ -136,6 +136,41 @@ describe('Terminal Scrolling', () => {
       expect(dataSent.length).toBeCloseTo(3, 1); // ~3 arrows per click
     });
 
+    test('should send SS3 arrows when application cursor keys mode is set', async () => {
+      // DECSET 1 (DECCKM): application cursor keys
+      terminal.write('\x1B[?1h');
+
+      const dataSent: string[] = [];
+      terminal.onData((data) => dataSent.push(data));
+
+      container.dispatchEvent(
+        new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true })
+      );
+      expect(dataSent.length).toBeGreaterThan(0);
+      expect(dataSent.every((data) => data === '\x1BOA')).toBe(true);
+
+      dataSent.length = 0;
+      container.dispatchEvent(
+        new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true })
+      );
+      expect(dataSent.length).toBeGreaterThan(0);
+      expect(dataSent.every((data) => data === '\x1BOB')).toBe(true);
+    });
+
+    test('should return to CSI arrows when application cursor keys mode is reset', async () => {
+      terminal.write('\x1B[?1h');
+      terminal.write('\x1B[?1l');
+
+      const dataSent: string[] = [];
+      terminal.onData((data) => dataSent.push(data));
+
+      container.dispatchEvent(
+        new WheelEvent('wheel', { deltaY: -100, bubbles: true, cancelable: true })
+      );
+      expect(dataSent.length).toBeGreaterThan(0);
+      expect(dataSent.every((data) => data === '\x1B[A')).toBe(true);
+    });
+
     test('should not scroll viewport in alternate screen', async () => {
       const initialViewportY = terminal.viewportY;
 
