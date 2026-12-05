@@ -1574,12 +1574,14 @@ export class Terminal implements ITerminalCore {
       const direction = e.deltaY > 0 ? 'down' : 'up';
       const count = Math.min(Math.abs(Math.round(e.deltaY / 33)), 5); // Cap at 5
 
+      // Honor application cursor keys mode (DECCKM, DECSET 1): the synthesized
+      // arrows must match what a real arrow key press would send, i.e. SS3
+      // (ESC O A/B) when the mode is set and CSI (ESC [ A/B) otherwise.
+      const prefix = this.wasmTerm?.getMode(1, false) ? '\x1BO' : '\x1B[';
+      const sequence = prefix + (direction === 'up' ? 'A' : 'B');
+
       for (let i = 0; i < count; i++) {
-        if (direction === 'up') {
-          this.dataEmitter.fire('\x1B[A'); // Up arrow
-        } else {
-          this.dataEmitter.fire('\x1B[B'); // Down arrow
-        }
+        this.dataEmitter.fire(sequence);
       }
     } else {
       // Normal screen: scroll viewport through history with smooth scrolling
