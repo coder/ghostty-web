@@ -5,12 +5,25 @@
 import type { Ghostty } from './ghostty';
 
 export interface ITerminalOptions {
+  /**
+   * Restore native state when opening. Use trusted bytes from snapshot() on
+   * the same libghostty-vt version; keep them unchanged until open() returns.
+   * Omitted dimensions keep their saved values. Construction only.
+   */
+  snapshot?: Uint8Array;
   cols?: number; // Default: 80
   rows?: number; // Default: 24
   cursorBlink?: boolean; // Default: false
   cursorStyle?: 'block' | 'underline' | 'bar';
   theme?: ITheme;
-  scrollback?: number; // Default: 10000
+  /**
+   * Native scrollback budget in physical lines (default 10000).
+   * Positive values are approximate: Ghostty allocates/prunes whole pages, so
+   * retained history varies with page capacity, width and content. Zero disables
+   * history. Infinity removes the limit. Changes apply immediately and may
+   * discard history, including when the alternate screen is active.
+   */
+  scrollback?: number;
   fontSize?: number; // Default: 15
   fontFamily?: string; // Default: 'monospace'
   allowTransparency?: boolean;
@@ -18,9 +31,12 @@ export interface ITerminalOptions {
   // Phase 1 additions
   convertEol?: boolean; // Convert \n to \r\n (default: false)
   disableStdin?: boolean; // Disable keyboard input (default: false)
+  /** Opt in to ConPTY key records when DEC mode 9001 is set. Kitty takes precedence. Default: false. */
+  win32InputMode?: boolean;
 
   // Scrolling options
-  smoothScrollDuration?: number; // Duration in ms for smooth scroll animation (default: 100, 0 = instant)
+  /** @deprecated Logical scrolling now follows Ghostty immediately. Retained for source compatibility; no easing is applied. */
+  smoothScrollDuration?: number;
 
   // Internal: Ghostty WASM instance (optional, for test isolation)
   // If not provided, uses the module-level instance from init()

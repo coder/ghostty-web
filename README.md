@@ -6,7 +6,7 @@
 
 - Migrate from xterm by changing your import: `@xterm/xterm` → `ghostty-web`
 - WASM-compiled parser from Ghostty—the same code that runs the native app
-- Zero runtime dependencies, ~400KB WASM bundle
+- Zero runtime dependencies, ~855 KiB uncompressed upstream WASM bundle
 
 Originally created for [Mux](https://github.com/coder/mux) (a desktop app for isolated, parallel agentic development), but designed to be used anywhere.
 
@@ -62,6 +62,10 @@ const term = new Terminal({
 
 term.open(document.getElementById('terminal'));
 term.onData((data) => websocket.send(data));
+term.onBinary((data) => {
+  // Raw bytes (e.g. classic X10 mouse reports); send a binary WebSocket frame.
+  websocket.send(Uint8Array.from(data, (char) => char.charCodeAt(0)));
+});
 websocket.onmessage = (e) => term.write(e.data);
 ```
 
@@ -69,18 +73,12 @@ For a comprehensive client <-> server example, refer to the [demo](./demo/index.
 
 ## Development
 
-ghostty-web builds from Ghostty's source with a [patch](./patches/ghostty-wasm-api.patch) to expose additional
-functionality.
-
-> Requires Zig and Bun.
+Bun downloads and verifies the official [libghostty-vt](https://github.com/ghostty-org/ghostty) WASM release pinned in [`ghostty-build.json`](./ghostty-build.json).
 
 ```bash
+bun install --frozen-lockfile
 bun run build
 ```
-
-Mitchell Hashimoto (author of Ghostty) has [been working](https://mitchellh.com/writing/libghostty-is-coming) on `libghostty` which makes this all possible. The patches are very minimal thanks to the work the Ghostty team has done, and we expect them to get smaller.
-
-This library will eventually consume a native Ghostty WASM distribution once available, and will continue to provide an xterm.js compatible API.
 
 At Coder we're big fans of Ghostty, so kudos to that team for all the amazing work.
 

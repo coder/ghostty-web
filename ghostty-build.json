@@ -1,0 +1,5 @@
+{
+  "version": "1.1.0",
+  "wasmSha256": "88a0576be140e0e2202b8308973f72dc4a218a0802f3223593fadcb816a2101b",
+  "maxWasmBytes": 1048576
+}

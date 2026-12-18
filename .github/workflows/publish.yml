@@ -54,7 +54,6 @@ jobs:
         with:
           ref: ${{ steps.tag.outputs.tag }}
           fetch-depth: 0
-          submodules: recursive
 
       - name: Validate tag and source versions
         env:
@@ -84,12 +83,6 @@ jobs:
         with:
           bun-version: 1.4.4
 
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
-        with:
-          version: 0.15.2
-          cache: 'false'
-
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
@@ -102,6 +95,9 @@ jobs:
       - name: Check types
         run: bun run typecheck
 
+      - name: Fetch manifest-pinned WASM before tests
+        run: bun run build:wasm
+
       - name: Run tests
         run: bun test
 
@@ -112,8 +108,8 @@ jobs:
         run: |
           SIZE=$(stat -c%s ghostty-vt.wasm)
           echo "WASM size: $SIZE bytes"
-          if [ "$SIZE" -gt 524288 ]; then
-            echo "❌ Error: WASM exceeds 512 KiB limit"
+          if [ "$SIZE" -gt 1048576 ]; then
+            echo "❌ Error: native libghostty-vt WASM exceeds the reviewed 1 MiB limit"
             exit 1
           fi
 
@@ -187,7 +183,6 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
-          submodules: recursive
 
       - name: Skip release commits
         id: release-commit
@@ -209,13 +204,6 @@ jobs:
         uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1.2.2
         with:
           bun-version: 1.4.4
-
-      - name: Setup Zig
-        if: steps.release-commit.outputs.skip != 'true'
-        uses: ./.github/actions/setup-zig
-        with:
-          version: 0.15.2
-          cache: 'false'
 
       - name: Install dependencies
         if: steps.release-commit.outputs.skip != 'true'

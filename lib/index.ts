@@ -70,6 +70,9 @@ export type {
   IUnicodeVersionProvider,
 } from './interfaces';
 
+export type { ProgramStatus, ProgressReport, WindowResizeRequest } from './vt/reports';
+export type { VTBoundary, VTWriteResult } from './vt/stream';
+
 // Ghostty WASM components (for advanced usage)
 export {
   Ghostty,
@@ -93,6 +96,7 @@ export type { SelectionCoordinates } from './selection-manager';
 // Addons
 export { FitAddon } from './addons/fit';
 export type { ITerminalDimensions } from './addons/fit';
+export { SearchAddon, type ISearchResult } from './addons/search';
 
 // Link providers
 export { OSC8LinkProvider } from './providers/osc8-link-provider';

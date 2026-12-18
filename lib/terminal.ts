@@ -15,11 +15,13 @@
  * ```
  */
 
+import { SurfaceScrollbar } from './apprt/scrollbar';
+import { BrowserSurface } from './apprt/surface';
 import { BufferNamespace } from './buffer';
 import { EventEmitter } from './event-emitter';
 import type { Ghostty, GhosttyCell, GhosttyTerminal, GhosttyTerminalConfig } from './ghostty';
 import { getGhostty } from './index';
-import { InputHandler, type MouseTrackingConfig } from './input-handler';
+import { InputHandler, type MouseTrackingConfig, shiftBypassesMouse } from './input-handler';
 import type {
   IBufferNamespace,
   IBufferRange,
@@ -34,9 +36,14 @@ import type {
 import { LinkDetector } from './link-detector';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
-import { CanvasRenderer } from './renderer';
+import { CanvasRenderer, DEFAULT_THEME } from './renderer';
+import { RendererThread } from './renderer/thread';
 import { SelectionManager } from './selection-manager';
+import { Surface } from './surface';
+import { Termio } from './termio/termio';
 import type { ILink, ILinkProvider } from './types';
+import type { ProgramStatus, ProgressReport, WindowResizeRequest } from './vt/reports';
+import type { VTBoundary, VTWriteResult } from './vt/stream';
 
 // ============================================================================
 // Terminal Class
@@ -60,7 +67,9 @@ export class Terminal implements ITerminalCore {
   };
 
   // Options (public for xterm.js compatibility)
-  public readonly options!: Required<ITerminalOptions>;
+  public readonly options!: Required<Omit<ITerminalOptions, 'snapshot'>>;
+  // Preserve explicit overrides separately from defaults until open().
+  private snapshotOptions?: ITerminalOptions;
 
   // Components (created on open())
   private ghostty?: Ghostty;
@@ -69,30 +78,67 @@ export class Terminal implements ITerminalCore {
   private inputHandler?: InputHandler;
   private selectionManager?: SelectionManager;
   private canvas?: HTMLCanvasElement;
+  private surface?: Surface;
+  private termio?: Termio;
+  private rendererThread?: RendererThread;
+  private visible = true;
+  private redrawAll = false;
+  private writeCallbacks = new Set<number>();
+  private browserSurface?: BrowserSurface;
+  private scrollbar?: SurfaceScrollbar;
 
   // Link detection system
   private linkDetector?: LinkDetector;
   private currentHoveredLink?: ILink;
   private mouseMoveThrottleTimeout?: number;
   private pendingMouseMove?: MouseEvent;
+  private hoverGeneration = 0;
+  private linkPress?: { revision: number; top: number } | null;
 
   // Event emitters
   private dataEmitter = new EventEmitter<string>();
+  private binaryEmitter = new EventEmitter<string>();
   private resizeEmitter = new EventEmitter<{ cols: number; rows: number }>();
   private bellEmitter = new EventEmitter<void>();
   private selectionChangeEmitter = new EventEmitter<void>();
   private keyEmitter = new EventEmitter<IKeyEvent>();
+  private programStatusEmitter = new EventEmitter<ProgramStatus>();
+  private progressEmitter = new EventEmitter<ProgressReport>();
+  private resizeRequestEmitter = new EventEmitter<WindowResizeRequest>();
   private titleChangeEmitter = new EventEmitter<string>();
   private scrollEmitter = new EventEmitter<number>();
   private renderEmitter = new EventEmitter<{ start: number; end: number }>();
   private cursorMoveEmitter = new EventEmitter<void>();
   // Public event accessors (xterm.js compatibility)
   public readonly onData: IEvent<string> = this.dataEmitter.event;
+  /**
+   * Non-UTF-8 native mouse input, using xterm's binary-string convention.
+   * Each character is one byte (0..255): use Uint8Array.from(data, c => c.charCodeAt(0))
+   * for WebSocket input, or Buffer.from(data, 'latin1') for a Node PTY. Never UTF-8
+   * encode this channel. Ordinary input remains onData; without a subscriber,
+   * unsafe raw reports continue to be withheld for string-only consumers.
+   */
+  public readonly onBinary: IEvent<string> = this.binaryEmitter.event;
   public readonly onResize: IEvent<{ cols: number; rows: number }> = this.resizeEmitter.event;
   public readonly onBell: IEvent<void> = this.bellEmitter.event;
   public readonly onSelectionChange: IEvent<void> = this.selectionChangeEmitter.event;
   public readonly onKey: IEvent<IKeyEvent> = this.keyEmitter.event;
   public readonly onTitleChange: IEvent<string> = this.titleChangeEmitter.event;
+  /** OSC 7501 reports. Ghostty answers capability queries only while subscribed. */
+  public readonly onProgramStatus: IEvent<ProgramStatus> = (listener) => {
+    if (!this.programStatusEmitter.hasListeners) this.wasmTerm?.setProgramStatusEnabled(true);
+    const subscription = this.programStatusEmitter.event(listener);
+    return {
+      dispose: () => {
+        subscription.dispose();
+        if (!this.programStatusEmitter.hasListeners) this.wasmTerm?.setProgramStatusEnabled(false);
+      },
+    };
+  };
+  /** OSC 9;4 progress from the running application. */
+  public readonly onProgress: IEvent<ProgressReport> = this.progressEmitter.event;
+  /** CSI 8;rows;cols t requests are advisory. Only the host decides whether to resize. */
+  public readonly onResizeRequest: IEvent<WindowResizeRequest> = this.resizeRequestEmitter.event;
   public readonly onScroll: IEvent<number> = this.scrollEmitter.event;
   public readonly onRender: IEvent<{ start: number; end: number }> = this.renderEmitter.event;
   public readonly onCursorMove: IEvent<void> = this.cursorMoveEmitter.event;
@@ -100,8 +146,6 @@ export class Terminal implements ITerminalCore {
   // Lifecycle state
   private isOpen = false;
   private isDisposed = false;
-  private animationFrameId?: number;
-  private writeQueue: Uint8Array[] = [];
   private awaitingEcho = false;
 
   // Addons
@@ -113,30 +157,26 @@ export class Terminal implements ITerminalCore {
   // Phase 1: Title tracking
   private currentTitle: string = '';
 
-  // Phase 2: Viewport and scrolling state
-  public viewportY: number = 0; // Top line of viewport in scrollback buffer (0 = at bottom, can be fractional during smooth scroll)
-  private targetViewportY: number = 0; // Target viewport position for smooth scrolling
-  private scrollAnimationStartTime?: number;
-  private scrollAnimationStartY?: number;
-  private scrollAnimationFrame?: number;
+  private resizeDepth = 0;
+  private resizeGeneration = 0;
   private customWheelEventHandler?: (event: WheelEvent) => boolean;
-  private lastCursorY: number = 0; // Track cursor position for onCursorMove
+  private lastCursorY = 0;
 
-  // Scrollbar interaction state
-  private isDraggingScrollbar: boolean = false;
-  private scrollbarDragStart: number | null = null;
-  private scrollbarDragStartViewportY: number = 0;
-
-  // Scrollbar visibility/auto-hide state
-  private scrollbarVisible: boolean = false;
-  private scrollbarOpacity: number = 0;
-  private scrollbarHideTimeout?: number;
-  private readonly SCROLLBAR_HIDE_DELAY_MS = 1500; // Hide after 1.5 seconds
-  private readonly SCROLLBAR_FADE_DURATION_MS = 200; // 200ms fade animation
+  /** Compatibility offset from bottom; native position is owned by PageList. */
+  get viewportY(): number {
+    return this.surface?.offset ?? 0;
+  }
+  set viewportY(value: number) {
+    this.surface?.setOffset(value, false);
+  }
+  private get isDraggingScrollbar(): boolean {
+    return this.scrollbar?.isDragging ?? false;
+  }
 
   constructor(options: ITerminalOptions = {}) {
     // Use provided Ghostty instance (for test isolation) or get module-level instance
     this.ghostty = options.ghostty ?? getGhostty();
+    if (options.snapshot !== undefined) this.snapshotOptions = { ...options };
 
     // Create base options object with all defaults (excluding ghostty)
     const baseOptions = {
@@ -151,13 +191,20 @@ export class Terminal implements ITerminalCore {
       allowTransparency: options.allowTransparency ?? false,
       convertEol: options.convertEol ?? false,
       disableStdin: options.disableStdin ?? false,
-      smoothScrollDuration: options.smoothScrollDuration ?? 100, // Default: 100ms smooth scroll
+      win32InputMode: options.win32InputMode ?? false,
+      smoothScrollDuration: options.smoothScrollDuration ?? 0, // Deprecated: native-parity scrolling is immediate
     };
 
     // Wrap in Proxy to intercept runtime changes (xterm.js compatibility)
     (this.options as any) = new Proxy(baseOptions, {
       set: (target: any, prop: string, value: any) => {
         const oldValue = target[prop];
+        if (prop === 'scrollback') {
+          // Validate and apply before publishing the option. Scroll callbacks below
+          // must see both the new budget and any resulting history pruning.
+          if (this.isOpen && value !== oldValue) this.wasmTerm!.setScrollbackLimit(value);
+          if (this.snapshotOptions) this.snapshotOptions.scrollback = value;
+        }
         target[prop] = value;
 
         // Apply runtime changes if terminal is open
@@ -189,8 +236,15 @@ export class Terminal implements ITerminalCore {
 
     switch (key) {
       case 'disableStdin':
-        // Input handler already checks this.options.disableStdin dynamically
+      case 'win32InputMode':
+        // Input handler checks these options dynamically
         // No action needed
+        break;
+
+      case 'scrollback':
+        this.linkDetector?.invalidateCache();
+        this.rendererThread?.wakeup();
+        this.surface?.sync();
         break;
 
       case 'cursorBlink':
@@ -198,13 +252,13 @@ export class Terminal implements ITerminalCore {
         if (this.renderer) {
           this.renderer.setCursorStyle(this.options.cursorStyle);
           this.renderer.setCursorBlink(this.options.cursorBlink);
+          this.wasmTerm?.setDefaultCursorStyle(this.options.cursorStyle, this.options.cursorBlink);
+          this.rendererThread?.wakeup();
         }
         break;
 
       case 'theme':
-        if (this.renderer) {
-          console.warn('ghostty-web: theme changes after open() are not yet fully supported');
-        }
+        this.handleThemeChange();
         break;
 
       case 'fontSize':
@@ -241,47 +295,88 @@ export class Terminal implements ITerminalCore {
       this.selectionManager.clearSelection();
     }
 
-    // Resize canvas to match new font metrics
+    // The renderer sizes the canvas for the new metrics: CSS size, backing
+    // store in device pixels and the matching context transform.
     this.renderer.resize(this.cols, this.rows);
+    this.syncNativeCellSize();
 
-    // Update canvas element dimensions to match renderer
-    const metrics = this.renderer.getMetrics();
-    this.canvas.width = metrics.width * this.cols;
-    this.canvas.height = metrics.height * this.rows;
-    this.canvas.style.width = `${metrics.width * this.cols}px`;
-    this.canvas.style.height = `${metrics.height * this.rows}px`;
-
-    // Force full re-render with new font
-    this.renderer.render(this.wasmTerm, true, this.viewportY, this);
+    // Force full re-render with new font, keeping the scrollbar's current state
+    this.render(true);
   }
 
   /**
-   * Parse a CSS color string to 0xRRGGBB format.
-   * Returns 0 if the color is undefined or invalid.
+   * Apply `options.theme` in place, with the same policy as the constructor
+   * (missing entries fall back to the defaults). The terminal updates its
+   * default colors and palette without touching the buffer, history,
+   * selection, parser or active SGR state; the renderer repaints with the new
+   * theme on its next live frame (a synchronized-output frame being presented
+   * keeps its colors until the hold ends).
    */
-  private parseColorToHex(color?: string): number {
-    if (!color) return 0;
+  private handleThemeChange(): void {
+    if (!this.renderer || !this.wasmTerm) return;
+    this.wasmTerm.setColors(this.buildWasmConfig());
+    this.renderer.setTheme(this.options.theme ?? {});
+    this.render();
+  }
 
-    // Handle hex colors (#RGB, #RRGGBB)
-    if (color.startsWith('#')) {
-      let hex = color.slice(1);
-      if (hex.length === 3) {
-        hex = hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2];
-      }
-      const value = Number.parseInt(hex, 16);
-      return Number.isNaN(value) ? 0 : value;
+  /** Browser reports use CSS pixels, matching layout and mouse coordinates. */
+  private syncNativeCellSize(drainResponses = true): void {
+    if (!this.wasmTerm || !this.renderer) return;
+    const { width, height } = this.renderer.getMetrics();
+    this.wasmTerm.setCellPixelSize(width, height);
+    // Resize reports (mode 2048) must wait until the host's onResize listeners
+    // have updated the PTY size; font-only changes can drain immediately.
+    if (drainResponses) this.processTerminalResponses();
+  }
+
+  /** Lazily created, detached 1px canvas for browser CSS color normalization. */
+  private cssColorContext?: CanvasRenderingContext2D | null;
+
+  /** Parse supported CSS RGB colors; missing/invalid is distinct from explicit black. */
+  private parseColorToHex(color?: string): number | undefined {
+    if (!color) return undefined;
+    if (/^#[0-9a-f]{3}$/i.test(color)) {
+      return Number.parseInt(
+        color
+          .slice(1)
+          .split('')
+          .map((digit) => digit + digit)
+          .join(''),
+        16
+      );
     }
-
-    // Handle rgb(r, g, b) format
-    const match = color.match(/rgb\((\d+),\s*(\d+),\s*(\d+)\)/);
+    if (/^#[0-9a-f]{6}$/i.test(color)) return Number.parseInt(color.slice(1), 16);
+    const match = color.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
     if (match) {
-      const r = Number.parseInt(match[1], 10);
-      const g = Number.parseInt(match[2], 10);
-      const b = Number.parseInt(match[3], 10);
-      return (r << 16) | (g << 8) | b;
+      const channels = match.slice(1).map(Number);
+      if (channels.every((channel) => channel <= 255)) {
+        return (channels[0] << 16) | (channels[1] << 8) | channels[2];
+      }
     }
-
-    return 0;
+    // Let the same browser that paints the theme resolve named colors, opaque
+    // rgba()/hsl(), and other CSS forms into sRGB. This runs only on configuration
+    // changes, never in the render loop. Two sentinels detect invalid setters
+    // (Canvas silently retains the old fillStyle for invalid CSS).
+    if (typeof document === 'undefined') return undefined;
+    if (this.cssColorContext === undefined) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      this.cssColorContext = canvas.getContext('2d', { willReadFrequently: true });
+    }
+    const ctx = this.cssColorContext;
+    if (!ctx) return undefined;
+    ctx.fillStyle = '#010203';
+    ctx.fillStyle = color;
+    const first = ctx.fillStyle;
+    ctx.fillStyle = '#040506';
+    ctx.fillStyle = color;
+    if (first !== ctx.fillStyle) return undefined;
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillRect(0, 0, 1, 1);
+    const rgba = ctx.getImageData(0, 0, 1, 1).data;
+    // OSC colors have no alpha channel. Keep the established unsupported-alpha
+    // fallback instead of turning a transparent canvas theme into an opaque one.
+    return rgba[3] === 255 ? (rgba[0] << 16) | (rgba[1] << 8) | rgba[2] : undefined;
   }
 
   /**
@@ -291,15 +386,10 @@ export class Terminal implements ITerminalCore {
     const theme = this.options.theme;
     const scrollback = this.options.scrollback;
 
-    // If no theme and default scrollback, use defaults
-    if (!theme && scrollback === 10000) {
-      return undefined;
-    }
-
     // Build palette array from theme colors
     // Order: black, red, green, yellow, blue, magenta, cyan, white,
     //        brightBlack, brightRed, brightGreen, brightYellow, brightBlue, brightMagenta, brightCyan, brightWhite
-    const palette: number[] = [
+    const palette = [
       this.parseColorToHex(theme?.black),
       this.parseColorToHex(theme?.red),
       this.parseColorToHex(theme?.green),
@@ -318,12 +408,26 @@ export class Terminal implements ITerminalCore {
       this.parseColorToHex(theme?.brightWhite),
     ];
 
+    const foreground = this.parseColorToHex(theme?.foreground);
+    // The engine's OSC 11 reply must describe the default the canvas paints.
+    // Keep the low-level Ghostty facade defaults separate from this browser theme.
+    const background = this.parseColorToHex(theme?.background ?? DEFAULT_THEME.background);
+    const cursor = this.parseColorToHex(theme?.cursor);
     return {
       scrollbackLimit: scrollback,
-      fgColor: this.parseColorToHex(theme?.foreground),
-      bgColor: this.parseColorToHex(theme?.background),
-      cursorColor: this.parseColorToHex(theme?.cursor),
-      palette,
+      fgColor: foreground,
+      bgColor: background,
+      cursorColor: cursor,
+      palette: palette.map((value) => value ?? 0),
+      colorPresence: {
+        foreground: foreground !== undefined,
+        background: background !== undefined,
+        cursor: cursor !== undefined,
+        palette: palette.reduce<number>(
+          (mask, value, index) => (value === undefined ? mask : mask | (1 << index)),
+          0
+        ),
+      },
     };
   }
 
@@ -347,7 +451,9 @@ export class Terminal implements ITerminalCore {
 
     // Store parent element
     this.element = parent;
-    this.isOpen = true;
+    const restore = this.snapshotOptions;
+    this.snapshotOptions = undefined;
+    this.browserSurface = new BrowserSurface();
 
     try {
       // Make parent focusable if it isn't already
@@ -359,20 +465,78 @@ export class Terminal implements ITerminalCore {
       // this as an input element and don't intercept keyboard events.
       parent.setAttribute('contenteditable', 'true');
       // Prevent actual content editing - we handle input ourselves
-      parent.addEventListener('beforeinput', (e) => {
-        if (e.target === parent) {
-          e.preventDefault();
-        }
-      });
+      this.browserSurface.listen(parent, 'beforeinput', this.handleContainerBeforeInput);
 
       // Add accessibility attributes for screen readers and extensions
       parent.setAttribute('role', 'textbox');
       parent.setAttribute('aria-label', 'Terminal input');
       parent.setAttribute('aria-multiline', 'true');
 
-      // Create WASM terminal with current dimensions and config
-      const config = this.buildWasmConfig();
-      this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, config);
+      if (restore?.snapshot !== undefined) {
+        this.wasmTerm = this.ghostty!.restoreTerminal(restore.snapshot, {
+          ...(restore.theme === undefined ? {} : this.buildWasmConfig()),
+          scrollbackLimit: restore.scrollback,
+        });
+        this.wasmTerm.resize(
+          restore.cols ?? this.wasmTerm.cols,
+          restore.rows ?? this.wasmTerm.rows
+        );
+        // Resolve dimensions before enabling the runtime option proxy or sizing the canvas.
+        this.cols = this.options.cols = this.wasmTerm.cols;
+        this.rows = this.options.rows = this.wasmTerm.rows;
+        const metadata = this.wasmTerm.getSnapshotMetadata();
+        this.options.scrollback = metadata.scrollback;
+        this.currentTitle = metadata.title;
+        this.lastCursorY = this.wasmTerm.getCursor().y;
+      } else {
+        this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, this.buildWasmConfig());
+      }
+      this.isOpen = true;
+      // Bells and titles come from the parser (host events), in output order.
+      this.wasmTerm.enableHostEvents();
+      if (this.programStatusEmitter.hasListeners) this.wasmTerm.setProgramStatusEnabled(true);
+      // Synchronized output (2026): the renderer presents the frame each hold
+      // began with (see GhosttyTerminal.getPresentation); buffer reads stay live.
+      this.wasmTerm.enableRenderHold();
+
+      this.termio = new Termio(this.wasmTerm, {
+        disposed: () => this.isDisposed || !this.isOpen,
+        inputEnabled: () => !this.options.disableStdin,
+        data: (data) => this.dataEmitter.fire(data, () => !this.isDisposed),
+        bell: () => this.bellEmitter.fire(undefined, () => !this.isDisposed),
+        title: (title) => {
+          if (title !== this.currentTitle) {
+            this.currentTitle = title;
+            this.titleChangeEmitter.fire(title, () => !this.isDisposed);
+          }
+        },
+        report: (report) => {
+          const live = () => !this.isDisposed;
+          switch (report.type) {
+            case 'program-status':
+              this.programStatusEmitter.fire(report.data, live);
+              break;
+            case 'progress':
+              this.progressEmitter.fire(report.data, live);
+              break;
+            case 'resize-request':
+              this.resizeRequestEmitter.fire(report.data, live);
+              break;
+          }
+        },
+        focusReport: () => this.surface?.reportFocus(),
+      });
+      const requestRender = () => this.rendererThread?.wakeup();
+      this.surface = new Surface(this.wasmTerm, {
+        disposed: () => this.isDisposed || !this.isOpen,
+        scrollChanged: (offset, current) => {
+          this.scrollEmitter.fire(offset, current);
+        },
+        activity: () => this.scrollbar?.noteActivity(),
+        queueRender: requestRender,
+        inputEnabled: () => !this.options.disableStdin,
+        data: (data) => this.dataEmitter.fire(data),
+      });
 
       // Create canvas element
       this.canvas = document.createElement('canvas');
@@ -405,17 +569,10 @@ export class Terminal implements ITerminalCore {
       parent.appendChild(this.textarea);
 
       // Focus textarea on interaction - preventDefault before focus
-      const textarea = this.textarea;
       // Desktop: mousedown
-      this.canvas.addEventListener('mousedown', (ev) => {
-        ev.preventDefault();
-        textarea.focus();
-      });
+      this.browserSurface.listen(this.canvas, 'mousedown', this.handleCanvasPointerFocus);
       // Mobile: touchend with preventDefault to suppress iOS caret
-      this.canvas.addEventListener('touchend', (ev) => {
-        ev.preventDefault();
-        textarea.focus();
-      });
+      this.browserSurface.listen(this.canvas, 'touchend', this.handleCanvasPointerFocus);
 
       // Create renderer
       this.renderer = new CanvasRenderer(this.canvas, {
@@ -428,14 +585,19 @@ export class Terminal implements ITerminalCore {
 
       // Size canvas to terminal dimensions (use renderer.resize for proper DPI scaling)
       this.renderer.resize(this.cols, this.rows);
+      this.syncNativeCellSize();
+      if (!restore || restore.cursorStyle !== undefined || restore.cursorBlink !== undefined) {
+        this.wasmTerm.setDefaultCursorStyle(this.options.cursorStyle, this.options.cursorBlink);
+      }
 
       // Create mouse tracking configuration
       const canvas = this.canvas;
       const renderer = this.renderer;
-      const wasmTerm = this.wasmTerm;
+      // Read the handle lazily: never capture a wrapper that could outlive it.
       const mouseConfig: MouseTrackingConfig = {
-        hasMouseTracking: () => wasmTerm?.hasMouseTracking() ?? false,
-        hasSgrMouseMode: () => wasmTerm?.getMode(1006, false) ?? true, // SGR extended mode
+        isReportingEnabled: () => !this.options.disableStdin && !this.isDraggingScrollbar,
+        hasMouseTracking: () => this.wasmTerm?.hasMouseTracking() ?? false,
+        hasSgrMouseMode: () => this.wasmTerm?.getMode(1006, false) ?? true, // SGR extended mode
         getCellDimensions: () => ({
           width: renderer.charWidth,
           height: renderer.charHeight,
@@ -450,13 +612,16 @@ export class Terminal implements ITerminalCore {
       this.inputHandler = new InputHandler(
         this.ghostty!,
         parent,
-        (data: string) => {
+        (data: string, preserveSelection = false, userInput = true) => {
           // Check if stdin is disabled
           if (this.options.disableStdin) {
             return;
           }
-          // Clear selection when user types
-          this.selectionManager?.clearSelection();
+          // Modifier reports are protocol input, not typed text: keep local
+          // selection available for Shift gestures and copy shortcuts.
+          if (!preserveSelection) this.selectionManager?.clearSelection();
+          if (this.isDisposed) return;
+          if (userInput && !preserveSelection && data.length && !this.prepareUserInput()) return;
           this.awaitingEcho = true;
           // Input handler fires data events
           this.dataEmitter.fire(data);
@@ -479,7 +644,18 @@ export class Terminal implements ITerminalCore {
           return this.copySelection();
         },
         this.textarea,
-        mouseConfig
+        mouseConfig,
+        () => this.wasmTerm,
+        (data: string) => {
+          if (this.isDisposed || this.options.disableStdin || !this.binaryEmitter.hasListeners)
+            return false;
+          this.selectionManager?.clearSelection();
+          this.awaitingEcho = true;
+          this.binaryEmitter.fire(data);
+          return true;
+        },
+        () => !this.options.disableStdin,
+        () => this.options.win32InputMode
       );
 
       // Create selection manager (pass textarea for context menu positioning)
@@ -487,7 +663,8 @@ export class Terminal implements ITerminalCore {
         this,
         this.renderer,
         this.wasmTerm,
-        this.textarea
+        this.textarea,
+        requestRender
       );
 
       // Connect selection manager to renderer
@@ -507,26 +684,39 @@ export class Terminal implements ITerminalCore {
       // URL regex second (fallback for plain text URLs)
       this.linkDetector.registerProvider(new UrlRegexProvider(this));
 
-      // Setup mouse event handling for links and scrollbar
-      // Use capture phase to intercept scrollbar clicks before SelectionManager
-      parent.addEventListener('mousedown', this.handleMouseDown, { capture: true });
-      parent.addEventListener('mousemove', this.handleMouseMove);
-      parent.addEventListener('mouseleave', this.handleMouseLeave);
-      parent.addEventListener('click', this.handleClick);
+      // Browser apprt owns DOM subscriptions and the toolkit scrollbar.
+      this.scrollbar = new SurfaceScrollbar({
+        canvas: this.canvas,
+        read: () => this.surface!.snapshot,
+        scrollToRow: (row) => this.surface?.performBindingAction({ kind: 'row', row }),
+        requestRender,
+      });
+      this.scrollbar.attach();
+      this.browserSurface.listen(parent, 'mousemove', this.handleMouseMove);
+      this.browserSurface.listen(parent, 'mouseleave', this.handleMouseLeave);
+      this.browserSurface.listen(parent, 'mousedown', (event) => {
+        if (event.button === 0) this.linkPress = this.linkPosition(event) ?? null;
+      });
+      this.browserSurface.listen(parent, 'click', this.handleClick);
+      this.browserSurface.listen(parent, 'wheel', this.handleWheel, {
+        passive: false,
+        capture: true,
+      });
 
-      // Setup document-level mouseup for scrollbar drag (so drag works even outside canvas)
-      document.addEventListener('mouseup', this.handleMouseUp);
+      this.browserSurface.observePixelRatio(this.canvas, requestRender);
+      this.browserSurface.observeVisibility(this.canvas, (visible) => {
+        this.visible = visible;
+        if (visible) {
+          this.startRenderLoop();
+        } else {
+          this.redrawAll = true;
+          this.cancelRenderLoop();
+        }
+      });
+      this.render(true);
 
-      // Setup wheel event handling for scrolling (Phase 2)
-      // Use capture phase to ensure we get the event before browser scrolling
-      parent.addEventListener('wheel', this.handleWheel, { passive: false, capture: true });
-
-      // Render initial blank screen (force full redraw)
-      this.renderer.render(this.wasmTerm, true, this.viewportY, this, this.scrollbarOpacity);
-
-      // Start render loop
-      this.startRenderLoop();
-
+      // Focus belongs to the whole terminal, not its internal textarea alone.
+      this.browserSurface.observeFocus(parent, (focused) => this.surface?.focusCallback(focused));
       // Focus input (auto-focus so user can start typing immediately)
       this.focus();
     } catch (error) {
@@ -535,6 +725,15 @@ export class Terminal implements ITerminalCore {
       this.cleanupComponents();
       throw new Error(`Failed to open terminal: ${error}`);
     }
+  }
+
+  /**
+   * Capture the complete native VT state (including history and unfinished
+   * input) as owned bytes. The upstream format is version-specific.
+   */
+  snapshot(): Uint8Array {
+    this.assertOpen();
+    return this.wasmTerm!.snapshot();
   }
 
   /**
@@ -552,56 +751,72 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Internal write implementation (extracted from write())
+   * Stop parsing at a native VT boundary. Resume with data.subarray(result.consumed).
+   * Requesting `ground` while already there consumes zero bytes.
    */
-  private writeInternal(data: string | Uint8Array, callback?: () => void): void {
+  writeUntil(data: Uint8Array, boundaries: readonly VTBoundary[]): VTWriteResult {
+    this.assertOpen();
+    return this.writeInternal(data, undefined, boundaries)!;
+  }
+
+  private writeInternal(
+    data: string | Uint8Array,
+    callback?: () => void,
+    boundaries?: readonly VTBoundary[]
+  ): VTWriteResult | undefined {
     // Note: We intentionally do NOT clear selection on write - most modern terminals
     // preserve selection when new data arrives. Selection is cleared by user actions
     // like clicking or typing, not by incoming data.
 
-    // Write directly to WASM terminal (handles VT parsing internally)
-    this.wasmTerm!.write(data);
-
-    // Process any responses generated by the terminal (e.g., DSR cursor position)
-    // These need to be sent back to the PTY via onData
-    this.processTerminalResponses();
-
-    // Check for bell character (BEL, \x07)
-    // WASM doesn't expose bell events, so we detect it in the data stream
-    if (typeof data === 'string' && data.includes('\x07')) {
-      this.bellEmitter.fire();
-    } else if (data instanceof Uint8Array && data.includes(0x07)) {
-      this.bellEmitter.fire();
+    let stop: VTWriteResult | undefined;
+    let failed = false;
+    let firstError: unknown;
+    try {
+      stop = this.termio!.processOutput(data, boundaries);
+    } catch (error) {
+      failed = true;
+      firstError = error;
     }
-
-    // Invalidate link cache (content changed)
-    this.linkDetector?.invalidateCache();
-
-    // Phase 2: Auto-scroll to bottom on new output (xterm.js behavior)
-    if (this.viewportY !== 0) {
-      this.scrollToBottom();
+    // Poll native state after effects, including a throwing or reentrant listener.
+    if (!this.isDisposed) {
+      this.linkDetector?.invalidateCache();
+      try {
+        this.surface!.sync();
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+      }
     }
-
-    // Check for title changes (OSC 0, 1, 2 sequences)
-    // This is a simplified implementation - Ghostty WASM may provide this
-    if (typeof data === 'string' && data.includes('\x1b]')) {
-      this.checkForTitleChange(data);
-    }
+    // Output can change pixels without changing the viewport, even if a host
+    // listener threw after parsing. Wake before registering write callbacks.
+    const changed = data.length !== 0 && stop?.consumed !== 0;
+    if (failed || (changed && !this.awaitingEcho)) this.rendererThread?.wakeup();
+    if (failed) throw firstError;
+    if (this.isDisposed) return stop;
 
     // Call callback if provided
     if (callback) {
-      // Queue callback after next render
-      requestAnimationFrame(callback);
+      // Completion is independent of canvas visibility (e.g. offscreen PTY flow control).
+      const handle = requestAnimationFrame(() => {
+        this.writeCallbacks.delete(handle);
+        if (!this.isDisposed) callback();
+      });
+      this.writeCallbacks.add(handle);
     }
 
-    if (this.awaitingEcho) {
+    if (changed && this.awaitingEcho) {
       this.awaitingEcho = false;
-      if (this.renderer && this.wasmTerm) {
-        this.renderer.render(this.wasmTerm, false, this.viewportY, this, this.scrollbarOpacity);
+      this.render();
+      // The echo is already painted. Preserve deferred onCursorMove delivery
+      // without a redundant frame on every typed character.
+      if (this.visible && this.wasmTerm && this.wasmTerm.getCursor().y !== this.lastCursorY) {
+        this.rendererThread?.wakeup();
       }
     }
 
-    // Render will happen on next animation frame
+    return stop;
   }
 
   /**
@@ -620,6 +835,16 @@ export class Terminal implements ITerminalCore {
     }
   }
 
+  /** Resume following only actual user input, before a possibly synchronous PTY echo. */
+  private prepareUserInput(): boolean {
+    if (this.isDisposed || this.options.disableStdin) return false;
+    if (!this.surface?.prepareUserInput(() => !this.options.disableStdin)) return false;
+    // A scroll observer can dispose or disable input reentrantly.
+    if (this.isDisposed || this.options.disableStdin) return false;
+    this.awaitingEcho = true;
+    return true;
+  }
+
   /**
    * Paste text into terminal (triggers bracketed paste if supported)
    */
@@ -631,15 +856,9 @@ export class Terminal implements ITerminalCore {
       return;
     }
 
-    this.awaitingEcho = true;
-
-    // Check if terminal has bracketed paste mode enabled
-    if (this.wasmTerm!.hasBracketedPaste()) {
-      // Wrap with bracketed paste sequences (DEC mode 2004)
-      this.dataEmitter.fire('\x1b[200~' + data + '\x1b[201~');
-    } else {
-      // Send data directly
-      this.dataEmitter.fire(data);
+    const bytes = this.wasmTerm!.encodePaste(data);
+    if (bytes.length && this.prepareUserInput()) {
+      this.dataEmitter.fire(new TextDecoder().decode(bytes));
     }
   }
 
@@ -658,6 +877,7 @@ export class Terminal implements ITerminalCore {
     }
 
     if (wasUserInput) {
+      if (data.length && !this.prepareUserInput()) return;
       this.awaitingEcho = true;
       // Trigger onData event as if user typed it
       this.dataEmitter.fire(data);
@@ -682,37 +902,67 @@ export class Terminal implements ITerminalCore {
     // This avoids the background-tab regression of using an isResizing flag
     // cleared via requestAnimationFrame (rAF is throttled/paused in background tabs).
     this.cancelRenderLoop();
-
+    this.resizeDepth++;
+    this.termio!.suspend();
+    let generation = 0;
+    let failed = false;
+    let firstError: unknown;
+    const preserveError = (error: unknown) => {
+      if (!failed) {
+        failed = true;
+        firstError = error;
+      }
+    };
     try {
-      // Update dimensions
+      this.wasmTerm!.resize(cols, rows);
+      this.linkDetector?.invalidateCache();
       this.cols = cols;
       this.rows = rows;
-
-      // Resize WASM terminal (may reallocate buffers, invalidating TypedArray views)
-      this.wasmTerm!.resize(cols, rows);
-
-      // Resize renderer
+      generation = ++this.resizeGeneration;
+      // Native PageList owns reflow; only the wheel remainder is host state.
+      this.surface!.resetWheel();
       this.renderer!.resize(cols, rows);
-
-      // Update canvas dimensions
-      const metrics = this.renderer!.getMetrics();
-      this.canvas!.width = metrics.width * cols;
-      this.canvas!.height = metrics.height * rows;
-      this.canvas!.style.width = `${metrics.width * cols}px`;
-      this.canvas!.style.height = `${metrics.height * rows}px`;
-
-      // Fire resize event
-      this.resizeEmitter.fire({ cols, rows });
-
-      // Force full render
-      this.renderer!.render(this.wasmTerm!, true, this.viewportY, this);
-    } catch (e) {
-      console.error('Terminal resize failed:', e);
+      this.syncNativeCellSize(false);
+      // A nested successful resize supersedes remaining notifications from
+      // this one. An invalid nested request must not cancel the outer event.
+      this.resizeEmitter.fire(
+        { cols, rows },
+        () => !this.isDisposed && generation === this.resizeGeneration
+      );
+    } catch (error) {
+      preserveError(error);
+    } finally {
+      this.resizeDepth--;
+      this.termio?.resume();
+      try {
+        // A nested resize may only change dimensions; publish its resolved
+        // viewport at the outer commit, unless explicit nested navigation/write
+        // already published a newer value through Surface.
+        if (!this.isDisposed && this.resizeDepth === 0 && generation !== 0) this.surface!.sync();
+      } catch (error) {
+        preserveError(error);
+      }
+      if (!this.isDisposed && this.resizeDepth === 0) {
+        try {
+          this.render(true);
+        } catch (error) {
+          preserveError(error);
+        }
+        try {
+          this.startRenderLoop();
+        } catch (error) {
+          preserveError(error);
+        }
+        // Even a throwing resize observer cannot strand a report behind later
+        // user input. Data-listener failures must not mask an earlier error.
+        try {
+          this.processTerminalResponses();
+        } catch (error) {
+          preserveError(error);
+        }
+      }
     }
-
-    // Flush any writes that were queued during resize, then restart render loop
-    this.flushWriteQueue();
-    this.startRenderLoop();
+    if (failed) throw firstError;
   }
 
   /**
@@ -720,28 +970,61 @@ export class Terminal implements ITerminalCore {
    */
   clear(): void {
     this.assertOpen();
-    // Send ANSI clear screen and cursor home sequences
-    this.wasmTerm!.write('\x1b[2J\x1b[H');
+    // ED2 at a semantic shell prompt can append the active screen to history.
+    // Use the host write path so its anchor, scroll events and caches agree
+    // with write() of the same bytes.
+    this.writeInternal('\x1b[2J\x1b[H');
   }
 
   /**
-   * Reset terminal state
+   * Perform a full terminal reset (RIS, like xterm.js `reset()`).
+   *
+   * Contract:
+   * - The reset happens in place on the same WASM terminal handle, so every
+   *   component keeps a valid reference (no freed or stale wrapper).
+   * - Screen and scrollback are cleared, the primary screen is active, the
+   *   cursor is at the home position and visible, and all terminal modes,
+   *   charsets, tab stops, scroll region and keyboard protocol state return to
+   *   their defaults. ghostty-web's default of grapheme clustering (mode 2027)
+   *   is re-applied.
+   * - Construction-time configuration is kept: theme colors, palette and
+   *   scrollback limit, dimensions and all options.
+   * - Host state is cleared: selection, viewport (scrolled back to the bottom,
+   *   firing `onScroll` if it moved), hovered links, link cache and title.
+   * - Any partially received escape sequence is discarded.
    */
   reset(): void {
     this.assertOpen();
 
-    // Free old WASM terminal and create new one
-    if (this.wasmTerm) {
-      this.wasmTerm.free();
-    }
-    const config = this.buildWasmConfig();
-    this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, config);
-
-    // Clear renderer
-    this.renderer!.clear();
-
-    // Reset title
+    // Host state first, so nothing renders against the pre-reset buffer.
+    this.inputHandler?.resetMouseState();
+    this.surface!.resetWheel();
+    this.selectionManager?.clearSelection();
+    if (this.isDisposed) return;
+    this.hoverGeneration++;
+    this.currentHoveredLink?.hover?.(false);
+    if (this.isDisposed) return;
+    this.currentHoveredLink = undefined;
+    this.renderer?.setHoveredHyperlinkId(0);
+    this.renderer?.setHoveredLinkRange(null);
+    this.linkDetector?.invalidateCache();
     this.currentTitle = '';
+
+    // Discard pre-reset effects, including those pending in a reentrant write.
+    // RIS itself reports progress removal and status clearing; keep those for
+    // dispatch once host and native state agree.
+    this.wasmTerm!.takeHostEvents();
+    this.termio?.clear();
+    // CAN cancels partial control strings: the ESC of RIS alone would finish
+    // a pending OSC and spuriously deliver a title, status or query reply.
+    this.wasmTerm!.write('\x18\x1bc\x1b[?2027h');
+    this.lastCursorY = 0;
+
+    this.renderer!.clear();
+    this.render(true);
+    // Observers must see the reset buffer, not the old history with a new viewport.
+    this.surface!.sync();
+    this.termio?.flush();
   }
 
   /**
@@ -749,14 +1032,10 @@ export class Terminal implements ITerminalCore {
    */
   focus(): void {
     if (this.isOpen && this.element) {
-      // Focus immediately for immediate keyboard/wheel event handling
+      // Focus synchronously and only once: focus reporting is synchronous, so
+      // a delayed refocus would steal focus back after blur() or a click
+      // elsewhere and emit a spurious report.
       this.element.focus();
-
-      // Also schedule a delayed focus as backup to ensure it sticks
-      // (some browsers may need this if DOM isn't fully settled)
-      setTimeout(() => {
-        this.element?.focus();
-      }, 0);
     }
   }
 
@@ -765,6 +1044,12 @@ export class Terminal implements ITerminalCore {
    */
   blur(): void {
     if (this.isOpen && this.element) {
+      const active = this.activeElement();
+      // A clicked terminal focuses its textarea, so blurring only the outer
+      // contenteditable element would leave terminal input focused.
+      if (active !== this.element && this.element.contains(active)) {
+        (active as HTMLElement | null)?.blur?.();
+      }
       this.element.blur();
     }
   }
@@ -780,6 +1065,23 @@ export class Terminal implements ITerminalCore {
   // ==========================================================================
   // Selection API (xterm.js compatible)
   // ==========================================================================
+
+  /** @internal Search and selection autoscroll already moved the native viewport. */
+  syncSelectionViewport(previousOffset: number): void {
+    if (this.isDisposed || !this.surface) return;
+    this.surface.resetWheel();
+    if (this.surface.offset !== previousOffset) this.scrollbar?.noteActivity();
+    this.rendererThread?.wakeup();
+    this.surface.sync();
+  }
+
+  /** @internal Publish a completed native search selection. */
+  notifySearchSelection(previousOffset: number): void {
+    if (this.isDisposed || !this.surface) return;
+    this.selectionManager?.cancelGesture();
+    this.syncSelectionViewport(previousOffset);
+    this.selectionChangeEmitter.fire(undefined, () => !this.isDisposed);
+  }
 
   /**
    * Get the selected text as a string
@@ -838,7 +1140,7 @@ export class Terminal implements ITerminalCore {
    * Get the current viewport Y position.
    *
    * This is the number of lines scrolled back from the bottom of the
-   * scrollback buffer. It may be fractional during smooth scrolling.
+   * scrollback buffer. Logical positions are whole rows.
    */
   public getViewportY(): number {
     return this.viewportY;
@@ -910,64 +1212,29 @@ export class Terminal implements ITerminalCore {
    * @param amount Number of lines to scroll (positive = down, negative = up)
    */
   public scrollLines(amount: number): void {
-    if (!this.wasmTerm) {
-      throw new Error('Terminal not open');
-    }
-
-    const scrollbackLength = this.getScrollbackLength();
-    const maxScroll = scrollbackLength;
-
-    // Calculate new viewport position
-    // viewportY = 0 means at bottom (no scroll)
-    // viewportY > 0 means scrolled up into history
-    // amount < 0 (scroll up) should INCREASE viewportY
-    // amount > 0 (scroll down) should DECREASE viewportY
-    // So we SUBTRACT amount (negative amount becomes positive change)
-    const newViewportY = Math.max(0, Math.min(maxScroll, this.viewportY - amount));
-
-    if (newViewportY !== this.viewportY) {
-      this.viewportY = newViewportY;
-      this.scrollEmitter.fire(this.viewportY);
-
-      // Show scrollbar when scrolling (with auto-hide)
-      if (scrollbackLength > 0) {
-        this.showScrollbar();
-      }
-    }
+    this.assertOpen();
+    if (!Number.isFinite(amount)) return;
+    this.surface!.performBindingAction({ kind: 'delta', rows: Math.trunc(amount) });
   }
 
-  /**
-   * Scroll viewport by a number of pages
-   * @param amount Number of pages to scroll (positive = down, negative = up)
-   */
   public scrollPages(amount: number): void {
     this.scrollLines(amount * this.rows);
   }
-
-  /**
-   * Scroll viewport to the top of the scrollback buffer
-   */
-  public scrollToTop(): void {
-    const scrollbackLength = this.getScrollbackLength();
-    if (scrollbackLength > 0 && this.viewportY !== scrollbackLength) {
-      this.viewportY = scrollbackLength;
-      this.scrollEmitter.fire(this.viewportY);
-      this.showScrollbar();
-    }
+  /** Navigate OSC 133 shell prompts relative to the top of the viewport. */
+  public scrollPrompts(count: number): void {
+    this.assertOpen();
+    const prompts = Math.trunc(count);
+    if (!Number.isFinite(prompts) || prompts === 0) return;
+    this.surface!.performBindingAction({ kind: 'prompt', count: prompts });
   }
-
-  /**
-   * Scroll viewport to the bottom (current output)
-   */
+  public scrollToTop(): void {
+    // Public compatibility: an empty history's top is the following position.
+    this.surface?.performBindingAction({
+      kind: this.getScrollbackLength() === 0 ? 'bottom' : 'top',
+    });
+  }
   public scrollToBottom(): void {
-    if (this.viewportY !== 0) {
-      this.viewportY = 0;
-      this.scrollEmitter.fire(this.viewportY);
-      // Show scrollbar briefly when scrolling to bottom
-      if (this.getScrollbackLength() > 0) {
-        this.showScrollbar();
-      }
-    }
+    this.surface?.performBindingAction({ kind: 'bottom' });
   }
 
   /**
@@ -975,118 +1242,9 @@ export class Terminal implements ITerminalCore {
    * @param line Line number (0 = top of scrollback, scrollbackLength = bottom)
    */
   public scrollToLine(line: number): void {
-    const scrollbackLength = this.getScrollbackLength();
-    const newViewportY = Math.max(0, Math.min(scrollbackLength, line));
-
-    if (newViewportY !== this.viewportY) {
-      this.viewportY = newViewportY;
-      this.scrollEmitter.fire(this.viewportY);
-
-      // Show scrollbar when scrolling to specific line
-      if (scrollbackLength > 0) {
-        this.showScrollbar();
-      }
-    }
+    // Public compatibility mapping only, never another native viewport owner.
+    this.surface?.setOffset(line);
   }
-
-  /**
-   * Smoothly scroll to a target viewport position
-   * @param targetY Target viewport Y position (in lines, can be fractional)
-   */
-  private smoothScrollTo(targetY: number): void {
-    if (!this.wasmTerm) return;
-
-    const scrollbackLength = this.getScrollbackLength();
-    const maxScroll = scrollbackLength;
-
-    // Clamp target to valid range
-    const newTarget = Math.max(0, Math.min(maxScroll, targetY));
-
-    // If smooth scrolling is disabled (duration = 0), jump immediately
-    const duration = this.options.smoothScrollDuration ?? 100;
-    if (duration === 0) {
-      this.viewportY = newTarget;
-      this.targetViewportY = newTarget;
-      this.scrollEmitter.fire(Math.floor(this.viewportY));
-
-      if (scrollbackLength > 0) {
-        this.showScrollbar();
-      }
-      return;
-    }
-
-    // Update target (accumulate if animation running)
-    this.targetViewportY = newTarget;
-
-    // If animation is already running, don't restart it
-    // Just let it continue toward the updated target
-    // This prevents choppy restarts during continuous scrolling
-    if (this.scrollAnimationFrame) {
-      return;
-    }
-
-    // Start new animation
-    this.scrollAnimationStartTime = Date.now();
-    this.scrollAnimationStartY = this.viewportY;
-    this.animateScroll();
-  }
-
-  /**
-   * Animation loop for smooth scrolling
-   * Uses asymptotic approach - moves a fraction of remaining distance each frame
-   */
-  private animateScroll = (): void => {
-    if (!this.wasmTerm || this.scrollAnimationStartTime === undefined) {
-      return;
-    }
-
-    const duration = this.options.smoothScrollDuration ?? 100;
-
-    // Calculate distance to target
-    const distance = this.targetViewportY - this.viewportY;
-    const absDistance = Math.abs(distance);
-
-    // If very close, snap to target
-    if (absDistance < 0.01) {
-      this.viewportY = this.targetViewportY;
-      this.scrollEmitter.fire(Math.floor(this.viewportY));
-
-      const scrollbackLength = this.getScrollbackLength();
-      if (scrollbackLength > 0) {
-        this.showScrollbar();
-      }
-
-      // Animation complete
-      this.scrollAnimationFrame = undefined;
-      this.scrollAnimationStartTime = undefined;
-      this.scrollAnimationStartY = undefined;
-      return;
-    }
-
-    // Move a fraction of the remaining distance
-    // At 60fps, move ~1/6 of distance per frame for ~100ms total duration
-    // This creates smooth deceleration toward target
-    const framesForDuration = (duration / 1000) * 60; // Convert ms to frame count
-    const moveRatio = 1 - (1 / framesForDuration) ** 2; // Ease-out
-    this.viewportY += distance * moveRatio;
-
-    // Fire scroll event (use floor to convert fractional to integer for API)
-    const intViewportY = Math.floor(this.viewportY);
-    this.scrollEmitter.fire(intViewportY);
-
-    // Show scrollbar during animation
-    const scrollbackLength = this.getScrollbackLength();
-    if (scrollbackLength > 0) {
-      this.showScrollbar();
-    }
-
-    // Continue animation
-    this.scrollAnimationFrame = requestAnimationFrame(this.animateScroll);
-  };
-
-  // ==========================================================================
-  // Lifecycle
-  // ==========================================================================
 
   /**
    * Dispose terminal and clean up resources
@@ -1098,27 +1256,21 @@ export class Terminal implements ITerminalCore {
 
     this.isDisposed = true;
     this.isOpen = false;
+    this.snapshotOptions = undefined;
 
-    // Stop render loop and clear write queue
-    this.cancelRenderLoop();
-    this.writeQueue.length = 0;
+    // Stop render loop, animations and timers; clear write queue
+    this.stopTimersAndAnimations();
+    this.termio?.clear();
 
-    // Stop smooth scroll animation
-    if (this.scrollAnimationFrame) {
-      cancelAnimationFrame(this.scrollAnimationFrame);
-      this.scrollAnimationFrame = undefined;
-    }
-
-    // Clear mouse move throttle timeout
-    if (this.mouseMoveThrottleTimeout) {
-      clearTimeout(this.mouseMoveThrottleTimeout);
-      this.mouseMoveThrottleTimeout = undefined;
-    }
-    this.pendingMouseMove = undefined;
-
-    // Dispose addons
+    // Dispose addons. A failing addon must not stop the remaining cleanup;
+    // its error is rethrown once everything has been released.
+    const addonErrors: unknown[] = [];
     for (const addon of this.addons) {
-      addon.dispose();
+      try {
+        addon.dispose();
+      } catch (error) {
+        addonErrors.push(error);
+      }
     }
     this.addons = [];
 
@@ -1127,14 +1279,25 @@ export class Terminal implements ITerminalCore {
 
     // Dispose event emitters
     this.dataEmitter.dispose();
+    this.binaryEmitter.dispose();
     this.resizeEmitter.dispose();
     this.bellEmitter.dispose();
     this.selectionChangeEmitter.dispose();
     this.keyEmitter.dispose();
     this.titleChangeEmitter.dispose();
+    this.programStatusEmitter.dispose();
+    this.progressEmitter.dispose();
+    this.resizeRequestEmitter.dispose();
     this.scrollEmitter.dispose();
     this.renderEmitter.dispose();
     this.cursorMoveEmitter.dispose();
+
+    if (addonErrors.length === 1) throw addonErrors[0];
+    if (addonErrors.length > 1) {
+      const error = new Error(`${addonErrors.length} addons failed to dispose`);
+      (error as Error & { errors: unknown[] }).errors = addonErrors;
+      throw error;
+    }
   }
 
   // ==========================================================================
@@ -1142,55 +1305,90 @@ export class Terminal implements ITerminalCore {
   // ==========================================================================
 
   /**
+   * Stop every timer and animation frame owned by the terminal (idempotent).
+   */
+  private stopTimersAndAnimations(): void {
+    this.cancelRenderLoop();
+    this.scrollbar?.dispose();
+    this.browserSurface?.dispose();
+    for (const handle of this.writeCallbacks) cancelAnimationFrame(handle);
+    this.writeCallbacks.clear();
+    if (this.mouseMoveThrottleTimeout !== undefined)
+      window.clearTimeout(this.mouseMoveThrottleTimeout);
+    this.mouseMoveThrottleTimeout = undefined;
+    this.pendingMouseMove = undefined;
+  }
+
+  private activeElement(): Element | null {
+    const root = this.element?.getRootNode();
+    return root && 'activeElement' in root ? (root as Document | ShadowRoot).activeElement : null;
+  }
+
+  /** Keep `beforeinput` on the contenteditable container from editing it. */
+  private handleContainerBeforeInput = (e: Event): void => {
+    if (e.target === this.element) {
+      e.preventDefault();
+    }
+  };
+
+  /** Focus the hidden textarea on canvas mousedown/touchend. */
+  private handleCanvasPointerFocus = (e: Event): void => {
+    e.preventDefault();
+    this.textarea?.focus();
+  };
+
+  /**
    * Cancel the render loop
    */
   private cancelRenderLoop(): void {
-    if (this.animationFrameId) {
-      cancelAnimationFrame(this.animationFrameId);
-      this.animationFrameId = undefined;
-    }
+    this.rendererThread?.stop();
   }
 
-  /**
-   * Flush any writes that were queued during resize
-   */
-  private flushWriteQueue(): void {
-    while (this.writeQueue.length > 0) {
-      const data = this.writeQueue.shift()!;
-      this.wasmTerm!.write(data);
+  /** Immediate paints and scheduled frames share one set of visual deadlines. */
+  private render(force = false, timestamp = performance.now()): void {
+    if (!this.visible || !this.renderer || !this.wasmTerm) return;
+    if (Number.isFinite(this.wasmTerm.renderHoldDeadline) && this.wasmTerm.isPresentationHeld()) {
+      // Don't carry an old hover or a partially started drag into a held frame.
+      this.selectionManager?.cancelGesture();
+      this.handleMouseLeave();
+      if (this.isDisposed) return;
     }
+    const full = force || this.redrawAll;
+    // If a paint fails partway through, the retry must also repair clean rows.
+    this.redrawAll = true;
+    this.renderer.render(
+      this.wasmTerm,
+      full,
+      this.viewportY,
+      this,
+      this.scrollbar?.getOpacity(timestamp) ?? 0,
+      timestamp
+    );
+    this.redrawAll = false;
+    this.rendererThread?.wakeupAt(
+      Math.min(
+        this.renderer.nextCursorBlink,
+        this.wasmTerm.renderHoldDeadline,
+        this.scrollbar?.nextFrame(timestamp) ?? Number.POSITIVE_INFINITY
+      )
+    );
   }
 
-  /**
-   * Start the render loop
-   */
   private startRenderLoop(): void {
-    if (this.animationFrameId) return; // already running
-    const loop = () => {
-      if (!this.isDisposed && this.isOpen) {
-        // Render using WASM's native dirty tracking
-        // The render() method:
-        // 1. Calls update() once to sync state and check dirty flags
-        // 2. Only redraws dirty rows when forceAll=false
-        // 3. Always calls clearDirty() at the end
-        this.renderer!.render(this.wasmTerm!, false, this.viewportY, this, this.scrollbarOpacity);
-
-        // Check for cursor movement (Phase 2: onCursorMove event)
-        // Note: getCursor() reads from already-updated render state (from render() above)
-        const cursor = this.wasmTerm!.getCursor();
+    if (!this.visible || this.resizeDepth || this.isDisposed || !this.isOpen) return;
+    if (!this.rendererThread) {
+      this.rendererThread = new RendererThread((timestamp) => {
+        this.render(false, timestamp);
+        this.surface?.sync();
+        if (this.isDisposed || !this.wasmTerm) return;
+        const cursor = this.wasmTerm.getCursor();
         if (cursor.y !== this.lastCursorY) {
           this.lastCursorY = cursor.y;
-          this.cursorMoveEmitter.fire();
+          this.cursorMoveEmitter.fire(undefined, () => !this.isDisposed);
         }
-
-        // Note: onRender event is intentionally not fired in the render loop
-        // to avoid performance issues. For now, consumers can use requestAnimationFrame
-        // if they need frame-by-frame updates.
-
-        this.animationFrameId = requestAnimationFrame(loop);
-      }
-    };
-    loop();
+      });
+    }
+    this.rendererThread.start();
   }
 
   /**
@@ -1211,10 +1409,17 @@ export class Terminal implements ITerminalCore {
     return this.wasmTerm.getScrollbackLength();
   }
 
+  /** Cluster lookup paired with getScrollbackLine for renderer history rows. */
+  public getScrollbackGraphemeString(offset: number, col: number): string {
+    return this.wasmTerm?.getScrollbackGraphemeString(offset, col) ?? ' ';
+  }
+
   /**
    * Clean up components (called on dispose or error)
    */
   private cleanupComponents(): void {
+    // Also reached from a failed open(): stop anything that may have started.
+    this.stopTimersAndAnimations();
     // Dispose selection manager
     if (this.selectionManager) {
       this.selectionManager.dispose();
@@ -1233,9 +1438,9 @@ export class Terminal implements ITerminalCore {
       this.renderer = undefined;
     }
 
-    // Remove canvas from DOM
-    if (this.canvas && this.canvas.parentNode) {
-      this.canvas.parentNode.removeChild(this.canvas);
+    // BrowserSurface already detached listeners; now remove the canvas from DOM.
+    if (this.canvas) {
+      this.canvas.parentNode?.removeChild(this.canvas);
       this.canvas = undefined;
     }
 
@@ -1245,14 +1450,7 @@ export class Terminal implements ITerminalCore {
       this.textarea = undefined;
     }
 
-    // Remove event listeners
     if (this.element) {
-      this.element.removeEventListener('wheel', this.handleWheel);
-      this.element.removeEventListener('mousedown', this.handleMouseDown, { capture: true });
-      this.element.removeEventListener('mousemove', this.handleMouseMove);
-      this.element.removeEventListener('mouseleave', this.handleMouseLeave);
-      this.element.removeEventListener('click', this.handleClick);
-
       // Remove contenteditable and accessibility attributes added in open()
       this.element.removeAttribute('contenteditable');
       this.element.removeAttribute('role');
@@ -1260,16 +1458,14 @@ export class Terminal implements ITerminalCore {
       this.element.removeAttribute('aria-multiline');
     }
 
-    // Remove document-level listeners (only if opened)
-    if (this.isOpen && typeof document !== 'undefined') {
-      document.removeEventListener('mouseup', this.handleMouseUp);
-    }
-
-    // Clean up scrollbar timers
-    if (this.scrollbarHideTimeout) {
-      window.clearTimeout(this.scrollbarHideTimeout);
-      this.scrollbarHideTimeout = undefined;
-    }
+    this.surface?.dispose();
+    this.surface = undefined;
+    this.termio?.dispose();
+    this.termio = undefined;
+    this.rendererThread?.dispose();
+    this.rendererThread = undefined;
+    this.scrollbar = undefined;
+    this.browserSurface = undefined;
 
     // Dispose link detector
     if (this.linkDetector) {
@@ -1301,18 +1497,12 @@ export class Terminal implements ITerminalCore {
     }
   }
 
-  /**
-   * Handle mouse move for link hover detection and scrollbar dragging
-   * Throttled to avoid blocking scroll events (except when dragging scrollbar)
-   */
+  /** Handle link hover motion, throttled independently from document-level scrollbar dragging. */
   private handleMouseMove = (e: MouseEvent): void => {
     if (!this.canvas || !this.renderer || !this.wasmTerm) return;
 
     // If dragging scrollbar, handle immediately without throttling
-    if (this.isDraggingScrollbar) {
-      this.processScrollbarDrag(e);
-      return;
-    }
+    if (this.isDraggingScrollbar) return;
 
     if (!this.linkDetector) return;
 
@@ -1334,88 +1524,56 @@ export class Terminal implements ITerminalCore {
     }, 16);
   };
 
-  /**
-   * Process mouse move for link detection (internal, called by throttled handler)
-   */
-  private processMouseMove(e: MouseEvent): void {
-    if (!this.canvas || !this.renderer || !this.linkDetector || !this.wasmTerm) return;
-
-    // Convert mouse coordinates to terminal cell position
+  /** Link providers address the live buffer. Never hit-test a held presentation. */
+  private linkPosition(e: MouseEvent) {
+    if (
+      !this.canvas ||
+      !this.renderer ||
+      !this.linkDetector ||
+      !this.wasmTerm ||
+      this.wasmTerm.isPresentationHeld()
+    )
+      return;
     const rect = this.canvas.getBoundingClientRect();
     const x = Math.floor((e.clientX - rect.left) / this.renderer.charWidth);
     const y = Math.floor((e.clientY - rect.top) / this.renderer.charHeight);
+    if (x < 0 || y < 0 || x >= this.cols || y >= this.rows) return;
+    return {
+      x,
+      y,
+      top: this.wasmTerm.getScrollState().offset,
+      revision: this.linkDetector.revision,
+    };
+  }
 
-    // Get hyperlink_id directly from the cell at this position
-    // Must account for viewportY (scrollback position)
-    const viewportRow = y; // Row in the viewport (0 to rows-1)
-    let hyperlinkId = 0;
+  private linkFrameIsCurrent({ top, revision }: { top: number; revision: number }): boolean {
+    return (
+      !this.isDisposed &&
+      this.linkDetector?.revision === revision &&
+      !this.wasmTerm!.isPresentationHeld() &&
+      this.wasmTerm!.getScrollState().offset === top
+    );
+  }
 
-    // When scrolled, fetch from scrollback or screen based on position
-    // NOTE: viewportY may be fractional during smooth scrolling. The renderer
-    // uses Math.floor(viewportY) when mapping viewport rows to scrollback vs
-    // screen; we mirror that logic here so link hit-testing matches what the
-    // user sees on screen.
-    let line: GhosttyCell[] | null = null;
-    const rawViewportY = this.getViewportY();
-    const viewportY = Math.max(0, Math.floor(rawViewportY));
-    if (viewportY > 0) {
-      const scrollbackLength = this.wasmTerm.getScrollbackLength();
-      if (viewportRow < viewportY) {
-        // Mouse is over scrollback content
-        const scrollbackOffset = scrollbackLength - viewportY + viewportRow;
-        line = this.wasmTerm.getScrollbackLine(scrollbackOffset);
-      } else {
-        // Mouse is over screen content (bottom part of viewport)
-        const screenRow = viewportRow - viewportY;
-        line = this.wasmTerm.getLine(screenRow);
-      }
-    } else {
-      // At bottom - just use screen buffer
-      line = this.wasmTerm.getLine(viewportRow);
-    }
-
-    if (line && x >= 0 && x < line.length) {
-      hyperlinkId = line[x].hyperlink_id;
-    }
+  private processMouseMove(e: MouseEvent): void {
+    const position = this.linkPosition(e);
+    if (!position || !this.renderer || !this.linkDetector || !this.wasmTerm) return;
+    const { x, y, top } = position;
+    const hyperlinkId = this.wasmTerm.getRenderView().getLine(y)?.[x]?.hyperlink_id ?? 0;
 
     // Update renderer for underline rendering
     const previousHyperlinkId = (this.renderer as any).hoveredHyperlinkId || 0;
     if (hyperlinkId !== previousHyperlinkId) {
       this.renderer.setHoveredHyperlinkId(hyperlinkId);
-
-      // The 60fps render loop will pick up the change automatically
-      // No need to force a render - this keeps performance smooth
+      this.rendererThread?.wakeup();
     }
 
-    // Check if there's a link at this position (for click handling and cursor)
-    // Buffer API expects absolute buffer coordinates (including scrollback)
-    // When scrolled, we need to adjust the buffer row based on viewportY
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    let bufferRow: number;
-
-    // Use floored viewportY for buffer mapping (must match renderer & selection)
-    const rawViewportYForBuffer = this.getViewportY();
-    const viewportYForBuffer = Math.max(0, Math.floor(rawViewportYForBuffer));
-
-    if (viewportYForBuffer > 0) {
-      // When scrolled, the buffer row depends on where in the viewport we are
-      if (viewportRow < viewportYForBuffer) {
-        // Mouse is over scrollback content
-        bufferRow = scrollbackLength - viewportYForBuffer + viewportRow;
-      } else {
-        // Mouse is over screen content (bottom part of viewport)
-        const screenRow = viewportRow - viewportYForBuffer;
-        bufferRow = scrollbackLength + screenRow;
-      }
-    } else {
-      // At bottom - buffer row is scrollback + screen row
-      bufferRow = scrollbackLength + viewportRow;
-    }
-
-    // Make async call non-blocking - don't await
+    // Ignore results superseded by another move, mouseleave or teardown.
+    const generation = ++this.hoverGeneration;
     this.linkDetector
-      .getLinkAt(x, bufferRow)
+      .getLinkAt(x, top + y)
       .then((link) => {
+        if (generation !== this.hoverGeneration || !this.linkFrameIsCurrent(position)) return;
         // Update hover state for cursor changes and click handling
         if (link !== this.currentHoveredLink) {
           // Notify old link we're leaving
@@ -1439,15 +1597,8 @@ export class Terminal implements ITerminalCore {
           // Update renderer for underline (for regex URLs without hyperlink_id)
           if (this.renderer) {
             if (link) {
-              // Convert buffer coordinates to viewport coordinates
-              const scrollbackLength = this.wasmTerm?.getScrollbackLength() || 0;
-
-              // Calculate viewport Y for start and end positions
-              // Use floored viewportY so overlay rows match renderer & selection
-              const rawViewportYForLinks = this.getViewportY();
-              const viewportYForLinks = Math.max(0, Math.floor(rawViewportYForLinks));
-              const startViewportY = link.range.start.y - scrollbackLength + viewportYForLinks;
-              const endViewportY = link.range.end.y - scrollbackLength + viewportYForLinks;
+              const startViewportY = link.range.start.y - top;
+              const endViewportY = link.range.end.y - top;
 
               // Only show underline if link is visible in viewport
               if (startViewportY < this.rows && endViewportY >= 0) {
@@ -1463,6 +1614,7 @@ export class Terminal implements ITerminalCore {
             } else {
               this.renderer.setHoveredLinkRange(null);
             }
+            this.rendererThread?.wakeup();
           }
         }
       })
@@ -1475,23 +1627,23 @@ export class Terminal implements ITerminalCore {
    * Handle mouse leave to clear link hover
    */
   private handleMouseLeave = (): void => {
+    this.pendingMouseMove = undefined;
+    this.hoverGeneration++;
     // Clear hyperlink underline
     if (this.renderer && this.wasmTerm) {
       const previousHyperlinkId = (this.renderer as any).hoveredHyperlinkId || 0;
       if (previousHyperlinkId > 0) {
         this.renderer.setHoveredHyperlinkId(0);
-
-        // The 60fps render loop will pick up the change automatically
+        this.rendererThread?.wakeup();
       }
       // Clear regex link underline
       this.renderer.setHoveredLinkRange(null);
     }
 
     if (this.currentHoveredLink) {
-      // Notify link we're leaving
-      this.currentHoveredLink.hover?.(false);
-
-      // Clear hovered link
+      this.rendererThread?.wakeup();
+      // Clear first: a custom hover callback can reenter render or reset.
+      const previous = this.currentHoveredLink;
       this.currentHoveredLink = undefined;
 
       // Reset cursor
@@ -1501,6 +1653,7 @@ export class Terminal implements ITerminalCore {
           this.canvas.style.cursor = 'text';
         }
       }
+      previous.hover?.(false);
     }
   };
 
@@ -1508,39 +1661,22 @@ export class Terminal implements ITerminalCore {
    * Handle mouse click for link activation
    */
   private handleClick = async (e: MouseEvent): Promise<void> => {
-    // For more reliable clicking, detect the link at click time
-    // rather than relying on cached hover state (avoids async races)
-    if (!this.canvas || !this.renderer || !this.linkDetector || !this.wasmTerm) return;
+    const press = this.linkPress;
+    this.linkPress = undefined;
+    if (press === null || (press && !this.linkFrameIsCurrent(press))) return;
+    // Native-tracked clicks belong to the TUI, not local hyperlink activation.
+    if (
+      this.wasmTerm &&
+      !this.options.disableStdin &&
+      this.wasmTerm.hasMouseTracking() &&
+      !shiftBypassesMouse(this.wasmTerm, e)
+    )
+      return;
 
-    // Get click position
-    const rect = this.canvas.getBoundingClientRect();
-    const x = Math.floor((e.clientX - rect.left) / this.renderer.charWidth);
-    const y = Math.floor((e.clientY - rect.top) / this.renderer.charHeight);
-
-    // Calculate buffer row (same logic as processMouseMove)
-    const viewportRow = y;
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    let bufferRow: number;
-
-    // Use floored viewportY for buffer mapping (must match renderer & selection)
-    const rawViewportYForClick = this.getViewportY();
-    const viewportYForClick = Math.max(0, Math.floor(rawViewportYForClick));
-
-    if (viewportYForClick > 0) {
-      if (viewportRow < viewportYForClick) {
-        bufferRow = scrollbackLength - viewportYForClick + viewportRow;
-      } else {
-        const screenRow = viewportRow - viewportYForClick;
-        bufferRow = scrollbackLength + screenRow;
-      }
-    } else {
-      bufferRow = scrollbackLength + viewportRow;
-    }
-
-    // Get the link at this position
-    const link = await this.linkDetector.getLinkAt(x, bufferRow);
-
-    if (link) {
+    const position = this.linkPosition(e);
+    if (!position || !this.linkDetector) return;
+    const link = await this.linkDetector.getLinkAt(position.x, position.top + position.y);
+    if (link && this.linkFrameIsCurrent(position)) {
       // Activate link
       link.activate(e);
 
@@ -1554,324 +1690,21 @@ export class Terminal implements ITerminalCore {
   /**
    * Handle wheel events for scrolling (Phase 2)
    */
-  private handleWheel = (e: WheelEvent): void => {
-    // Always prevent default browser scrolling
-    e.preventDefault();
-    e.stopPropagation();
-
-    // Allow custom handler to override
-    if (this.customWheelEventHandler && this.customWheelEventHandler(e)) {
-      return;
-    }
-
-    // Check if in alternate screen mode (vim, less, htop, etc.)
-    const isAltScreen = this.wasmTerm?.isAlternateScreen() ?? false;
-
-    if (isAltScreen) {
-      // Alternate screen: send arrow keys to the application
-      // Applications like vim handle scrolling internally
-      // Standard: ~3 arrow presses per wheel "click"
-      const direction = e.deltaY > 0 ? 'down' : 'up';
-      const count = Math.min(Math.abs(Math.round(e.deltaY / 33)), 5); // Cap at 5
-
-      for (let i = 0; i < count; i++) {
-        if (direction === 'up') {
-          this.dataEmitter.fire('\x1B[A'); // Up arrow
-        } else {
-          this.dataEmitter.fire('\x1B[B'); // Down arrow
-        }
-      }
-    } else {
-      // Normal screen: scroll viewport through history with smooth scrolling
-      // Handle different deltaMode values for better trackpad/mouse support
-      let deltaLines: number;
-
-      if (e.deltaMode === WheelEvent.DOM_DELTA_PIXEL) {
-        // Pixel mode (trackpads): convert pixels to lines
-        // Use actual line height from renderer for accurate conversion
-        const lineHeight = this.renderer?.getMetrics()?.height ?? 20;
-        deltaLines = e.deltaY / lineHeight;
-      } else if (e.deltaMode === WheelEvent.DOM_DELTA_LINE) {
-        // Line mode (some mice): use directly
-        deltaLines = e.deltaY;
-      } else if (e.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
-        // Page mode (rare): convert pages to lines
-        deltaLines = e.deltaY * this.rows;
-      } else {
-        // Fallback: assume pixel mode with legacy divisor
-        deltaLines = e.deltaY / 33;
-      }
-
-      // Use smooth scrolling for any amount (no rounding needed)
-      if (deltaLines !== 0) {
-        // Calculate target position
-        // deltaY > 0 = scroll down (decrease viewportY)
-        // deltaY < 0 = scroll up (increase viewportY)
-        const targetY = this.viewportY - deltaLines;
-        this.smoothScrollTo(targetY);
-      }
-    }
+  private handleWheel = (event: WheelEvent): void => {
+    this.surface?.scrollCallback(event, {
+      cellHeight: this.renderer?.getMetrics().height ?? 20,
+      rows: this.rows,
+      inputEnabled: !this.options.disableStdin,
+      custom: this.customWheelEventHandler,
+      reportMouse: (e) => this.inputHandler?.handleNativeWheel(e) ?? false,
+      sendData: (data) => {
+        if (!this.isDisposed && !this.options.disableStdin) this.dataEmitter.fire(data);
+      },
+    });
   };
 
-  /**
-   * Handle mouse down for scrollbar interaction
-   */
-  private handleMouseDown = (e: MouseEvent): void => {
-    if (!this.canvas || !this.renderer || !this.wasmTerm) return;
-
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    if (scrollbackLength === 0) return; // No scrollbar if no scrollback
-
-    const rect = this.canvas.getBoundingClientRect();
-    const mouseX = e.clientX - rect.left;
-    const mouseY = e.clientY - rect.top;
-
-    // Calculate scrollbar dimensions (match renderer's logic)
-    // Use rect dimensions which are already in CSS pixels
-    const canvasWidth = rect.width;
-    const canvasHeight = rect.height;
-    const scrollbarWidth = 8;
-    const scrollbarX = canvasWidth - scrollbarWidth - 4;
-    const scrollbarPadding = 4;
-
-    // Check if click is in scrollbar area
-    if (mouseX >= scrollbarX && mouseX <= scrollbarX + scrollbarWidth) {
-      // Prevent default and stop propagation to prevent text selection
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation(); // Stop SelectionManager from seeing this event
-
-      // Calculate scrollbar thumb position and size
-      const scrollbarTrackHeight = canvasHeight - scrollbarPadding * 2;
-      const visibleRows = this.rows;
-      const totalLines = scrollbackLength + visibleRows;
-      const thumbHeight = Math.max(20, (visibleRows / totalLines) * scrollbarTrackHeight);
-      const scrollPosition = this.viewportY / scrollbackLength;
-      const thumbY = scrollbarPadding + (scrollbarTrackHeight - thumbHeight) * (1 - scrollPosition);
-
-      // Check if click is on thumb
-      if (mouseY >= thumbY && mouseY <= thumbY + thumbHeight) {
-        // Start dragging thumb
-        this.isDraggingScrollbar = true;
-        this.scrollbarDragStart = mouseY;
-        this.scrollbarDragStartViewportY = this.viewportY;
-
-        // Prevent text selection during drag
-        if (this.canvas) {
-          this.canvas.style.userSelect = 'none';
-          this.canvas.style.webkitUserSelect = 'none';
-        }
-      } else {
-        // Click on track - jump to position
-        const relativeY = mouseY - scrollbarPadding;
-        const scrollFraction = 1 - relativeY / scrollbarTrackHeight; // Inverted: top = 1, bottom = 0
-        const targetViewportY = Math.round(scrollFraction * scrollbackLength);
-        this.scrollToLine(Math.max(0, Math.min(scrollbackLength, targetViewportY)));
-      }
-    }
-  };
-
-  /**
-   * Handle mouse up for scrollbar drag
-   */
-  private handleMouseUp = (): void => {
-    if (this.isDraggingScrollbar) {
-      this.isDraggingScrollbar = false;
-      this.scrollbarDragStart = null;
-
-      // Restore text selection
-      if (this.canvas) {
-        this.canvas.style.userSelect = '';
-        this.canvas.style.webkitUserSelect = '';
-      }
-
-      // Schedule auto-hide after drag ends
-      if (this.scrollbarVisible && this.getScrollbackLength() > 0) {
-        this.showScrollbar(); // Reset the hide timer
-      }
-    }
-  };
-
-  /**
-   * Process scrollbar drag movement
-   */
-  private processScrollbarDrag(e: MouseEvent): void {
-    if (!this.canvas || !this.renderer || !this.wasmTerm || this.scrollbarDragStart === null)
-      return;
-
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    if (scrollbackLength === 0) return;
-
-    const rect = this.canvas.getBoundingClientRect();
-    const mouseY = e.clientY - rect.top;
-
-    // Calculate how much the mouse moved
-    const deltaY = mouseY - this.scrollbarDragStart;
-
-    // Convert mouse delta to viewport delta
-    // Use rect height which is already in CSS pixels
-    const canvasHeight = rect.height;
-    const scrollbarPadding = 4;
-    const scrollbarTrackHeight = canvasHeight - scrollbarPadding * 2;
-    const visibleRows = this.rows;
-    const totalLines = scrollbackLength + visibleRows;
-    const thumbHeight = Math.max(20, (visibleRows / totalLines) * scrollbarTrackHeight);
-
-    // Calculate scroll fraction from thumb movement
-    // Note: thumb moves in opposite direction to viewport (thumb down = scroll down = viewportY decreases)
-    const scrollFraction = -deltaY / (scrollbarTrackHeight - thumbHeight);
-    const viewportDelta = Math.round(scrollFraction * scrollbackLength);
-
-    const newViewportY = this.scrollbarDragStartViewportY + viewportDelta;
-    this.scrollToLine(Math.max(0, Math.min(scrollbackLength, newViewportY)));
-  }
-
-  /**
-   * Show scrollbar with fade-in and schedule auto-hide
-   */
-  private showScrollbar(): void {
-    // Clear any existing hide timeout
-    if (this.scrollbarHideTimeout) {
-      window.clearTimeout(this.scrollbarHideTimeout);
-      this.scrollbarHideTimeout = undefined;
-    }
-
-    // If not visible, start fade-in
-    if (!this.scrollbarVisible) {
-      this.scrollbarVisible = true;
-      this.scrollbarOpacity = 0;
-      this.fadeInScrollbar();
-    } else {
-      // Already visible, just ensure it's fully opaque
-      this.scrollbarOpacity = 1;
-    }
-
-    // Schedule auto-hide (unless dragging)
-    if (!this.isDraggingScrollbar) {
-      this.scrollbarHideTimeout = window.setTimeout(() => {
-        this.hideScrollbar();
-      }, this.SCROLLBAR_HIDE_DELAY_MS);
-    }
-  }
-
-  /**
-   * Hide scrollbar with fade-out
-   */
-  private hideScrollbar(): void {
-    if (this.scrollbarHideTimeout) {
-      window.clearTimeout(this.scrollbarHideTimeout);
-      this.scrollbarHideTimeout = undefined;
-    }
-
-    if (this.scrollbarVisible) {
-      this.fadeOutScrollbar();
-    }
-  }
-
-  /**
-   * Fade in scrollbar
-   */
-  private fadeInScrollbar(): void {
-    const startTime = Date.now();
-    const animate = () => {
-      const elapsed = Date.now() - startTime;
-      const progress = Math.min(elapsed / this.SCROLLBAR_FADE_DURATION_MS, 1);
-      this.scrollbarOpacity = progress;
-
-      // Trigger render to show updated opacity
-      if (this.renderer && this.wasmTerm) {
-        this.renderer.render(this.wasmTerm, false, this.viewportY, this, this.scrollbarOpacity);
-      }
-
-      if (progress < 1) {
-        requestAnimationFrame(animate);
-      }
-    };
-    animate();
-  }
-
-  /**
-   * Fade out scrollbar
-   */
-  private fadeOutScrollbar(): void {
-    const startTime = Date.now();
-    const startOpacity = this.scrollbarOpacity;
-    const animate = () => {
-      const elapsed = Date.now() - startTime;
-      const progress = Math.min(elapsed / this.SCROLLBAR_FADE_DURATION_MS, 1);
-      this.scrollbarOpacity = startOpacity * (1 - progress);
-
-      // Trigger render to show updated opacity
-      if (this.renderer && this.wasmTerm) {
-        this.renderer.render(this.wasmTerm, false, this.viewportY, this, this.scrollbarOpacity);
-      }
-
-      if (progress < 1) {
-        requestAnimationFrame(animate);
-      } else {
-        this.scrollbarVisible = false;
-        this.scrollbarOpacity = 0;
-        // Final render to clear scrollbar completely
-        if (this.renderer && this.wasmTerm) {
-          this.renderer.render(this.wasmTerm, false, this.viewportY, this, 0);
-        }
-      }
-    };
-    animate();
-  }
-
-  /**
-   * Process any pending terminal responses and emit them via onData.
-   *
-   * This handles escape sequences that require the terminal to send a response
-   * back to the PTY, such as:
-   * - DSR 6 (cursor position): Shell sends \x1b[6n, terminal responds with \x1b[row;colR
-   * - DSR 5 (operating status): Shell sends \x1b[5n, terminal responds with \x1b[0n
-   *
-   * Without this, shells like nushell that rely on cursor position queries
-   * will hang waiting for a response that never comes.
-   *
-   * Note: We loop to read all pending responses, not just one. This is important
-   * when multiple queries are processed in a single write() call (e.g., when
-   * buffered data is written all at once during terminal initialization).
-   */
   private processTerminalResponses(): void {
-    if (!this.wasmTerm) return;
-
-    // Read all pending responses from the WASM terminal
-    // Multiple responses can be queued if a single write() contained multiple queries
-    while (true) {
-      const response = this.wasmTerm.readResponse();
-      if (response === null) break;
-      // Send response back to the PTY via onData
-      // This is the same path as user keyboard input
-      this.dataEmitter.fire(response);
-    }
-  }
-
-  /**
-   * Check for title changes in written data (OSC sequences)
-   * Simplified implementation - looks for OSC 0, 1, 2
-   */
-  private checkForTitleChange(data: string): void {
-    // OSC sequences: ESC ] Ps ; Pt BEL or ESC ] Ps ; Pt ST
-    // OSC 0 = icon + title, OSC 1 = icon, OSC 2 = title
-    const oscRegex = /\x1b\]([012]);([^\x07\x1b]*?)(?:\x07|\x1b\\)/g;
-    let match: RegExpExecArray | null = null;
-
-    // biome-ignore lint/suspicious/noAssignInExpressions: Standard regex pattern
-    while ((match = oscRegex.exec(data)) !== null) {
-      const ps = match[1];
-      const pt = match[2];
-
-      // OSC 0 and OSC 2 set the title
-      if (ps === '0' || ps === '2') {
-        if (pt !== this.currentTitle) {
-          this.currentTitle = pt;
-          this.titleChangeEmitter.fire(pt);
-        }
-      }
-    }
+    this.termio?.flush();
   }
 
   // ============================================================================

@@ -70,19 +70,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          submodules: recursive
           persist-credentials: false
 
       - uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1.2.2
         with:
           bun-version: 1.4.4
 
-      - uses: ./.github/actions/setup-zig
-        with:
-          version: 0.15.2
-
-      - name: Build WASM
-        run: ./scripts/build-wasm.sh
+      - name: Fetch verified WASM
+        run: bun run build:wasm
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -90,32 +85,80 @@ jobs:
       - name: Run tests
         run: bun test
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ghostty-vt-wasm
+          path: ghostty-vt.wasm
+          retention-days: 7
+
+  browser:
+    name: browser (Chromium)
+    needs: test
+    runs-on: ubuntu-24.04
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.0-noble@sha256:06a9939e57531807f8d5fd76ce44b53165ffb7d7501d87ab10e285c20b1e971f
+      options: --ipc=host
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # setup-bun extracts a ZIP; the pinned Playwright image does not include unzip.
+      - name: Install Bun setup prerequisite
+        run: apt-get update -qq && apt-get install -y --no-install-recommends unzip
+      - uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1.2.2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.22.1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ghostty-vt-wasm
+      - run: bun install --frozen-lockfile
+      - name: Run browser tests
+        run: bun run test:browser
+      - name: Verify the packed package
+        env:
+          TEST_ARTIFACT_DIR: ${{ github.workspace }}/test-results/package
+        run: bun run test:package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: browser-results
+          path: |
+            test-results/
+            playwright-report/
+          retention-days: 14
+
   build:
     name: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          submodules: recursive
           persist-credentials: false
 
       - uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1.2.2
         with:
           bun-version: 1.4.4
 
-      - uses: ./.github/actions/setup-zig
-        with:
-          version: 0.15.2
+      - name: Fetch verified WASM
+        run: bun run build:wasm
 
-      - name: Build WASM
-        run: ./scripts/build-wasm.sh
-
+      # The unpatched current API includes render/selection/formatter facilities:
+      # intentionally budget 1 MiB instead of the old custom shim's 512 KiB.
       - name: Check WASM size
         run: |
           SIZE=$(stat -c%s ghostty-vt.wasm)
           echo "WASM size: $SIZE bytes"
-          if [ "$SIZE" -gt 524288 ]; then
-            echo "❌ Error: WASM exceeds 512 KB limit"
+          if [ "$SIZE" -gt 1048576 ]; then
+            echo "❌ Error: native libghostty-vt WASM exceeds the reviewed 1 MiB limit"
             exit 1
           fi
 

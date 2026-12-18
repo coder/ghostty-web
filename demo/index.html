@@ -173,10 +173,26 @@
           }
         });
 
+        // Navigate shell-integrated prompts without reserving keys in full-screen apps.
+        term.attachCustomKeyEventHandler((event) => {
+          if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return false;
+          if (term.buffer.active.type !== 'normal') return false;
+          if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return false;
+          term.scrollPrompts(event.key === 'ArrowUp' ? -1 : 1);
+          return true;
+        });
+
         // Handle user input
         term.onData((data) => {
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(data);
+          }
+        });
+
+        // Raw-byte mouse reports are a separate channel from UTF-8 onData.
+        term.onBinary((data) => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(Uint8Array.from(data, (char) => char.charCodeAt(0)));
           }
         });
 
