@@ -118,6 +118,11 @@ export class Ghostty {
     return new GhosttyTerminal(this.exports, this.memory, cols, rows, config);
   }
 
+  /** Restore an independent terminal from an owned snapshot, keeping its size and modes. */
+  restoreTerminal(snapshot: Uint8Array, config?: GhosttyTerminalConfig): GhosttyTerminal {
+    return new GhosttyTerminal(this.exports, this.memory, { snapshot, config });
+  }
+
   /**
    * Load the WASM module. Without a path, resolves `ghostty-vt.wasm` next to
    * the package root. Unreadable/uncompilable candidate paths fall through to
@@ -297,7 +302,7 @@ export class GhosttyTerminal {
   constructor(
     exports: RawExports,
     memory: WebAssembly.Memory,
-    cols: number = 80,
+    colsOrSnapshot: number | { snapshot: Uint8Array; config?: GhosttyTerminalConfig } = 80,
     rows: number = 24,
     config?: GhosttyTerminalConfig
   ) {
@@ -305,9 +310,16 @@ export class GhosttyTerminal {
     if (memory !== instance.memory) {
       throw new Error('GhosttyTerminal: memory does not belong to the given WASM exports');
     }
-    this._cols = cols;
-    this._rows = rows;
-    this.impl = instance.createTerminal(cols, rows, config);
+    if (typeof colsOrSnapshot === 'number') {
+      this.impl = instance.createTerminal(colsOrSnapshot, rows, config);
+      this._cols = colsOrSnapshot;
+      this._rows = rows;
+    } else {
+      this.impl = instance.restoreTerminal(colsOrSnapshot.snapshot, colsOrSnapshot.config);
+      const dimensions = this.impl.getRenderView().getDimensions();
+      this._cols = dimensions.cols;
+      this._rows = dimensions.rows;
+    }
     terminalImpls.set(this, this.impl);
   }
 
@@ -321,6 +333,21 @@ export class GhosttyTerminal {
   // ==========================================================================
   // Lifecycle
   // ==========================================================================
+
+  /** Capture native state in an independent, version-specific byte array. */
+  snapshot(): Uint8Array {
+    this.assertLive();
+    // The native stream can retain incomplete UTF-8/VT input, but it hasn't
+    // seen a UTF-16 code unit waiting for the next string chunk in JS.
+    if (this.pendingHighSurrogate) throw new Error('Cannot snapshot an incomplete UTF-16 pair');
+    return this.impl.snapshot();
+  }
+
+  /** @internal Seed host options and title-change deduplication after restore. */
+  getSnapshotMetadata(): { title: string; scrollback: number } {
+    this.assertLive();
+    return { title: this.impl.getTitle(), scrollback: this.impl.getScrollbackLimit() };
+  }
 
   /** Feed VT data. An empty write is a no-op. */
   write(data: string | Uint8Array): void {

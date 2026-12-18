@@ -67,7 +67,9 @@ export class Terminal implements ITerminalCore {
   };
 
   // Options (public for xterm.js compatibility)
-  public readonly options!: Required<ITerminalOptions>;
+  public readonly options!: Required<Omit<ITerminalOptions, 'snapshot'>>;
+  // Preserve explicit overrides separately from defaults until open().
+  private snapshotOptions?: ITerminalOptions;
 
   // Components (created on open())
   private ghostty?: Ghostty;
@@ -172,6 +174,7 @@ export class Terminal implements ITerminalCore {
   constructor(options: ITerminalOptions = {}) {
     // Use provided Ghostty instance (for test isolation) or get module-level instance
     this.ghostty = options.ghostty ?? getGhostty();
+    if (options.snapshot !== undefined) this.snapshotOptions = { ...options };
 
     // Create base options object with all defaults (excluding ghostty)
     const baseOptions = {
@@ -433,7 +436,8 @@ export class Terminal implements ITerminalCore {
 
     // Store parent element
     this.element = parent;
-    this.isOpen = true;
+    const restore = this.snapshotOptions;
+    this.snapshotOptions = undefined;
     this.browserSurface = new BrowserSurface();
 
     try {
@@ -453,9 +457,26 @@ export class Terminal implements ITerminalCore {
       parent.setAttribute('aria-label', 'Terminal input');
       parent.setAttribute('aria-multiline', 'true');
 
-      // Create WASM terminal with current dimensions and config
-      const config = this.buildWasmConfig();
-      this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, config);
+      if (restore?.snapshot !== undefined) {
+        this.wasmTerm = this.ghostty!.restoreTerminal(restore.snapshot, {
+          ...(restore.theme === undefined ? {} : this.buildWasmConfig()),
+          scrollbackLimit: restore.scrollback,
+        });
+        this.wasmTerm.resize(
+          restore.cols ?? this.wasmTerm.cols,
+          restore.rows ?? this.wasmTerm.rows
+        );
+        // Resolve dimensions before enabling the runtime option proxy or sizing the canvas.
+        this.cols = this.options.cols = this.wasmTerm.cols;
+        this.rows = this.options.rows = this.wasmTerm.rows;
+        const metadata = this.wasmTerm.getSnapshotMetadata();
+        this.options.scrollback = metadata.scrollback;
+        this.currentTitle = metadata.title;
+        this.lastCursorY = this.wasmTerm.getCursor().y;
+      } else {
+        this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, this.buildWasmConfig());
+      }
+      this.isOpen = true;
       // Bells and titles come from the parser (host events), in output order.
       this.wasmTerm.enableHostEvents();
       if (this.programStatusEmitter.hasListeners) this.wasmTerm.setProgramStatusEnabled(true);
@@ -549,7 +570,9 @@ export class Terminal implements ITerminalCore {
       // Size canvas to terminal dimensions (use renderer.resize for proper DPI scaling)
       this.renderer.resize(this.cols, this.rows);
       this.syncNativeCellSize();
-      this.wasmTerm.setDefaultCursorStyle(this.options.cursorStyle, this.options.cursorBlink);
+      if (!restore || restore.cursorStyle !== undefined || restore.cursorBlink !== undefined) {
+        this.wasmTerm.setDefaultCursorStyle(this.options.cursorStyle, this.options.cursorBlink);
+      }
 
       // Create mouse tracking configuration
       const canvas = this.canvas;
@@ -660,7 +683,7 @@ export class Terminal implements ITerminalCore {
         capture: true,
       });
 
-      // Render initial blank screen (force full redraw)
+      // Render initial screen (force full redraw)
       this.renderer.render(this.wasmTerm, true, this.viewportY, this, this.scrollbarOpacity);
 
       // Start render loop
@@ -676,6 +699,15 @@ export class Terminal implements ITerminalCore {
       this.cleanupComponents();
       throw new Error(`Failed to open terminal: ${error}`);
     }
+  }
+
+  /**
+   * Capture the complete native VT state (including history and unfinished
+   * input) as owned bytes. The upstream format is version-specific.
+   */
+  snapshot(): Uint8Array {
+    this.assertOpen();
+    return this.wasmTerm!.snapshot();
   }
 
   /**
@@ -1177,6 +1209,7 @@ export class Terminal implements ITerminalCore {
 
     this.isDisposed = true;
     this.isOpen = false;
+    this.snapshotOptions = undefined;
 
     // Stop render loop, animations and timers; clear write queue
     this.stopTimersAndAnimations();

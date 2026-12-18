@@ -5,6 +5,12 @@
 import type { Ghostty } from './ghostty';
 
 export interface ITerminalOptions {
+  /**
+   * Restore native state when opening. Use trusted bytes from snapshot() on
+   * the same libghostty-vt version; keep them unchanged until open() returns.
+   * Omitted dimensions keep their saved values. Construction only.
+   */
+  snapshot?: Uint8Array;
   cols?: number; // Default: 80
   rows?: number; // Default: 24
   cursorBlink?: boolean; // Default: false

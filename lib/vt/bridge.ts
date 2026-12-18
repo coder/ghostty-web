@@ -39,6 +39,12 @@ import {
 } from '../types';
 import { type NativeAbi, type NativeLayout, bitsOf } from './abi';
 import { type TerminalReport, copyReport } from './reports';
+import {
+  MAX_CONTINUATION_BYTES,
+  checkSnapshotGrid,
+  decodeSnapshot,
+  encodeSnapshot,
+} from './snapshot';
 import { type VTWriteResult, readStop } from './stream';
 import type {
   HeldFrameView,
@@ -177,7 +183,11 @@ export class NativeInstance {
   }
 
   createTerminal(cols: number, rows: number, config?: GhosttyTerminalConfig): NativeTerminal {
-    return new NativeTerminal(this, cols, rows, config);
+    return new NativeTerminal(this, { cols, rows }, config);
+  }
+
+  restoreTerminal(snapshot: Uint8Array, config?: GhosttyTerminalConfig): NativeTerminal {
+    return new NativeTerminal(this, { snapshot }, config);
   }
 
   createKeyEncoder(): NativeKeyEncoder {
@@ -532,8 +542,8 @@ export class NativeTerminal {
   private readonly selectionText: GrowBuffer;
   private readonly searches = new Set<NativeSearch>();
   private selectionOwner?: NativeSearch;
-  private cols: number;
-  private rows: number;
+  private cols = 0;
+  private rows = 0;
   /** Real cell metrics from the host; null until known (size reports decline). */
   private cellPx: { width: number; height: number } | null = null;
   /** Dedicated mouse encoder/event used only to probe the native tracking state. */
@@ -627,15 +637,11 @@ export class NativeTerminal {
 
   constructor(
     private readonly instance: NativeInstance,
-    cols: number,
-    rows: number,
+    source: { cols: number; rows: number } | { snapshot: Uint8Array },
     config?: GhosttyTerminalConfig
   ) {
-    checkSize(cols, rows);
     this.abi = instance.abi;
     this.L = this.abi.layout;
-    this.cols = cols;
-    this.rows = rows;
     this.input = new GrowBuffer(this.abi);
     this.codepoints = new GrowBuffer(this.abi);
     this.uri = new GrowBuffer(this.abi);
@@ -643,7 +649,20 @@ export class NativeTerminal {
     this.mouseOut = new GrowBuffer(this.abi);
     const ex = this.abi.exports;
     try {
-      this.handle = this.abi.newHandle(ex.ghostty_terminal_new, 'ghostty_terminal_new', cols, rows);
+      if ('snapshot' in source) {
+        this.handle = decodeSnapshot(this.abi, source.snapshot);
+      } else {
+        const { cols, rows } = source;
+        checkSize(cols, rows);
+        this.cols = cols;
+        this.rows = rows;
+        this.handle = this.abi.newHandle(
+          ex.ghostty_terminal_new,
+          'ghostty_terminal_new',
+          cols,
+          rows
+        );
+      }
       this.instance.register(this.handle, this);
       this.renderState = this.abi.newHandle(
         ex.ghostty_render_state_new,
@@ -661,7 +680,16 @@ export class NativeTerminal {
       const view = this.abi.view();
       view.setUint32(this.scratch.iterRef, this.rowIterator, true);
       view.setUint32(this.scratch.cellsRef, this.rowCells, true);
-      this.configure(config);
+      if ('snapshot' in source) {
+        this.restoreGeometry();
+        // Keep the snapshot's current, saved and reset modes. In particular,
+        // setting MODE_DEFAULT again would change the current mode, too.
+        const { scrollbackLimit, ...colors } = config ?? {};
+        if (scrollbackLimit !== undefined) this.setScrollbackLimit(scrollbackLimit);
+        if (Object.keys(colors).length) this.setColors(colors);
+      } else {
+        this.configure(config);
+      }
       this.set('WRITE_PTY', this.instance.writePtyCallback());
       this.set('SIZE', this.instance.sizeCallback());
       this.allocatePool();
@@ -674,6 +702,31 @@ export class NativeTerminal {
   // ==========================================================================
   // Lifecycle
   // ==========================================================================
+
+  snapshot(): Uint8Array {
+    checkSnapshotGrid(this.cols, this.rows);
+    return encodeSnapshot(this.abi, this.handle);
+  }
+
+  private restoreGeometry(): void {
+    const out = this.scratch!.out;
+    this.getData('COLS', out);
+    this.cols = this.abi.view().getUint16(out, true);
+    this.getData('ROWS', out);
+    this.rows = this.abi.view().getUint16(out, true);
+    checkSize(this.cols, this.rows);
+    checkSnapshotGrid(this.cols, this.rows);
+
+    // Preserve real metrics and avoid a spurious native resize when opening
+    // at the same cell size (a resize ends mode 2026 and can emit a report).
+    this.getData('WIDTH_PX', out);
+    const width = this.abi.view().getUint32(out, true) / this.cols;
+    this.getData('HEIGHT_PX', out);
+    const height = this.abi.view().getUint32(out, true) / this.rows;
+    if ([width, height].every((value) => Number.isInteger(value) && value > 0 && value <= 0xffff)) {
+      this.cellPx = { width, height };
+    }
+  }
 
   write(bytes: Uint8Array): void;
   write(bytes: Uint8Array, boundaries: number): VTWriteResult;
@@ -1789,6 +1842,9 @@ export class NativeTerminal {
     if (this.renderHoldEnabled) return;
     this.set('RENDER_HOLD', this.instance.renderHoldCallback());
     this.renderHoldEnabled = true;
+    // A snapshot can resume inside a hold, before there is a new callback.
+    // Its restored contents are the first frame this renderer can present.
+    if (this.getMode(SYNC_OUTPUT_MODE, false)) this.onRenderHold(true);
   }
 
   getRenderHold(): number {
@@ -2025,11 +2081,15 @@ export class NativeTerminal {
    */
   onTitleChanged(): void {
     if (!this.hostEventsEnabled) return;
+    this.queueHostEvent({ type: 'title', title: this.getTitle() });
+  }
+
+  getTitle(): string {
     const at = this.scratch!.title;
     const S = this.L.string;
     this.abi.bytes().fill(0, at, at + S.size);
     this.getData('TITLE', at);
-    this.queueHostEvent({ type: 'title', title: this.abi.readStringAt(at) });
+    return this.abi.readStringAt(at);
   }
 
   // ==========================================================================
@@ -2096,13 +2156,24 @@ export class NativeTerminal {
     this.stale = true;
   }
 
-  private configure(config: GhosttyTerminalConfig | undefined): void {
+  getScrollbackLimit(): number {
+    const out = this.scratch!.out;
+    const result = this.abi.exports.ghostty_terminal_get(
+      this.handle,
+      this.L.terminalData.SCROLLBACK_MAX_LINES,
+      out
+    );
+    if (result === this.L.result.NO_VALUE) return Number.POSITIVE_INFINITY;
+    this.abi.check(result, 'terminal_get SCROLLBACK_MAX_LINES');
+    return this.abi.view().getUint32(out, true);
+  }
+
+  private setScrollbackLimit(limit: number): void {
     const s = this.scratch!;
     const view = () => this.abi.view();
 
     // Follow upstream physical-line budgets, not an exact xterm.js cap. Whole
     // pages are pruned, so the retained count varies; zero keeps no history.
-    const limit = config?.scrollbackLimit ?? DEFAULT_SCROLLBACK_LINES;
     if (typeof limit !== 'number' || Number.isNaN(limit) || limit < 0) {
       throw new RangeError(`libghostty-vt: invalid scrollbackLimit ${limit}`);
     }
@@ -2120,7 +2191,14 @@ export class NativeTerminal {
         this.set('SCROLLBACK_MAX_LINES', s.out);
       }
     }
+  }
 
+  private configure(config: GhosttyTerminalConfig | undefined): void {
+    const s = this.scratch!;
+    const view = () => this.abi.view();
+    view().setUint32(s.out, MAX_CONTINUATION_BYTES, true);
+    this.set('CONTINUATION_MAX_BYTES', s.out);
+    this.setScrollbackLimit(config?.scrollbackLimit ?? DEFAULT_SCROLLBACK_LINES);
     this.setColors(config);
 
     // Grapheme clustering on by default, and restored by RIS.
