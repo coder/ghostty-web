@@ -24,7 +24,12 @@ import {
   type RenderStateCursor,
 } from './types';
 import { NativeAbi } from './vt/abi';
-import { NativeInstance, type NativeKeyEncoder, type NativeTerminal } from './vt/bridge';
+import {
+  NativeInstance,
+  type NativeKeyEncoder,
+  type NativeSearch,
+  type NativeTerminal,
+} from './vt/bridge';
 import { type VTBoundary, type VTWriteResult, boundaryMask } from './vt/stream';
 import type {
   NativeHostEvent,
@@ -597,6 +602,12 @@ export class GhosttyTerminal {
   // ==========================================================================
   // Selection (terminal-owned, follows its content)
   // ==========================================================================
+
+  /** @internal Create an independent find session for SearchAddon. */
+  createSearch(): NativeSearch {
+    this.assertLive();
+    return this.impl.createSearch();
+  }
 
   /**
    * Select from `start` (the anchor) to `end`, both in the active screen's

@@ -996,6 +996,16 @@ export class Terminal implements ITerminalCore {
   // Selection API (xterm.js compatible)
   // ==========================================================================
 
+  /** @internal Search has already moved the native viewport and selection. */
+  notifySearchSelection(previousOffset: number): void {
+    if (this.isDisposed || !this.surface) return;
+    this.surface.resetWheel();
+    if (this.surface.offset !== previousOffset) this.scrollbar?.noteActivity();
+    this.rendererThread?.wakeup();
+    this.surface.sync();
+    this.selectionChangeEmitter.fire(undefined, () => !this.isDisposed);
+  }
+
   /**
    * Get the selected text as a string
    */

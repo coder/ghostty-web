@@ -51,6 +51,16 @@ import type {
   ScreenSelection,
 } from './types';
 
+/** A search borrows one terminal. No handles or untracked grid refs escape. */
+export interface NativeSearch {
+  find(
+    needle: string,
+    direction: 'next' | 'previous'
+  ): { resultIndex: number; resultCount: number } | null;
+  /** True if this removed the current selection. */
+  dispose(): boolean;
+}
+
 /** ghostty-web's default colors when no theme color is configured. */
 const DEFAULT_FOREGROUND = 0xcccccc;
 const DEFAULT_BACKGROUND = 0x000000;
@@ -520,6 +530,8 @@ export class NativeTerminal {
   private readonly codepoints: GrowBuffer;
   private readonly uri: GrowBuffer;
   private readonly selectionText: GrowBuffer;
+  private readonly searches = new Set<NativeSearch>();
+  private selectionOwner?: NativeSearch;
   private cols: number;
   private rows: number;
   /** Real cell metrics from the host; null until known (size reports decline). */
@@ -835,6 +847,7 @@ export class NativeTerminal {
 
   private release(): void {
     const ex = this.abi.exports;
+    for (const search of this.searches) search.dispose();
     if (this.handle) this.instance.unregister(this.handle);
     if (this.mouseProbeEvent) ex.ghostty_mouse_event_free(this.mouseProbeEvent);
     if (this.mouseProbe) ex.ghostty_mouse_encoder_free(this.mouseProbe);
@@ -1332,6 +1345,66 @@ export class NativeTerminal {
   // Selection (terminal-owned: tracked pins follow output, pruning and reflow)
   // ==========================================================================
 
+  createSearch(): NativeSearch {
+    const ex = this.abi.exports;
+    const handle = this.abi.newHandle(ex.ghostty_search_new, 'ghostty_search_new', this.handle);
+    const search: NativeSearch = {
+      find: (needle, direction) => {
+        if (!this.searches.has(search)) throw new Error('libghostty-vt: search disposed');
+        const result = this.selectMatch(handle, needle, direction);
+        if (result) this.selectionOwner = search;
+        return result;
+      },
+      dispose: () => {
+        if (!this.searches.delete(search)) return false;
+        ex.ghostty_search_free(handle);
+        // Do not erase a subsequent mouse selection or another addon's match.
+        if (this.selectionOwner !== search) return false;
+        this.clearSelection();
+        return true;
+      },
+    };
+    this.searches.add(search);
+    return search;
+  }
+
+  private selectMatch(handle: number, needle: string, direction: 'next' | 'previous') {
+    if (this.instance.writing) {
+      throw new Error('libghostty-vt: search while a write is in progress');
+    }
+    const { abi, L } = this;
+    const ex = abi.exports;
+    const utf8 = new TextEncoder().encode(needle);
+    const ptr = this.input.ensure(L.string.size + utf8.length);
+    abi.bytes().set(utf8, ptr + L.string.size);
+    abi.view().setUint32(ptr + L.string.ptr, ptr + L.string.size, true);
+    abi.view().setUint32(ptr + L.string.len, utf8.length, true);
+    // Re-submitting the same needle retains the native search position. Run
+    // before every step to catch up with writes, resets, reflow and history.
+    abi.check(ex.ghostty_search_set(handle, L.searchOption.NEEDLE, ptr), 'search_set NEEDLE');
+    abi.check(ex.ghostty_search_run(handle), 'search_run');
+    const select =
+      direction === 'next' ? ex.ghostty_search_select_next : ex.ghostty_search_select_prev;
+    const result = select(handle);
+    if (result === L.result.NO_VALUE) return null;
+    abi.check(result, 'search_select');
+    this.stale = true; // Native navigation scrolls the viewport if needed.
+
+    const s = this.scratch!;
+    const get = (key: keyof NativeLayout['searchData'], out: number) => {
+      abi.check(ex.ghostty_search_get(handle, L.searchData[key], out), `search_get ${key}`);
+    };
+    get('SELECTED_INDEX', s.out);
+    get('TOTAL_MATCHES', s.out2);
+    const resultIndex = abi.view().getUint32(s.out, true);
+    const resultCount = abi.view().getUint32(s.out2, true);
+    // The snapshot is untracked. Immediately copy it into the terminal's
+    // tracked selection, before anything (including a listener) can mutate it.
+    get('SELECTED_MATCH', s.selection);
+    this.set('SELECTION', s.selection);
+    return { resultIndex, resultCount };
+  }
+
   /**
    * Install the active screen's selection between two SCREEN points. The
    * terminal copies it into tracked pins immediately (OPT_SELECTION), so it
@@ -1364,6 +1437,7 @@ export class NativeTerminal {
     this.refAt(this.L.pointTag.SCREEN, start.x, start.y, s.selection + S.start);
     this.refAt(this.L.pointTag.SCREEN, end.x, end.y, s.selection + S.end);
     this.set('SELECTION', s.selection);
+    this.selectionOwner = undefined;
   }
 
   /**
@@ -1395,6 +1469,7 @@ export class NativeTerminal {
 
   clearSelection(): void {
     this.set('SELECTION', 0);
+    this.selectionOwner = undefined;
   }
 
   /**
