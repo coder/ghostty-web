@@ -21,15 +21,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
+        uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1.2.2
         with:
-          bun-version: latest
+          bun-version: 1.4.4
 
       - name: Install dependencies
         env:
@@ -37,15 +37,13 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Test release tooling
-        run: bun test scripts/release-please-ai scripts/release-please-runner.test.ts
+        run: bun test scripts/release-please-runner.test.ts
 
       - name: Run Release Please
         id: release-please
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL || secrets.RELEASE_NOTES_MODEL }}
         run: bun run release-please
 
       - name: Dispatch publish workflow for stable release

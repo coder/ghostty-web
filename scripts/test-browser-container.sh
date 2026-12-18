@@ -12,8 +12,8 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 for tool in docker bun node; do
   command -v "$tool" >/dev/null || { echo "$tool is required" >&2; exit 1; }
 done
-[[ "$(bun --version)" == '1.2.15' ]] || { echo 'Bun 1.2.15 is required' >&2; exit 1; }
-[[ "$(node --version)" == 'v22.19.0' ]] || { echo 'Node 22.19.0 is required' >&2; exit 1; }
+[[ "$(bun --version)" == '1.4.4' ]] || { echo 'Bun 1.4.4 is required' >&2; exit 1; }
+[[ "$(node --version)" == 'v24.22.1' ]] || { echo 'Node 24.22.1 is required' >&2; exit 1; }
 [[ -f "$root/ghostty-vt.wasm" && -d "$root/node_modules" ]] || {
   echo 'Install dependencies and build ghostty-vt.wasm first' >&2; exit 1;
 }

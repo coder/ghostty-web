@@ -17,7 +17,7 @@ These are **finding-free positive examples**, not screenshots of known bugs prom
 
 ## Environment and comparisons
 
-- Playwright 1.64.0 / Chromium 156.0.8078.4, Node 22.19.0, Bun 1.2.15.
+- Playwright 1.64.0 / Chromium 156.0.8078.4, Node 24.22.1, Bun 1.4.4.
 - Canonical image: `mcr.microsoft.com/playwright:v1.64.0-noble@sha256:06a9939e57531807f8d5fd76ce44b53165ffb7d7501d87ab10e285c20b1e971f`.
 - Vendored font family/digest, size, browser, DPR, grid and a scenario fingerprint are recorded in each JSON file.
 - `observedWasmSha256` is provenance only: a backend upgrade must not require regenerating identical-looking images.
