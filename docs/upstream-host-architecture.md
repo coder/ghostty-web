@@ -21,7 +21,7 @@ own type manifest is rejected.
 | DOM subscription lifetime and focus containment                                       | `lib/apprt/surface.ts`                             | Browser toolkit adapter feeding `Surface`                                                  |
 | Canvas scrollbar gesture and visibility                                               | `lib/apprt/scrollbar.ts`                           | Browser toolkit adapter, not a literal GTK/AppKit widget port                              |
 | Public options/events/coordinates                                                     | `lib/terminal.ts`, `lib/buffer.ts`                 | xterm-shaped compatibility facades and component assembly                                  |
-| DOM key/mouse translation, clipboard and selection gestures                           | `lib/input-handler.ts`, `lib/selection-manager.ts` | Existing adapters; native key/mouse/paste encoders and selection formatting remain in WASM |
+| DOM key/mouse translation, clipboard and selection timers                             | `lib/input-handler.ts`, `lib/selection-manager.ts` | Ghostty handles key/mouse/paste encoding, `SelectionGesture` and selection text formatting |
 
 `Terminal` constructs the native facade, `Surface`, `Termio`, renderer and browser
 adapters. DOM input reaches `Surface` or the existing input/selection adapters;
@@ -89,9 +89,8 @@ Other intentionally unchanged policies:
 - DOM focus transfers inside a terminal are one focus domain. Surface focus state
   is updated before reporting; stdin suppression does not defer catch-up reports.
   Synthetic key releases on focus loss and desktop focus visuals are not ported.
-- Browser clipboard/public selection conventions stay intact. The selection manager's
-  existing gesture/autoscroll clock remains outside `RendererThread` to preserve
-  browser-specific gesture timing.
+- Public `select*` methods keep their coordinate conventions. They install a native
+  range directly, without simulating mouse gestures.
 
 ## Shutdown
 
@@ -102,16 +101,22 @@ Runtime adapters are idempotent and refuse new work after disposal. Failed `open
 uses the same cleanup path. Public callback errors keep their synchronous behavior;
 there is no asynchronous error-redelivery mechanism.
 
-## Selection gesture compatibility
+## Selection gestures
 
-Native selection anchors and formatting remain authoritative. The browser still
-chooses the endpoints. In VT 1.1, dragging between the centers of `2` and `6` in
-`0123456789` selects `2345` natively but `23456` here. A double-click in `key=value`
-selects the entire token natively rather than one side of `=`. Native triple-click
-now preserves indentation, but follows logical wraps rather than selecting the
-physical row and treats blank lines differently. Native autoscroll advances one
-row per host tick near the edge; the web policy is three rows per 50 ms within
-30 px. Switching gestures would change clipboard contents and drag behavior.
+`SelectionManager` routes local left-button presses, drags and releases to
+Ghostty's `SelectionGesture`. The bridge passes viewport cells and unclamped
+canvas positions. Ghostty counts presses, chooses cell, word or line behavior,
+and tracks the anchor. Browsers don't expose the OS click interval, so presses
+use Ghostty's 500 ms fallback and one-cell repeat distance, not `MouseEvent.detail`.
+The bridge installs each returned range immediately, before it can go stale.
+Release ends the drag but keeps the click sequence; the browser copies once on
+release. Cancellation resets the gesture without copying.
+
+During an edge drag, the browser schedules ticks every 15 ms, as in Ghostty's
+`termio/Thread.zig`. Each native tick scrolls one row and re-evaluates the drag
+at the pointer column. The host stops at the history limit, on release or on
+cancellation. As with search, it publishes the resulting viewport through
+`Surface.sync()` without issuing a second scroll command.
 
 ## Trace maintenance and validation
 

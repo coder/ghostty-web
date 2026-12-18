@@ -33,17 +33,10 @@ function setSelectionViewportRelative(
   endCol: number,
   endViewportRow: number
 ): void {
-  const selMgr = (term as any).selectionManager;
-  if (selMgr) {
-    (selMgr as any).selectionStart = {
-      col: startCol,
-      absoluteRow: viewportRowToAbsolute(term, startViewportRow),
-    };
-    (selMgr as any).selectionEnd = {
-      col: endCol,
-      absoluteRow: viewportRowToAbsolute(term, endViewportRow),
-    };
-  }
+  term.wasmTerm!.setSelectionRange(
+    { x: startCol, y: viewportRowToAbsolute(term, startViewportRow) },
+    { x: endCol, y: viewportRowToAbsolute(term, endViewportRow) }
+  );
 }
 
 function spyOnRendererRender(term: Terminal): {

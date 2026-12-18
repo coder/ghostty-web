@@ -43,6 +43,15 @@ export interface NativeMouseEvent {
   anyButtonPressed: boolean;
 }
 
+/** Unclamped surface position; Ghostty uses subcell pixels and off-grid drags. */
+export type NativeSelectionEvent = Pick<
+  NativeMouseEvent,
+  'x' | 'y' | 'cellWidth' | 'cellHeight'
+> & {
+  type: 'PRESS' | 'DRAG' | 'RELEASE' | 'AUTOSCROLL_TICK';
+  timeMs: number;
+};
+
 /**
  * A cell in the active screen's SCREEN space: `x` is the column, `y` counts
  * rows from the oldest retained history row (history rows first, then the

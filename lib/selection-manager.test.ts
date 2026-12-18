@@ -26,11 +26,7 @@ function setSelectionAbsolute(
   endCol: number,
   endAbsRow: number
 ): void {
-  const selMgr = (term as any).selectionManager;
-  if (selMgr) {
-    (selMgr as any).selectionStart = { col: startCol, absoluteRow: startAbsRow };
-    (selMgr as any).selectionEnd = { col: endCol, absoluteRow: endAbsRow };
-  }
+  term.wasmTerm!.setSelectionRange({ x: startCol, y: startAbsRow }, { x: endCol, y: endAbsRow });
 }
 
 /**
@@ -578,16 +574,20 @@ async function withTerminal(
 
 /** A primary-button mouse event at canvas offset (x, y). */
 function mouseAt(type: string, target: EventTarget, x: number, y: number): void {
-  const event = new MouseEvent(type, { bubbles: true, button: 0, detail: 1 });
-  Object.defineProperty(event, 'offsetX', { value: x });
-  Object.defineProperty(event, 'offsetY', { value: y });
+  const event = new MouseEvent(type, {
+    bubbles: true,
+    button: 0,
+    buttons: type === 'mouseup' ? 0 : 1,
+    clientX: x,
+    clientY: y,
+  });
   target.dispatchEvent(event);
 }
 
-/** A primary-button mouse event at the centre of a cell. */
+/** A forward drag crossing the native selection threshold in the last cell. */
 function mouseAtCell(term: Terminal, type: string, target: EventTarget, col: number, row: number) {
   const { width, height } = term.renderer!.getMetrics();
-  mouseAt(type, target, (col + 0.5) * width, (row + 0.5) * height);
+  mouseAt(type, target, (col + (type === 'mousedown' ? 0.25 : 0.75)) * width, (row + 0.5) * height);
 }
 
 const bufferText = (term: Terminal, y: number) =>
@@ -786,24 +786,48 @@ describe('Selection anchored to content', () => {
     }));
 });
 
-describe('Auto-scroll', () => {
-  test('a near-edge drag on a viewport without history keeps its selected cells', () =>
-    withTerminal({ cols: 30, rows: 6 }, async (term, canvas) => {
-      term.write('alpha one\r\nbravo two\r\ncharlie three');
+describe('Native selection gestures', () => {
+  test('a drag includes only the crossed cell thresholds and can shrink back to nothing', () =>
+    withTerminal({ cols: 20, rows: 4 }, (term, canvas) => {
+      term.write('0123456789');
       const { width, height } = term.renderer!.getMetrics();
-      const setHeight = (value: number) =>
-        Object.defineProperty(canvas, 'clientHeight', { configurable: true, value });
-      const tick = () => new Promise((resolve) => setTimeout(resolve, 75)); // > one interval
-      mouseAt('mousedown', canvas, 3.5 * width, 1.5 * height);
-      // Row 1, inside the 30px top edge zone, then inside the bottom one: each
-      // starts auto-scroll, which is clamped and must not move the endpoint.
-      for (const canvasHeight of [6 * height, 2 * height]) {
-        setHeight(canvasHeight);
-        mouseAt('mousemove', canvas, 7.5 * width, height + 1);
-        await tick();
-        expect(term.getViewportY()).toBe(0);
-        expect(term.getSelection()).toBe('vo tw');
-      }
-      mouseAt('mouseup', document, 7.5 * width, height + 1);
+      const move = (col: number) => mouseAt('mousemove', canvas, col * width, height / 2);
+      mouseAt('mousedown', canvas, 2.5 * width, height / 2);
+      expect(term.getSelection()).toBe('');
+      move(6.5);
+      expect(term.getSelection()).toBe('2345');
+      move(6.9);
+      expect(term.getSelection()).toBe('23456');
+      move(2.5);
+      expect(term.hasSelection()).toBe(false);
+      mouseAt('mouseup', document, 2.5 * width, height / 2);
+    }));
+
+  test('double click follows a wrapped path and triple click respects an OSC 133 prompt', () =>
+    withTerminal({ cols: 12, rows: 4 }, (term, canvas) => {
+      term.write('\x1b]133;A\x07$ \x1b]133;B\x07cat /src/long/path');
+      const click = () => {
+        mouseAtCell(term, 'mousedown', canvas, 8, 0);
+        mouseAtCell(term, 'mouseup', document, 8, 0);
+      };
+      const selections: string[] = [];
+      term.onSelectionChange(() => selections.push(term.getSelection()));
+      click();
+      click();
+      click();
+      expect(selections).toEqual(['/src/long/path', 'cat /src/long/path']);
+    }));
+
+  test('a cancelled drag cannot extend or copy the next selection', () =>
+    withTerminal({ cols: 16, rows: 4 }, (term, canvas) => {
+      term.write('primary');
+      let changes = 0;
+      term.onSelectionChange(() => changes++);
+      mouseAtCell(term, 'mousedown', canvas, 1, 0);
+      term.write('\x1b[?1049h\x1b[Halternate');
+      term.wasmTerm!.setSelectionRange({ x: 0, y: 0 }, { x: 2, y: 0 });
+      mouseAtCell(term, 'mousemove', canvas, 6, 0);
+      mouseAtCell(term, 'mouseup', document, 6, 0);
+      expect([term.getSelection(), changes]).toEqual(['alt', 0]);
     }));
 });

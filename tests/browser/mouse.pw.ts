@@ -37,7 +37,7 @@ test('Shift+drag selects text locally while tracking is on and sends no input', 
   await term.writeAndSettle(`\x1b[5;1Hhello world\x1b[?1002h\x1b[?1006h`);
   await term.clearEvents();
   const from = await term.cellCenter(4, 0);
-  const to = await term.cellCenter(4, 4);
+  const to = await term.cellCenter(4, 5); // Stop before crossing the space.
   await harness.page.keyboard.down('Shift');
   await harness.page.mouse.move(from.x, from.y);
   await harness.page.mouse.down();

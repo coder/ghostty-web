@@ -1,22 +1,11 @@
-/**
- * Selection Manager - Handles text selection in the terminal
- *
- * Features:
- * - Mouse drag selection
- * - Double-click word selection
- * - Text extraction from terminal buffer
- * - Automatic clipboard copy
- * - Visual selection highlighting (integrated into CanvasRenderer cell rendering)
- * - Auto-scroll during drag selection
- */
-
+/** Browser input, clipboard and rendering adapter for Ghostty's tracked selection. */
 import { EventEmitter } from './event-emitter';
 import type { GhosttyTerminal } from './ghostty';
 import { shiftBypassesMouse } from './input-handler';
 import type { IEvent } from './interfaces';
 import type { CanvasRenderer } from './renderer';
 import type { Terminal } from './terminal';
-import type { GhosttyCell } from './types';
+import type { NativeSelectionEvent, ScreenPoint } from './vt/types';
 
 // ============================================================================
 // Type Definitions
@@ -29,12 +18,6 @@ export interface SelectionCoordinates {
   endRow: number;
 }
 
-/** A selection endpoint: column and absolute buffer row (history first, then the screen). */
-interface SelectionPoint {
-  col: number;
-  absoluteRow: number;
-}
-
 /** Integer in [min, max]; non-finite input becomes `min`. */
 function clampInt(value: number, min: number, max: number): number {
   return Number.isFinite(value) ? Math.max(min, Math.min(Math.floor(value), max)) : min;
@@ -45,154 +28,42 @@ function clampInt(value: number, min: number, max: number): number {
 // ============================================================================
 
 export class SelectionManager {
-  private terminal: Terminal;
-  private renderer: CanvasRenderer;
-  private wasmTerm: GhosttyTerminal;
-  private textarea: HTMLTextAreaElement;
-
-  // Selection state - coordinates are in ABSOLUTE buffer space (viewportY + viewportRow)
-  // This ensures selection persists correctly when scrolling.
-  //
-  // The terminal owns the selection: `selectionStart` (the anchor) and
-  // `selectionEnd` are accessors over the native, tracked selection. Reads
-  // re-query its endpoints (they move with content through output, history
-  // pruning and reflow, and a screen switch or reset clears them), so every
-  // consumer - renderer, API callers, event listeners - sees the current
-  // native state; writes install the new range natively. Only the anchoring
-  // and the copy text are native: which rows the public API and gestures
-  // select (the absolute rows computed below) is unchanged host policy.
-  private start: SelectionPoint | null = null;
-  private end: SelectionPoint | null = null;
-  /**
-   * Exactly one endpoint has been assigned (e.g. between the two
-   * assignments that start a selection). The terminal holds no selection then,
-   * so the JS half must not be overwritten by a re-read until it is completed.
-   */
-  private halfAssigned = false;
-  /** The viewport rows painted for the selection last frame. */
+  /** Last pointer location while the browser owns a left-button drag. */
+  private pointer?: MouseEvent;
+  private pressedCanvas = false;
+  private autoScrollInterval: ReturnType<typeof setInterval> | null = null;
   private paintedCoords: SelectionCoordinates | null = null;
-  private isSelecting: boolean = false;
-  private mouseDownX: number = 0;
-  private mouseDownY: number = 0;
-  private dragThresholdMet: boolean = false;
-  private mouseDownTarget: EventTarget | null = null; // Track where mousedown occurred
-
-  // Track rows that need redraw for clearing old selection
-  // Using a Set prevents the overwrite bug where mousemove would clobber
-  // the rows marked by clearSelection()
   private dirtySelectionRows: Set<number> = new Set();
 
   // Event emitter
   private selectionChangedEmitter = new EventEmitter<void>();
 
-  // Store bound event handlers for cleanup
-  private boundMouseUpHandler: ((e: MouseEvent) => void) | null = null;
-  private boundContextMenuHandler: ((e: MouseEvent) => void) | null = null;
-  private boundClickHandler: ((e: MouseEvent) => void) | null = null;
-  private boundDocumentMouseMoveHandler: ((e: MouseEvent) => void) | null = null;
-  // Anonymous listeners registered through listen(), removed on dispose()
   private registeredListeners: Array<[EventTarget, string, EventListener]> = [];
   // Pending context-menu restore (timer + one-shot listeners), cancelled on dispose()
   private contextMenuTimeout: ReturnType<typeof setTimeout> | null = null;
   private contextMenuReset: (() => void) | null = null;
 
-  // Auto-scroll state for drag selection
-  private autoScrollInterval: ReturnType<typeof setInterval> | null = null;
-  private autoScrollDirection: number = 0; // -1 = up, 0 = none, 1 = down
-  private static readonly AUTO_SCROLL_EDGE_SIZE = 30; // pixels from edge to trigger scroll
-
-  /**
-   * Get current viewport Y position (how many lines scrolled into history)
-   */
-  private getViewportY(): number {
-    const rawViewportY =
-      typeof (this.terminal as any).getViewportY === 'function'
-        ? (this.terminal as any).getViewportY()
-        : (this.terminal as any).viewportY || 0;
-    return Math.max(0, Math.floor(rawViewportY));
-  }
-
-  /**
-   * Convert viewport row to absolute buffer row
-   * Absolute row is an index into combined buffer: scrollback (0 to len-1) + screen (len to len+rows-1)
-   */
-  private viewportRowToAbsolute(viewportRow: number): number {
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    const viewportY = this.getViewportY();
-    return scrollbackLength + viewportRow - viewportY;
-  }
-
-  /**
-   * Convert absolute buffer row to viewport row (may be outside visible range)
-   */
-  private absoluteRowToViewport(absoluteRow: number): number {
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    const viewportY = this.getViewportY();
-    return absoluteRow - scrollbackLength + viewportY;
-  }
-  private static readonly AUTO_SCROLL_SPEED = 3; // lines per interval
-  private static readonly AUTO_SCROLL_INTERVAL = 50; // ms between scroll steps
-
   constructor(
-    terminal: Terminal,
-    renderer: CanvasRenderer,
-    wasmTerm: GhosttyTerminal,
-    textarea: HTMLTextAreaElement,
+    private readonly terminal: Terminal,
+    private readonly renderer: CanvasRenderer,
+    private readonly wasmTerm: GhosttyTerminal,
+    private readonly textarea: HTMLTextAreaElement,
     private readonly requestRender: () => void = () => {}
   ) {
-    this.terminal = terminal;
-    this.renderer = renderer;
-    this.wasmTerm = wasmTerm;
-    this.textarea = textarea;
-
-    // Attach mouse event listeners
     this.attachEventListeners();
   }
 
-  private get selectionStart(): SelectionPoint | null {
-    this.syncNative();
-    return this.start;
-  }
-
-  private set selectionStart(point: SelectionPoint | null) {
-    this.syncNative();
-    this.start = point;
-    this.pushNative();
-  }
-
-  private get selectionEnd(): SelectionPoint | null {
-    this.syncNative();
-    return this.end;
-  }
-
-  private set selectionEnd(point: SelectionPoint | null) {
-    this.syncNative();
-    this.end = point;
-    this.pushNative();
-  }
-
-  /** Re-read the terminal-owned endpoints (never reuse ones read before a mutation). */
-  private syncNative(): void {
-    if (this.halfAssigned) return;
-    const range = this.wasmTerm.getSelectionRange();
-    this.start = range ? { col: range.start.x, absoluteRow: range.start.y } : null;
-    this.end = range ? { col: range.end.x, absoluteRow: range.end.y } : null;
-  }
-
-  /** Install the JS endpoints (clamped to the active screen), or clear. */
-  private pushNative(): void {
-    this.halfAssigned = (this.start === null) !== (this.end === null);
-    if (!this.start || !this.end) {
-      this.wasmTerm.clearSelection();
-      return;
-    }
-    const cols = this.wasmTerm.cols;
+  /** Public select* methods supply absolute buffer rows, not pointer events. */
+  private selectRange(start: ScreenPoint, end: ScreenPoint): void {
+    this.cancelGesture();
     const lastRow = this.wasmTerm.getScrollbackLength() + this.wasmTerm.rows - 1;
-    const clamp = (p: SelectionPoint) => ({
-      x: clampInt(p.col, 0, cols - 1),
-      y: clampInt(p.absoluteRow, 0, lastRow),
+    const clamp = (p: ScreenPoint) => ({
+      x: clampInt(p.x, 0, this.wasmTerm.cols - 1),
+      y: clampInt(p.y, 0, lastRow),
     });
-    this.wasmTerm.setSelectionRange(clamp(this.start), clamp(this.end));
+    this.wasmTerm.setSelectionRange(clamp(start), clamp(end));
+    this.requestRender();
+    this.selectionChangedEmitter.fire();
   }
 
   /**
@@ -232,17 +103,10 @@ export class SelectionManager {
    * Check if there's an active selection
    */
   hasSelection(): boolean {
-    if (!this.selectionStart || !this.selectionEnd) {
-      // A selection that is gone (cleared, or dropped by the native terminal
-      // on a screen switch or reset) must also stop being painted.
-      this.trackPainted(null);
-      return false;
-    }
-
-    // Don't report selection until drag threshold is met (prevents flash on click)
-    if (this.isSelecting && !this.dragThresholdMet) return false;
-
-    return true;
+    if (this.wasmTerm.getSelectionRange()) return true;
+    // A screen switch or reset can drop the selection without a DOM event.
+    this.trackPainted(null);
+    return false;
   }
 
   /**
@@ -264,6 +128,7 @@ export class SelectionManager {
    * Clear the selection
    */
   clearSelection(): void {
+    this.cancelGesture();
     // The current range may have replaced an older range without a paint yet.
     // Erase what was actually shown, even while a new click is below drag threshold.
     this.trackPainted(null);
@@ -277,9 +142,7 @@ export class SelectionManager {
       }
     }
 
-    this.selectionStart = null;
-    this.selectionEnd = null;
-    this.isSelecting = false;
+    this.wasmTerm.clearSelection();
 
     // Force redraw of previously selected lines to clear the overlay
     this.requestRender();
@@ -295,13 +158,13 @@ export class SelectionManager {
     // The copy text comes from Ghostty's formatter, which trims trailing
     // blanks and blank trailing rows. (Upstream ghostty_terminal_select_all
     // would instead trim the range itself.)
-    this.selectionStart = { col: 0, absoluteRow: 0 };
-    this.selectionEnd = {
-      col: dims.cols - 1,
-      absoluteRow: this.wasmTerm.getScrollbackLength() + dims.rows - 1,
-    };
-    this.requestRender();
-    this.selectionChangedEmitter.fire();
+    this.selectRange(
+      { x: 0, y: 0 },
+      {
+        x: dims.cols - 1,
+        y: this.wasmTerm.getScrollbackLength() + dims.rows - 1,
+      }
+    );
   }
 
   /**
@@ -333,11 +196,8 @@ export class SelectionManager {
     endRow = Math.min(endRow, dims.rows - 1);
 
     // Convert viewport rows to absolute rows
-    const viewportY = this.getViewportY();
-    this.selectionStart = { col: column, absoluteRow: viewportY + row };
-    this.selectionEnd = { col: endCol, absoluteRow: viewportY + endRow };
-    this.requestRender();
-    this.selectionChangedEmitter.fire();
+    const viewportY = this.terminal.getViewportY();
+    this.selectRange({ x: column, y: viewportY + row }, { x: endCol, y: viewportY + endRow });
   }
 
   /**
@@ -360,10 +220,8 @@ export class SelectionManager {
     }
 
     // Convert viewport rows to absolute rows
-    this.selectionStart = { col: 0, absoluteRow: this.viewportRowToAbsolute(start) };
-    this.selectionEnd = { col: dims.cols - 1, absoluteRow: this.viewportRowToAbsolute(end) };
-    this.requestRender();
-    this.selectionChangedEmitter.fire();
+    const top = this.wasmTerm.getScrollState().offset;
+    this.selectRange({ x: 0, y: top + start }, { x: dims.cols - 1, y: top + end });
   }
 
   /**
@@ -437,42 +295,9 @@ export class SelectionManager {
   dispose(): void {
     this.selectionChangedEmitter.dispose();
 
-    // Release the terminal-owned selection (its tracked pins) with us.
-    this.start = null;
-    this.end = null;
-    this.halfAssigned = false;
-    this.isSelecting = false;
+    this.cancelGesture();
     this.wasmTerm.clearSelection();
 
-    // Stop auto-scroll if active
-    this.stopAutoScroll();
-
-    // Clean up document event listener
-    if (this.boundMouseUpHandler) {
-      document.removeEventListener('mouseup', this.boundMouseUpHandler);
-      this.boundMouseUpHandler = null;
-    }
-
-    // Clean up document mousemove listener
-    if (this.boundDocumentMouseMoveHandler) {
-      document.removeEventListener('mousemove', this.boundDocumentMouseMoveHandler);
-      this.boundDocumentMouseMoveHandler = null;
-    }
-
-    // Clean up context menu event listener
-    if (this.boundContextMenuHandler) {
-      const canvas = this.renderer.getCanvas();
-      canvas.removeEventListener('contextmenu', this.boundContextMenuHandler);
-      this.boundContextMenuHandler = null;
-    }
-
-    // Clean up document click listener
-    if (this.boundClickHandler) {
-      document.removeEventListener('click', this.boundClickHandler);
-      this.boundClickHandler = null;
-    }
-
-    // Remove anonymous canvas/document listeners
     for (const [target, type, listener] of this.registeredListeners) {
       target.removeEventListener(type, listener);
     }
@@ -518,239 +343,48 @@ export class SelectionManager {
   private attachEventListeners(): void {
     const canvas = this.renderer.getCanvas();
 
-    // Mouse down - start selection or clear existing
-    this.listen(canvas, 'mousedown', (e: MouseEvent) => {
-      if (this.applicationOwnsMouse(e)) return;
-      if (e.button === 0) {
-        // Left click only
-
-        // CRITICAL: Focus the terminal so it can receive keyboard input
-        // The canvas doesn't have tabindex, but the parent container does
-        if (canvas.parentElement) {
-          canvas.parentElement.focus();
-        }
-
-        const cell = this.pixelToCell(e.offsetX, e.offsetY);
-
-        // Always clear previous selection on new click
-        const hadSelection = this.hasSelection();
-        if (hadSelection) {
-          this.clearSelection();
-        }
-
-        // Start new selection (convert to absolute coordinates)
-        const absoluteRow = this.viewportRowToAbsolute(cell.row);
-        this.selectionStart = { col: cell.col, absoluteRow };
-        this.selectionEnd = { col: cell.col, absoluteRow };
-        this.isSelecting = true;
-        this.mouseDownX = e.offsetX;
-        this.mouseDownY = e.offsetY;
-        this.dragThresholdMet = false;
+    this.listen(canvas, 'mousedown', (e) => {
+      if (e.button !== 0) return;
+      // Match InputHandler: the press chooses the owner for the whole drag,
+      // even if Shift or application mouse modes change before release.
+      if (this.applicationOwnsMouse(e)) {
+        this.cancelGesture();
+        return;
       }
+      if (this.pointer) this.cancelGesture();
+      this.pointer = e;
+      this.gesture('PRESS', e);
+      this.requestRender();
     });
 
-    // Mouse move on canvas - update selection
-    this.listen(canvas, 'mousemove', (e: MouseEvent) => {
-      if (this.isSelecting) {
-        // Check if drag threshold has been met
-        if (!this.dragThresholdMet) {
-          const dx = e.offsetX - this.mouseDownX;
-          const dy = e.offsetY - this.mouseDownY;
-          // Use 50% of cell width as threshold to scale with font size
-          const threshold = this.renderer.getMetrics().width * 0.5;
-          if (dx * dx + dy * dy < threshold * threshold) {
-            return; // Below threshold, ignore
-          }
-          this.dragThresholdMet = true;
-        }
-
-        // Mark current selection rows as dirty before updating
-        this.markCurrentSelectionDirty();
-
-        const cell = this.pixelToCell(e.offsetX, e.offsetY);
-        const absoluteRow = this.viewportRowToAbsolute(cell.row);
-        this.selectionEnd = { col: cell.col, absoluteRow };
-        this.requestRender();
-
-        // Check if near edges for auto-scroll
-        this.updateAutoScroll(e.offsetY, canvas.clientHeight);
+    // One stream, including movement and release outside the canvas.
+    this.listen(document, 'mousemove', (e) => {
+      if (!this.pointer) return;
+      if (!(e.buttons & 1)) {
+        this.cancelGesture();
+        return;
+      }
+      this.pointer = e;
+      this.drag('DRAG');
+    });
+    this.listen(document, 'mouseup', (e) => {
+      if (!this.pointer || e.button !== 0) return;
+      this.pointer = undefined;
+      this.stopAutoScroll();
+      if (this.gesture('RELEASE', e) === 'cancelled') return;
+      // Copy once, on release, including after a word or line drag.
+      if (this.hasSelection()) {
+        const text = this.getSelection();
+        if (text) this.copyToClipboard(text);
+        this.selectionChangedEmitter.fire();
       }
     });
-
-    // Mouse leave - check for auto-scroll when leaving canvas during drag
-    this.listen(canvas, 'mouseleave', (e: MouseEvent) => {
-      if (this.isSelecting) {
-        // Determine scroll direction based on where mouse left
-        const rect = canvas.getBoundingClientRect();
-        if (e.clientY < rect.top) {
-          this.startAutoScroll(-1); // Scroll up
-        } else if (e.clientY > rect.bottom) {
-          this.startAutoScroll(1); // Scroll down
-        }
-      }
-    });
-
-    // Mouse enter - stop auto-scroll when mouse returns to canvas
-    this.listen(canvas, 'mouseenter', () => {
-      if (this.isSelecting) {
-        this.stopAutoScroll();
-      }
-    });
-
-    // Document-level mousemove for tracking mouse position during drag outside canvas
-    this.boundDocumentMouseMoveHandler = (e: MouseEvent) => {
-      if (this.isSelecting) {
-        // Check drag threshold (same as canvas mousemove)
-        if (!this.dragThresholdMet) {
-          const dx = e.clientX - (canvas.getBoundingClientRect().left + this.mouseDownX);
-          const dy = e.clientY - (canvas.getBoundingClientRect().top + this.mouseDownY);
-          const threshold = this.renderer.getMetrics().width * 0.5;
-          if (dx * dx + dy * dy < threshold * threshold) {
-            return;
-          }
-          this.dragThresholdMet = true;
-        }
-
-        const rect = canvas.getBoundingClientRect();
-
-        // Update selection based on clamped position
-        const clampedX = Math.max(rect.left, Math.min(e.clientX, rect.right));
-        const clampedY = Math.max(rect.top, Math.min(e.clientY, rect.bottom));
-
-        // Convert to canvas-relative coordinates
-        const offsetX = clampedX - rect.left;
-        const offsetY = clampedY - rect.top;
-
-        // Only update if mouse is outside the canvas
-        if (
-          e.clientX < rect.left ||
-          e.clientX > rect.right ||
-          e.clientY < rect.top ||
-          e.clientY > rect.bottom
-        ) {
-          // Update auto-scroll direction based on mouse position
-          if (e.clientY < rect.top) {
-            this.startAutoScroll(-1);
-          } else if (e.clientY > rect.bottom) {
-            this.startAutoScroll(1);
-          } else {
-            this.stopAutoScroll();
-          }
-
-          // Only update selection position if NOT auto-scrolling
-          // During auto-scroll, the scroll handler extends the selection
-          if (this.autoScrollDirection === 0) {
-            // Mark current selection rows as dirty before updating
-            this.markCurrentSelectionDirty();
-
-            const cell = this.pixelToCell(offsetX, offsetY);
-            const absoluteRow = this.viewportRowToAbsolute(cell.row);
-            this.selectionEnd = { col: cell.col, absoluteRow };
-            this.requestRender();
-          }
-        }
-      }
-    };
-    document.addEventListener('mousemove', this.boundDocumentMouseMoveHandler);
-
-    // Track mousedown on document to know if a click started inside the canvas
-    this.listen(document, 'mousedown', (e: MouseEvent) => {
-      this.mouseDownTarget = e.target;
-    });
-
-    // CRITICAL FIX: Listen for mouseup on DOCUMENT, not just canvas
-    // This catches mouseup events that happen outside the canvas (common during drag)
-    this.boundMouseUpHandler = (e: MouseEvent) => {
-      if (this.isSelecting) {
-        this.isSelecting = false;
-        this.stopAutoScroll();
-
-        // Check if this was a click without drag (threshold never met).
-        if (!this.dragThresholdMet) {
-          this.clearSelection();
-          return;
-        }
-
-        if (this.hasSelection()) {
-          const text = this.getSelection();
-          if (text) {
-            this.copyToClipboard(text);
-            this.selectionChangedEmitter.fire();
-          }
-        }
-      }
-    };
-    document.addEventListener('mouseup', this.boundMouseUpHandler);
-
-    // Handle click events for double-click (word) and triple-click (line) selection
-    // Use event.detail which browsers set to click count (1, 2, 3, etc.)
-    this.listen(canvas, 'click', (e: MouseEvent) => {
-      if (this.applicationOwnsMouse(e)) return;
-      // event.detail: 1 = single, 2 = double, 3 = triple click
-      if (e.detail === 2) {
-        // Double-click - select word
-        const cell = this.pixelToCell(e.offsetX, e.offsetY);
-        const word = this.getWordAtCell(cell.col, cell.row);
-
-        if (word) {
-          const absoluteRow = this.viewportRowToAbsolute(cell.row);
-          this.selectionStart = { col: word.startCol, absoluteRow };
-          this.selectionEnd = { col: word.endCol, absoluteRow };
-          this.requestRender();
-
-          const text = this.getSelection();
-          if (text) {
-            this.copyToClipboard(text);
-            this.selectionChangedEmitter.fire();
-          }
-        }
-      } else if (e.detail >= 3) {
-        // Triple-click (or more) - select line content (like native Ghostty)
-        const cell = this.pixelToCell(e.offsetX, e.offsetY);
-        const absoluteRow = this.viewportRowToAbsolute(cell.row);
-
-        // Find actual line length (exclude trailing empty cells)
-        // Use scrollback-aware line retrieval (like getSelection does)
-        const scrollbackLength = this.wasmTerm.getScrollbackLength();
-        let line: GhosttyCell[] | null = null;
-        if (absoluteRow < scrollbackLength) {
-          // Row is in scrollback
-          line = this.wasmTerm.getScrollbackLine(absoluteRow);
-        } else {
-          // Row is in screen buffer
-          const screenRow = absoluteRow - scrollbackLength;
-          line = this.wasmTerm.getLine(screenRow);
-        }
-        // Find last non-empty cell (-1 means empty line)
-        let endCol = -1;
-        if (line) {
-          for (let i = line.length - 1; i >= 0; i--) {
-            if (line[i] && line[i].codepoint !== 0 && line[i].codepoint !== 32) {
-              endCol = i;
-              break;
-            }
-          }
-        }
-
-        // Only select if line has content (endCol >= 0)
-        if (endCol >= 0) {
-          // Select line content only (not trailing whitespace)
-          this.selectionStart = { col: 0, absoluteRow };
-          this.selectionEnd = { col: endCol, absoluteRow };
-          this.requestRender();
-
-          const text = this.getSelection();
-          if (text) {
-            this.copyToClipboard(text);
-            this.selectionChangedEmitter.fire();
-          }
-        }
-      }
-    });
+    this.listen(window, 'blur', () => this.cancelGesture());
+    this.listen(canvas, 'pointercancel', () => this.cancelGesture());
 
     // Right-click (context menu) - position textarea to show browser's native menu
     // This allows Copy/Paste options to appear in the context menu
-    this.boundContextMenuHandler = (e: MouseEvent) => {
+    this.listen(canvas, 'contextmenu', (e) => {
       if (this.applicationOwnsMouse(e)) {
         e.preventDefault();
         return;
@@ -759,9 +393,6 @@ export class SelectionManager {
       this.cancelContextMenuReset();
 
       // Position textarea at mouse cursor
-      const canvas = this.renderer.getCanvas();
-      const rect = canvas.getBoundingClientRect();
-
       this.textarea.style.position = 'fixed';
       this.textarea.style.left = `${e.clientX}px`;
       this.textarea.style.top = `${e.clientY}px`;
@@ -816,163 +447,68 @@ export class SelectionManager {
       }, 10);
 
       // Don't prevent default - let browser show the context menu on the textarea
-    };
+    });
 
-    canvas.addEventListener('contextmenu', this.boundContextMenuHandler);
-
-    // Click outside canvas - clear selection
-    // This allows users to deselect by clicking anywhere outside the terminal
-    this.boundClickHandler = (e: MouseEvent) => {
-      // Don't clear selection if we're actively selecting
-      if (this.isSelecting) {
-        return;
+    this.listen(document, 'mousedown', (e) => {
+      this.pressedCanvas = e.composedPath().includes(canvas);
+      if (!this.pressedCanvas) this.cancelGesture();
+    });
+    this.listen(document, 'click', (e) => {
+      // A drag that began inside may finish (and generate a click) outside.
+      if (!this.pointer && !this.pressedCanvas && !e.composedPath().includes(canvas)) {
+        this.clearSelection();
       }
-
-      // A click is only valid for clearing selection if BOTH mousedown and mouseup
-      // happened outside the canvas. If mousedown was inside (drag selection),
-      // don't clear even if mouseup/click is outside.
-      const mouseDownWasInCanvas =
-        this.mouseDownTarget && canvas.contains(this.mouseDownTarget as Node);
-      if (mouseDownWasInCanvas) {
-        return;
-      }
-
-      // Check if the click is outside the canvas
-      const target = e.target as Node;
-      if (!canvas.contains(target)) {
-        // Clicked outside the canvas - clear selection
-        if (this.hasSelection()) {
-          this.clearSelection();
-        }
-      }
-    };
-
-    document.addEventListener('click', this.boundClickHandler);
+    });
   }
 
-  /**
-   * Mark current selection rows as dirty for redraw
-   */
-  private markCurrentSelectionDirty(): void {
-    const coords = this.normalizeSelection();
-    if (coords) {
-      for (let row = coords.startRow; row <= coords.endRow; row++) {
-        this.dirtySelectionRows.add(row);
-      }
-    }
+  private gesture(type: NativeSelectionEvent['type'], e: MouseEvent) {
+    const rect = this.renderer.getCanvas().getBoundingClientRect();
+    const { width: cellWidth, height: cellHeight } = this.renderer.getMetrics();
+    return this.wasmTerm.selectionGesture({
+      type,
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      cellWidth,
+      cellHeight,
+      timeMs: e.timeStamp,
+    });
   }
 
-  /**
-   * Update auto-scroll based on mouse Y position within canvas
-   */
-  private updateAutoScroll(offsetY: number, canvasHeight: number): void {
-    const edgeSize = SelectionManager.AUTO_SCROLL_EDGE_SIZE;
-
-    if (offsetY < edgeSize) {
-      // Near top edge - scroll up
-      this.startAutoScroll(-1);
-    } else if (offsetY > canvasHeight - edgeSize) {
-      // Near bottom edge - scroll down
-      this.startAutoScroll(1);
-    } else {
-      // In middle - stop scrolling
-      this.stopAutoScroll();
-    }
-  }
-
-  /**
-   * Start auto-scrolling in the given direction
-   */
-  private startAutoScroll(direction: number): void {
-    const viewportY = this.getViewportY();
-    const atBoundary =
-      direction < 0 ? viewportY >= this.wasmTerm.getScrollbackLength() : viewportY <= 0;
-    if (atBoundary) {
+  private drag(type: 'DRAG' | 'AUTOSCROLL_TICK'): void {
+    if (!this.pointer) return;
+    const before = type === 'AUTOSCROLL_TICK' ? this.terminal.getViewportY() : undefined;
+    const direction = this.gesture(type, this.pointer);
+    if (direction === 'cancelled') {
+      this.pointer = undefined;
       this.stopAutoScroll();
       return;
     }
-
-    // Don't restart if already scrolling in same direction
-    if (this.autoScrollInterval !== null && this.autoScrollDirection === direction) {
-      return;
+    // Ghostty keeps requesting ticks even at the history limit.
+    if (direction === 'none' || !this.canScroll(direction)) {
+      this.stopAutoScroll();
+    } else if (this.autoScrollInterval === null) {
+      // Same one-row cadence as Ghostty's termio/Thread.zig.
+      this.autoScrollInterval = setInterval(() => this.drag('AUTOSCROLL_TICK'), 15);
     }
-
-    // Stop any existing scroll
-    this.stopAutoScroll();
-
-    this.autoScrollDirection = direction;
-
-    // Start scrolling interval
-    this.autoScrollInterval = setInterval(() => {
-      if (!this.isSelecting) {
-        this.stopAutoScroll();
-        return;
-      }
-
-      // Scroll the terminal to reveal more content in the direction user is dragging
-      // autoScrollDirection: -1 = dragging up (wants to see history), 1 = dragging down (wants to see newer)
-      // scrollLines convention: negative = scroll up into history, positive = scroll down to newer
-      // So direction maps directly to scrollLines sign
-      const scrollAmount = SelectionManager.AUTO_SCROLL_SPEED * this.autoScrollDirection;
-      const before = this.getViewportY();
-      (this.terminal as any).scrollLines(scrollAmount);
-      if (this.getViewportY() === before) {
-        // A timed near-edge drag must not jump to a viewport corner when
-        // scrolling is clamped. Outside-canvas movement is handled separately.
-        this.stopAutoScroll();
-        return;
-      }
-
-      // Extend selection in the scroll direction
-      // Key insight: we need to EXTEND the selection, not reset it to viewport edge
-      if (this.selectionEnd) {
-        const dims = this.wasmTerm.getDimensions();
-        if (this.autoScrollDirection < 0) {
-          // Scrolling up - extend selection upward (decrease absoluteRow)
-          // Set to top of viewport, but only if it extends the selection
-          const topAbsoluteRow = this.viewportRowToAbsolute(0);
-          if (topAbsoluteRow < this.selectionEnd.absoluteRow) {
-            this.selectionEnd = { col: 0, absoluteRow: topAbsoluteRow };
-          }
-        } else {
-          // Scrolling down - extend selection downward (increase absoluteRow)
-          // Set to bottom of viewport, but only if it extends the selection
-          const bottomAbsoluteRow = this.viewportRowToAbsolute(dims.rows - 1);
-          if (bottomAbsoluteRow > this.selectionEnd.absoluteRow) {
-            this.selectionEnd = { col: dims.cols - 1, absoluteRow: bottomAbsoluteRow };
-          }
-        }
-      }
-
-      this.requestRender();
-    }, SelectionManager.AUTO_SCROLL_INTERVAL);
+    if (before !== undefined) this.terminal.syncSelectionViewport(before);
+    else this.requestRender();
   }
 
-  /**
-   * Stop auto-scrolling
-   */
+  private canScroll(direction: 'up' | 'down'): boolean {
+    const { offset, len, total } = this.wasmTerm.getScrollState();
+    return direction === 'up' ? offset > 0 : offset + len < total;
+  }
+
   private stopAutoScroll(): void {
-    if (this.autoScrollInterval !== null) {
-      clearInterval(this.autoScrollInterval);
-      this.autoScrollInterval = null;
-    }
-    this.autoScrollDirection = 0;
+    if (this.autoScrollInterval !== null) clearInterval(this.autoScrollInterval);
+    this.autoScrollInterval = null;
   }
 
-  /**
-   * Convert pixel coordinates to terminal cell coordinates
-   */
-  private pixelToCell(x: number, y: number): { col: number; row: number } {
-    const metrics = this.renderer.getMetrics();
-
-    const col = Math.floor(x / metrics.width);
-    const row = Math.floor(y / metrics.height);
-
-    // Clamp to terminal bounds
-    return {
-      col: Math.max(0, Math.min(col, this.terminal.cols - 1)),
-      row: Math.max(0, Math.min(row, this.terminal.rows - 1)),
-    };
+  /** @internal Drop the pointer stream without touching a replacement selection. */
+  cancelGesture(): void {
+    this.pointer = undefined;
+    this.stopAutoScroll();
+    this.wasmTerm.resetSelectionGesture();
   }
 
   /**
@@ -980,10 +516,10 @@ export class SelectionManager {
    * Returns coordinates in VIEWPORT space for rendering, clamped to visible area
    */
   private normalizeSelection(): SelectionCoordinates | null {
-    if (!this.selectionStart || !this.selectionEnd) return null;
-
-    let { col: startCol, absoluteRow: startAbsRow } = this.selectionStart;
-    let { col: endCol, absoluteRow: endAbsRow } = this.selectionEnd;
+    const range = this.wasmTerm.getSelectionRange();
+    if (!range) return null;
+    let { x: startCol, y: startAbsRow } = range.start;
+    let { x: endCol, y: endAbsRow } = range.end;
 
     // Swap if selection goes backwards
     if (startAbsRow > endAbsRow || (startAbsRow === endAbsRow && startCol > endCol)) {
@@ -992,8 +528,9 @@ export class SelectionManager {
     }
 
     // Convert to viewport coordinates
-    let startRow = this.absoluteRowToViewport(startAbsRow);
-    let endRow = this.absoluteRowToViewport(endAbsRow);
+    const top = this.wasmTerm.getScrollState().offset;
+    let startRow = startAbsRow - top;
+    let endRow = endAbsRow - top;
 
     // Clamp to visible viewport range
     const dims = this.wasmTerm.getDimensions();
@@ -1015,48 +552,6 @@ export class SelectionManager {
     }
 
     return { startCol, startRow, endCol, endRow };
-  }
-
-  /**
-   * Get word boundaries at a cell position
-   */
-  private getWordAtCell(col: number, row: number): { startCol: number; endCol: number } | null {
-    const absoluteRow = this.viewportRowToAbsolute(row);
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    let line: GhosttyCell[] | null;
-    if (absoluteRow < scrollbackLength) {
-      line = this.wasmTerm.getScrollbackLine(absoluteRow);
-    } else {
-      const screenRow = absoluteRow - scrollbackLength;
-      line = this.wasmTerm.getLine(screenRow);
-    }
-    if (!line) return null;
-
-    // Word characters: letters, numbers, and common path/URL characters
-    // Matches native Ghostty behavior where double-click selects entire paths
-    // Includes: / (path sep), . (extensions), ~ (home), @ (emails), + (encodings)
-    const isWordChar = (cell: GhosttyCell) => {
-      if (!cell || cell.codepoint === 0) return false;
-      const char = String.fromCodePoint(cell.codepoint);
-      return /[\w\-./~@+]/.test(char);
-    };
-
-    // Only return if we're actually on a word character
-    if (!isWordChar(line[col])) return null;
-
-    // Find start of word
-    let startCol = col;
-    while (startCol > 0 && isWordChar(line[startCol - 1])) {
-      startCol--;
-    }
-
-    // Find end of word
-    let endCol = col;
-    while (endCol < line.length - 1 && isWordChar(line[endCol + 1])) {
-      endCol++;
-    }
-
-    return { startCol, endCol };
   }
 
   /**

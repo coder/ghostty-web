@@ -53,6 +53,7 @@ import type {
   NativeRenderView,
   NativeScrollCommand,
   NativeScrollState,
+  NativeSelectionEvent,
   ScreenPoint,
   ScreenSelection,
 } from './types';
@@ -383,7 +384,7 @@ class Scratch {
       return at;
     };
     const rel = {
-      out: take(16),
+      out: take(Math.max(16, L.gestureGeometry.size, L.surfacePosition.size)),
       out2: take(16),
       iterRef: take(8),
       cellsRef: take(8),
@@ -542,6 +543,8 @@ export class NativeTerminal {
   private readonly selectionText: GrowBuffer;
   private readonly searches = new Set<NativeSearch>();
   private selectionOwner?: NativeSearch;
+  private gesture = 0;
+  private readonly gestureEvents = new Map<NativeSelectionEvent['type'], number>();
   private cols = 0;
   private rows = 0;
   /** Real cell metrics from the host; null until known (size reports decline). */
@@ -902,6 +905,10 @@ export class NativeTerminal {
     const ex = this.abi.exports;
     for (const search of this.searches) search.dispose();
     if (this.handle) this.instance.unregister(this.handle);
+    for (const event of this.gestureEvents.values()) ex.ghostty_selection_gesture_event_free(event);
+    this.gestureEvents.clear();
+    if (this.gesture) ex.ghostty_selection_gesture_free(this.gesture, this.handle);
+    this.gesture = 0;
     if (this.mouseProbeEvent) ex.ghostty_mouse_event_free(this.mouseProbeEvent);
     if (this.mouseProbe) ex.ghostty_mouse_encoder_free(this.mouseProbe);
     this.mouseProbe = this.mouseProbeEvent = 0;
@@ -1397,6 +1404,111 @@ export class NativeTerminal {
   // ==========================================================================
   // Selection (terminal-owned: tracked pins follow output, pruning and reflow)
   // ==========================================================================
+
+  resetSelectionGesture(): void {
+    if (this.gesture) this.abi.exports.ghostty_selection_gesture_reset(this.gesture, this.handle);
+  }
+
+  /** One native pointer stream per terminal; event handles have a fixed type and are reusable. */
+  selectionGesture({
+    type,
+    x,
+    y,
+    cellWidth,
+    cellHeight,
+    timeMs,
+  }: NativeSelectionEvent): 'none' | 'up' | 'down' | 'cancelled' {
+    if (this.instance.writing) {
+      throw new Error('libghostty-vt: selection gesture while a write is in progress');
+    }
+    const { abi, L } = this;
+    const ex = abi.exports;
+    const s = this.scratch!;
+    this.gesture ||= abi.newHandle(ex.ghostty_selection_gesture_new, 'selection_gesture_new');
+    if (type !== 'PRESS') {
+      // Never overwrite or copy another screen's selection after a screen switch/reset.
+      const anchor = ex.ghostty_selection_gesture_get(
+        this.gesture,
+        this.handle,
+        L.gestureData.ANCHOR,
+        s.gridRef
+      );
+      if (anchor === L.result.NO_VALUE) {
+        this.resetSelectionGesture();
+        return 'cancelled';
+      }
+      abi.check(anchor, 'selection_gesture_get ANCHOR');
+    }
+    let event = this.gestureEvents.get(type);
+    if (!event) {
+      event = abi.newHandle(
+        ex.ghostty_selection_gesture_event_new,
+        'selection_gesture_event_new',
+        L.gestureType[type]
+      );
+      this.gestureEvents.set(type, event);
+    }
+    // Each setter copies its value, so the next option can reuse the scratch slot.
+    const set = (key: keyof NativeLayout['gestureOption'], ptr = s.out) => {
+      abi.check(
+        ex.ghostty_selection_gesture_event_set(event, L.gestureOption[key], ptr),
+        `selection_gesture_event_set ${key}`
+      );
+    };
+    const col = Math.max(0, Math.min(this.cols - 1, Math.floor(x / cellWidth)));
+    const row = Math.max(0, Math.min(this.rows - 1, Math.floor(y / cellHeight)));
+    if (type === 'AUTOSCROLL_TICK') {
+      // Ghostty scrolls first, then resolves this coordinate in the new viewport.
+      abi.view().setUint16(s.point + L.point.x, col, true);
+      abi.view().setUint32(s.point + L.point.y, row, true);
+      set('VIEWPORT', s.point);
+    } else {
+      this.gridRef(L.pointTag.VIEWPORT, col, row);
+      set('REF', s.gridRef);
+    }
+    if (type !== 'RELEASE') {
+      abi.view().setFloat64(s.out + L.surfacePosition.x, x, true);
+      abi.view().setFloat64(s.out + L.surfacePosition.y, y, true);
+      set('POSITION');
+    }
+    if (type === 'PRESS') {
+      // Surface.zig uses one cell and the OS click interval (500 ms fallback).
+      abi.view().setFloat64(s.out, cellWidth, true);
+      set('REPEAT_DISTANCE');
+      abi.view().setBigUint64(s.out, 500_000_000n, true);
+      set('REPEAT_INTERVAL_NS');
+      abi.view().setBigUint64(s.out, BigInt(Math.round(timeMs * 1_000_000)), true);
+      set('TIME_NS');
+    } else if (type !== 'RELEASE') {
+      const G = L.gestureGeometry;
+      const view = abi.view();
+      view.setUint32(s.out + G.columns, this.cols, true);
+      view.setUint32(s.out + G.cell_width, cellWidth, true);
+      view.setUint32(s.out + G.padding_left, 0, true);
+      view.setUint32(s.out + G.screen_height, this.rows * cellHeight, true);
+      set('GEOMETRY');
+    }
+
+    const result = ex.ghostty_selection_gesture_event(
+      this.gesture,
+      this.handle,
+      event,
+      s.selection
+    );
+    if (result !== L.result.NO_VALUE) abi.check(result, `selection_gesture_event ${type}`);
+    // Release only ends the drag. For press/drag, no value clears the old range
+    // (including when dragging back below the native within-cell threshold).
+    if (type === 'RELEASE') return 'none';
+    if (type === 'AUTOSCROLL_TICK') this.stale = true;
+    this.set('SELECTION', result === L.result.NO_VALUE ? 0 : s.selection);
+    this.selectionOwner = undefined;
+    if (type === 'PRESS') return 'none';
+    abi.check(
+      ex.ghostty_selection_gesture_get(this.gesture, this.handle, L.gestureData.AUTOSCROLL, s.out),
+      'selection_gesture_get AUTOSCROLL'
+    );
+    return L.gestureScroll.get(abi.view().getInt32(s.out, true)) ?? 'none';
+  }
 
   createSearch(): NativeSearch {
     const ex = this.abi.exports;

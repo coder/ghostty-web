@@ -207,6 +207,10 @@ replaying suppressed replies when re-enabled.
 
 ## Selection and synchronized output
 
+Ghostty interprets mouse selection gestures. Double-click selects a word, including
+across soft wraps. Triple-click selects a logical line. Keep dragging after either
+press to extend by whole words or lines. The browser copies the selection on release.
+
 Selection text comes from Ghostty's formatter, with complete graphemes, joined
 soft wraps and no wide-character spacer artifacts. Selection anchors follow
 output and reflow; history pruning follows Ghostty's endpoint-clamping behavior.

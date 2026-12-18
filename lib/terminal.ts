@@ -1049,13 +1049,20 @@ export class Terminal implements ITerminalCore {
   // Selection API (xterm.js compatible)
   // ==========================================================================
 
-  /** @internal Search has already moved the native viewport and selection. */
-  notifySearchSelection(previousOffset: number): void {
+  /** @internal Search and selection autoscroll already moved the native viewport. */
+  syncSelectionViewport(previousOffset: number): void {
     if (this.isDisposed || !this.surface) return;
     this.surface.resetWheel();
     if (this.surface.offset !== previousOffset) this.scrollbar?.noteActivity();
     this.rendererThread?.wakeup();
     this.surface.sync();
+  }
+
+  /** @internal Publish a completed native search selection. */
+  notifySearchSelection(previousOffset: number): void {
+    if (this.isDisposed || !this.surface) return;
+    this.selectionManager?.cancelGesture();
+    this.syncSelectionViewport(previousOffset);
     this.selectionChangeEmitter.fire(undefined, () => !this.isDisposed);
   }
 

@@ -126,6 +126,14 @@ a delayed refocus.
 
 ### Selection
 
+- Mouse selection uses Ghostty's native gestures. Double-click selects `key=value`
+  as one word and follows soft wraps. Triple-click selects the logical line,
+  preserving indentation and respecting shell prompt boundaries. Drag after either
+  press to extend by whole words or lines.
+- A drag selects cells whose threshold the pointer crosses. Dragging between the
+  centers of `2` and `6` in `0123456789` now copies `2345`, not `23456`.
+  Dragging past the viewport edge scrolls one row at a time and keeps the pointer
+  column instead of extending to the corner.
 - The terminal owns the selection: its endpoints follow output and reflow, pruned
   endpoints move to the oldest retained row, and switching screens or resetting
   clears it (without an `onSelectionChange` event).
@@ -195,8 +203,6 @@ terminal's native state, or `ghostty.restoreTerminal(bytes)` for a low-level
   an already-enabled mode are not reported as new enables, and enable-triggered
   reports follow the write's queued replies rather than their exact position in the
   stream.
-- Selection gestures (word and line selection, drag auto-scroll) remain
-  ghostty-web's host policy rather than Ghostty's native gesture handling.
 - Application wheel reports stay one per DOM event; mode 1007 (alternate scroll) and
   per-row wheel reporting are unchanged.
 - Shell-integration niceties of Ghostty's desktop app (follow hooks before ED2,

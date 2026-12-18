@@ -130,12 +130,12 @@ test('dragging past the top edge auto-scrolls and extends the selection into his
   expect(scrollbackLength, 'history-rows').toStrictEqual(24);
   const seed = `seed-${Math.random()}`;
   await seedClipboard(harness, seed);
-  const anchor = cellPoint(g, 4, 5, 0.25); // line 28, column 5
+  const anchor = cellPoint(g, 4, 5, 0.75); // line 28, column 5
   const mouse = harness.page.mouse;
   await mouse.move(anchor.x, anchor.y);
   await mouse.down();
   await mouse.move(anchor.x, anchor.y - g.cellH, { steps: 2 });
-  await mouse.move(anchor.x, g.rect.top - 40, { steps: 3 });
+  await mouse.move(cellPoint(g, 0, 5, 0.25).x, g.rect.top - 40, { steps: 3 });
   await harness.page.waitForFunction(
     ([id, top]) => window.__ghosttyHarness.viewport(id).viewportY === top,
     [term.id, scrollbackLength] as const,
@@ -144,11 +144,7 @@ test('dragging past the top edge auto-scrolls and extends the selection into his
   await mouse.up();
   const copied = await copiedText(harness, seed);
   const lines = copied.split('\n');
-  // Start column at the clamped top edge is policy; the content between is not.
-  expect(
-    lineText(0).endsWith(lines[0]) && lines[0].length > 0,
-    'first-line-is-suffix-of-line-0'
-  ).toStrictEqual(true);
+  expect(lines[0], 'autoscroll-keeps-pointer-column').toBe(lineText(0).slice(5));
   expect(lines.slice(1, -1), 'middle-lines').toStrictEqual(
     Array.from({ length: 27 }, (_, k) => lineText(k + 1))
   );
@@ -159,7 +155,7 @@ test('dragging past the top edge auto-scrolls and extends the selection into his
   );
 });
 
-test('double click respects word boundaries and triple click copies only the indented physical row in history', async ({
+test('double click selects a token and triple click follows the indented logical line through history', async ({
   harness,
 }) => {
   const term = await textTerminal(harness, 16, 3, '  key=value more than one row\r\nlast\r\n');
@@ -167,7 +163,26 @@ test('double click respects word boundaries and triple click copies only the ind
   await term.settle();
   const { x, y } = await term.cellCenter(0, 3);
   await harness.page.mouse.dblclick(x, y);
-  expect(await term.selection()).toBe('key');
-  await harness.page.mouse.click(x, y, { clickCount: 3 });
-  expect(await term.selection()).toBe('  key=value more');
+  expect(await term.selection()).toBe('key=value');
+  await harness.page.mouse.click(x, y); // Third press, regardless of DOM click detail.
+  expect(await term.selection()).toBe('  key=value more than one row');
+});
+
+test('dragging the second press extends by whole Unicode words and copies on release', async ({
+  harness,
+}) => {
+  const term = await textTerminal(harness, 30, 4, 'one 日本語 and café two');
+  const start = await term.cellCenter(0, 6);
+  const end = await term.cellCenter(0, 15);
+  const mouse = harness.page.mouse;
+  await seedClipboard(harness, 'seed');
+  await mouse.click(start.x, start.y);
+  await mouse.down();
+  expect(await term.selection()).toBe('日本語');
+  await mouse.move(end.x, end.y);
+  expect(await term.selection()).toBe('日本語 and café');
+  expect(await harness.page.evaluate(() => navigator.clipboard.readText())).toBe('seed');
+  await mouse.up();
+  expect(await copiedText(harness, 'seed')).toBe('日本語 and café');
+  expect(await term.selection()).toBe('日本語 and café');
 });

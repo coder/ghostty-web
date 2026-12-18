@@ -8,8 +8,8 @@
  * tracking mode where any reset turns reporting off.
  */
 import { describe, expect, test } from 'bun:test';
-import type { Terminal } from '../../lib/index';
-import { withTerminal } from './support/terminal';
+import { SearchAddon, type Terminal } from '../../lib/index';
+import { trackTimers, withTerminal } from './support/terminal';
 
 type Session = {
   term: Terminal;
@@ -22,7 +22,7 @@ type Session = {
 const SGR = '\x1b[?1000h\x1b[?1006h';
 
 function session(
-  body: (s: Session) => void,
+  body: (s: Session) => void | Promise<void>,
   options: { cols?: number; disableStdin?: boolean } = {}
 ): Promise<void> {
   return withTerminal(
@@ -40,9 +40,6 @@ function session(
           clientY: (row - 0.5) * height,
           ...init,
         });
-        // Happy DOM omits the canvas-relative coordinates used for selection.
-        Object.defineProperty(event, 'offsetX', { value: event.clientX });
-        Object.defineProperty(event, 'offsetY', { value: event.clientY });
         (outside ? document : canvas).dispatchEvent(event);
       };
       const wheel: Session['wheel'] = (dx, dy, init = {}) => {
@@ -71,7 +68,7 @@ function session(
         }
         canvas.dispatchEvent(event);
       };
-      body({ term, data, mouse, wheel });
+      return body({ term, data, mouse, wheel });
     }
   );
 }
@@ -248,7 +245,7 @@ describe('mouse: XTSHIFTESCAPE', () => {
       mouse('mousemove', 3, 1, { ...shift, buttons: 1 });
       mouse('mouseup', 3, 1, shift);
       expect(data).toEqual([]);
-      expect(term.getSelection()).toBe('sam');
+      expect(term.getSelection()).toBe('sa');
       mouse('mousemove', 5, 1, shift);
       expect(data).toEqual(['\x1b[<39;5;1M']);
     }));
@@ -281,18 +278,70 @@ describe('mouse: XTSHIFTESCAPE', () => {
       mouse('mousedown', 1, 1, { ...shift, buttons: 1 });
       mouse('mousemove', 3, 1, { ...shift, buttons: 1 });
       mouse('mouseup', 3, 1, shift);
-      expect(term.getSelection()).toBe('sam');
+      expect(term.getSelection()).toBe('sa');
       term.write(SGR);
       term.options.disableStdin = true;
       mouse('mousedown', 8, 1, { ...shift, buttons: 1 });
-      mouse('mousemove', 11, 1, { ...shift, buttons: 1 });
-      mouse('mouseup', 11, 1, shift);
+      mouse('mousemove', 12, 1, { ...shift, buttons: 1 });
+      mouse('mouseup', 12, 1, shift);
       expect(term.getSelection()).toBe('text');
       expect(data).toEqual([]);
     }));
 });
 
 describe('mouse: drag ownership', () => {
+  test('edge dragging publishes one row per tick, stops at the limit and cancels on blur', () =>
+    session(async ({ term, mouse }) => {
+      term.write(Array.from({ length: 12 }, (_, i) => `line${i}`).join('\r\n'));
+      const timers = trackTimers();
+      try {
+        const scrolls: [number, string][] = [];
+        const top = new Promise<void>((resolve) => {
+          term.onScroll((offset) => {
+            scrolls.push([offset, term.getSelection().split('\n')[0]]);
+            if (offset === 2) resolve();
+          });
+        });
+        mouse('mousedown', 4, 4, { buttons: 1 });
+        mouse('mousemove', 2, 1, { buttons: 1 });
+        expect(timers.pending()).not.toContain('interval');
+        mouse('mousemove', 2, 0, { buttons: 1 }, true);
+        await top;
+        expect(scrolls).toEqual([
+          [1, 'ine1'],
+          [2, 'ine0'],
+        ]);
+        expect(timers.pending()).not.toContain('interval');
+        mouse('mousemove', 2, 11, { buttons: 1 }, true);
+        expect(timers.pending()).toContain('interval');
+        window.dispatchEvent(new Event('blur'));
+        expect(timers.pending()).not.toContain('interval');
+      } finally {
+        timers.restore();
+      }
+    }));
+
+  test('a search cancels a pending drag and clearing it leaves a later drag intact', () =>
+    session(({ term, mouse }) => {
+      const search = new SearchAddon();
+      term.loadAddon(search);
+      term.write('sample text');
+      const selections: string[] = [];
+      term.onSelectionChange(() => selections.push(term.getSelection()));
+      mouse('mousedown', 1, 1, { buttons: 1 });
+      mouse('mousemove', 4, 1, { buttons: 1 });
+      search.findNext('text');
+      mouse('mouseup', 4, 1);
+      expect(selections).toEqual(['text']);
+
+      mouse('mousedown', 1, 1, { buttons: 1 });
+      mouse('mousemove', 4, 1, { buttons: 1 });
+      mouse('mouseup', 4, 1);
+      search.clear();
+      expect(term.getSelection()).toBe('sam');
+      expect(selections).toEqual(['text', 'sam']);
+    }));
+
   test('a tracking drag never starts a local selection and keeps its release outside the canvas', () =>
     session(({ term, data, mouse }) => {
       term.write('selection text\r\n\x1b[?1002h\x1b[?1006h');

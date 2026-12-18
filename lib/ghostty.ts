@@ -37,6 +37,7 @@ import type {
   NativeRenderView,
   NativeScrollCommand,
   NativeScrollState,
+  NativeSelectionEvent,
   RawExports,
   ScreenPoint,
   ScreenSelection,
@@ -635,6 +636,18 @@ export class GhosttyTerminal {
   // ==========================================================================
   // Selection (terminal-owned, follows its content)
   // ==========================================================================
+
+  /** @internal Apply one pointer event to the native, tracked selection. */
+  selectionGesture(event: NativeSelectionEvent) {
+    this.assertLive();
+    return this.impl.selectionGesture(event);
+  }
+
+  /** @internal Abandon a drag or click sequence without changing the selection. */
+  resetSelectionGesture(): void {
+    this.assertLive();
+    this.impl.resetSelectionGesture();
+  }
 
   /** @internal Create an independent find session for SearchAddon. */
   createSearch(): NativeSearch {
