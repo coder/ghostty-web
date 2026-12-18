@@ -8,10 +8,10 @@ and how the WASM is built and pinned.
 
 ## Upgrading
 
-- **The public API is source-compatible.** `Terminal`, `Ghostty`, `GhosttyTerminal`,
-  `KeyEncoder`, `CanvasRenderer`, `InputHandler`, `SelectionManager` and the public
-  cell and enum shapes keep their constructors and methods. ghostty-web's public
-  numeric `Key` values are kept and translated to upstream values by name.
+- `Terminal` keeps the xterm-shaped API. If you type the resolved options, use
+  `Terminal['options']` instead of `Required<ITerminalOptions>`. `snapshot` is a
+  constructor input, not a mutable option. If you use `CanvasRenderer` directly,
+  see [Low-level API](#low-level-api) for viewport and cursor changes.
 - **Serve the `ghostty-vt.wasm` of the same package version.** The old WASM is not
   interchangeable: at load, the module's exports and its own `ghostty_type_json()`
   layout manifest are validated, and a malformed or mismatched WASM throws
@@ -20,8 +20,7 @@ and how the WASM is built and pinned.
   upstream API.
 - **`smoothScrollDuration` is deprecated.** It is still accepted, but has no effect:
   scrolling is immediate (see below).
-- **Optional:** subscribe to `onBinary` if you use applications that request classic
-  X10 mouse reporting (see [Mouse](#mouse)).
+- Forward **both** `onData` and `onBinary` for classic mouse reporting (see [Mouse](#mouse)).
 
 ## Behavior changes
 
@@ -30,9 +29,14 @@ and how the WASM is built and pinned.
 `scrollback` is Ghostty's **approximate physical-line budget** (default 10000).
 Ghostty allocates and prunes whole pages, so the history actually retained varies
 with terminal width and content; it is neither an exact maximum nor a guaranteed
-minimum. (The patched engine misread the option as a byte count.) `scrollback: 0`
-disables history. `getScrollbackLength()` and the buffer APIs report the rows
-actually retained; there is no hidden JavaScript clamp.
+minimum. The patched engine treated positive values as bytes, so the same value
+may now retain more history and use more memory.
+
+**Zero used to mean unlimited. It now disables history.** Use `Infinity` for
+unlimited history. Changing `term.options.scrollback` applies immediately to the
+primary screen, even while an alternate-screen program is running. Lowering the
+budget can discard older pages. Setting it to zero clears history, not the active
+screen. Raising it won't recover discarded lines.
 
 ### Scrolling and the viewport
 
@@ -68,6 +72,10 @@ for presses that were forwarded to the terminal (never for host shortcuts or
 copy/paste). Custom key handlers, copy/paste shortcuts, dead keys, IME composition
 and `beforeinput` remain browser-owned.
 
+Handled key events no longer bubble to parent elements. Use a capture-phase
+listener for host shortcuts or `attachCustomKeyEventHandler` to intercept a key
+before the terminal encodes it.
+
 ConPTY hosts can opt into Windows input records with `win32InputMode: true`.
 This needs DEC mode 9001 as well; Kitty keyboard flags take precedence. The
 low-level `KeyEncoder` accepts `KeyEncoderOption.WIN32_INPUT` and optional
@@ -93,8 +101,10 @@ format, out-of-view handling and per-cell motion deduplication come from Ghostty
   them as bytes, for example
   `Uint8Array.from(data, (c) => c.charCodeAt(0))` in a browser or
   `Buffer.from(data, 'latin1')` in Node; never encode them as UTF-8. Without an
-  `onBinary` subscriber such reports are withheld. SGR, URXVT, SGR-pixels and UTF8
-  formats continue on `onData`.
+  `onBinary` subscriber such reports are withheld. A press near the left edge can
+  arrive on `onData` and its release near the right edge on `onBinary`. Forward
+  both in order or an application can miss the release. SGR, URXVT, SGR-pixels
+  and UTF8 formats continue on `onData`.
 
 ### Paste
 
@@ -150,7 +160,9 @@ The canvas keeps showing the frame captured when a hold begins, while buffer rea
 selection and replies stay live. The hold ends when the program releases it, on
 reset, resize or cell-size change, or after a one-second timeout measured at draw
 time. Scrolling into history or showing a selection displays live content rather
-than mixing live and held rows.
+than mixing live and held rows. While a frozen frame is visible, local link hover,
+activation and mouse selection wait for a live paint. A click that started on a
+frozen frame is discarded, not replayed against new content.
 
 ### Appearance
 
@@ -174,6 +186,12 @@ link provider for other protocols.
 
 ### Low-level API
 
+- When rendering a `GhosttyTerminal`, `CanvasRenderer.render()` uses the native
+  viewport, not the `viewportY` argument or the provider's history rows. Call
+  `wasmTerm.scrollViewport({ kind: 'delta', rows: -1 })` before rendering to move
+  up a row, or use `{ kind: 'bottom' }` to resume following output.
+- Set cursor defaults on the terminal, e.g. `wasmTerm.setDefaultCursorStyle('bar', true)`.
+  Native cursor state takes precedence over `CanvasRenderer` options.
 - `GhosttyTerminal.getLine`, `getViewport`, `getCursor`, `getGrapheme*`,
   `getHyperlinkUri` and `isRowWrapped` keep their active-screen meaning while the
   viewport is scrolled back.

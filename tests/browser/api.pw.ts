@@ -67,3 +67,30 @@ test('Ctrl+click on an OSC 8 https link opens it', async ({ harness }) => {
   await harness.page.waitForFunction(() => window.__ghosttyHarness.openedUrls().length > 0);
   expect(await harness.openedUrls(), 'opened').toStrictEqual(['https://example.com/']);
 });
+
+test('held output cannot expose pending links or copy pending text', async ({ harness }) => {
+  await harness.spyWindowOpen();
+  const term = await harness.create({ cols: 36, rows: 4 });
+  const old = osc8('https://old.invalid/', 'old');
+  const next = osc8('https://new.invalid/', 'new');
+  await term.writeAndSettle(`${old}\r\nplain text`);
+  const p = await term.cellCenter(0, 1);
+  const mouse = harness.page.mouse;
+  const cursor = () =>
+    harness.page.evaluate(
+      ({ x, y }) => (document.elementFromPoint(x, y) as HTMLElement).style.cursor,
+      p
+    );
+  await mouse.move(p.x, p.y);
+  expect(await cursor()).toBe('pointer');
+  await term.writeAndSettle(`\x1b[?2026h\x1b[2J\x1b[H${next}\r\nhttps://hidden.invalid/`);
+  expect(await cursor()).toBe('text');
+  await ctrlClick(term, 0, 1);
+  await ctrlClick(term, 1, 2);
+  await mouse.dblclick(p.x, p.y);
+  expect(await term.hasSelection()).toBe(false);
+  expect(await harness.openedUrls()).toEqual([]);
+  await term.writeAndSettle('\x1b[?2026l');
+  await ctrlClick(term, 0, 1);
+  expect(await harness.openedUrls()).toEqual(['https://new.invalid/']);
+});

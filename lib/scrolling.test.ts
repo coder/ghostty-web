@@ -31,6 +31,50 @@ describe('Terminal Scrolling', () => {
     }
   });
 
+  test('changing the scrollback budget prunes the native viewport before notifying observers', () => {
+    terminal.write(Array.from({ length: 2000 }, (_, i) => `${i}\r\n`).join(''));
+    terminal.scrollToTop();
+    const view = terminal.wasmTerm!.getRenderView();
+    const firstRow = () =>
+      view
+        .getLine(0)!
+        .map((c) => String.fromCodePoint(c.codepoint || 32))
+        .join('')
+        .trim();
+    expect(firstRow()).toBe('0');
+    const scrolls: [number, number, string][] = [];
+    terminal.onScroll((offset) => scrolls.push([offset, terminal.options.scrollback, firstRow()]));
+    terminal.options.scrollback = 100;
+    const retained = terminal.getScrollbackLength();
+    expect(retained).toBeLessThan(1000); // Ghostty prunes whole pages.
+    expect(scrolls).toEqual([[retained, 100, String(2000 - terminal.rows + 1 - retained)]]);
+
+    terminal.options.scrollback = 0;
+    expect(terminal.getScrollbackLength()).toBe(0);
+    expect(terminal.viewportY).toBe(0);
+    expect(firstRow()).toBe('1977');
+    terminal.reset();
+    terminal.write('more\r\n'.repeat(200));
+    expect(terminal.getScrollbackLength()).toBe(0);
+    terminal.options.scrollback = Number.POSITIVE_INFINITY;
+    terminal.write('more\r\n'.repeat(200));
+    expect(terminal.getScrollbackLength()).toBe(200);
+  });
+
+  test('scrollback updates target primary history even on the alternate screen', () => {
+    terminal.write('main\r\n'.repeat(100));
+    terminal.write('\x1b[?1049h');
+    terminal.options.scrollback = 0;
+    terminal.write('\x1b[?1049l');
+    expect(terminal.getScrollbackLength()).toBe(0);
+    expect(() => {
+      terminal.options.scrollback = -1;
+    }).toThrow(RangeError);
+    expect(terminal.options.scrollback).toBe(0);
+    terminal.write('main\r\n'.repeat(100));
+    expect(terminal.getScrollbackLength()).toBe(0);
+  });
+
   describe('Normal Screen Mode', () => {
     test('should scroll viewport on wheel event in normal mode', async () => {
       // Fill with enough lines to create scrollback

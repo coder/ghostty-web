@@ -392,6 +392,30 @@ describe('mouse: X10 reports and onBinary', () => {
       { cols: 120 }
     ));
 
+  test('classic mouse press and release stay paired across text and binary transport', () =>
+    session(
+      ({ term, mouse }) => {
+        const sent: number[][] = [];
+        term.onData((text) => sent.push([...new TextEncoder().encode(text)]));
+        term.onBinary((bytes) => sent.push(Array.from(bytes, (c) => c.charCodeAt(0))));
+        term.write('\x1b[?1000h');
+        for (const [from, to] of [
+          [13, 103],
+          [103, 13],
+        ]) {
+          mouse('mousedown', from, 5, { buttons: 1 });
+          mouse('mouseup', to, 5);
+        }
+        expect(sent).toEqual([
+          [27, 91, 77, 32, 45, 37],
+          [27, 91, 77, 35, 135, 37],
+          [27, 91, 77, 32, 135, 37],
+          [27, 91, 77, 35, 45, 37],
+        ]);
+      },
+      { cols: 120 }
+    ));
+
   test('onBinary carries raw X10 bytes exactly once and leaves onData alone', () =>
     session(
       ({ term, data, mouse }) => {

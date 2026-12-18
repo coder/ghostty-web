@@ -1,5 +1,7 @@
 # Tests
 
+For a real shell, clipboard and TUI checks, see the [manual regression checklist](manual.md).
+
 | Location             | Runner                       | What it covers                                                          |
 | -------------------- | ---------------------------- | ----------------------------------------------------------------------- |
 | `lib/*.test.ts`      | `bun test` (happy-dom)       | Unit tests, colocated with the source; helpers in `lib/test-helpers.ts` |

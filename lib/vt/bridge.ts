@@ -631,6 +631,8 @@ export class NativeTerminal {
   private cleanSeq = 0;
   /** Hold id of the frame painted last (0: the live view was). */
   private presentedHold = 0;
+  /** A complete synchronized update may arrive between two live paints. */
+  private holdAwaitingPaint = false;
   /**
    * The canvas shows a state no older than the last live paint, so the live
    * dirty flags (accumulated since that paint) cover every difference. False
@@ -983,6 +985,7 @@ export class NativeTerminal {
     // The live view was painted: the canvas is current again.
     this.cleanSeq++;
     this.presentedHold = 0;
+    this.holdAwaitingPaint = false;
     this.canvasCurrent = true;
   }
 
@@ -1963,6 +1966,16 @@ export class NativeTerminal {
     return this.activeHold;
   }
 
+  /** Input reads live cells, never the frozen frame. Cover both sides of a paint:
+   * a hold may have just started, or ended before its replacement was painted. */
+  isPresentationHeld(): boolean {
+    if (this.presentedHold) return true;
+    if (!this.heldFrame && !this.holdAwaitingPaint) return false;
+    // Like CanvasRenderer, history and an active selection show live rows.
+    const { offset, len, total } = this.getScrollState();
+    return offset + len === total && !this.readSelection();
+  }
+
   getHeldFrame(): HeldFrameView | null {
     return this.heldFrame?.view ?? null;
   }
@@ -2012,6 +2025,7 @@ export class NativeTerminal {
     if (!this.renderHoldEnabled) return;
     this.endHold();
     if (!held) return;
+    this.holdAwaitingPaint = true;
     this.activeHold = ++this.holdIds;
     this.heldFrame = this.captureFrame(this.activeHold);
   }
@@ -2280,13 +2294,16 @@ export class NativeTerminal {
     return this.abi.view().getUint32(out, true);
   }
 
-  private setScrollbackLimit(limit: number): void {
+  setScrollbackLimit(limit: number): void {
     const s = this.scratch!;
     const view = () => this.abi.view();
 
     // Follow upstream physical-line budgets, not an exact xterm.js cap. Whole
     // pages are pruned, so the retained count varies; zero keeps no history.
-    if (typeof limit !== 'number' || Number.isNaN(limit) || limit < 0) {
+    if (
+      limit !== Number.POSITIVE_INFINITY &&
+      (!Number.isInteger(limit) || limit < 0 || limit >= 0xffffffff)
+    ) {
       throw new RangeError(`libghostty-vt: invalid scrollbackLimit ${limit}`);
     }
     view().setUint32(s.out, 0, true);
@@ -2297,12 +2314,14 @@ export class NativeTerminal {
       // SIZE_MAX disables the byte limit. NULL now restores the 10 kB default.
       view().setUint32(s.out, 0xffffffff, true);
       this.set('SCROLLBACK_MAX_BYTES', s.out);
-      if (limit >= 0xffffffff) this.set('SCROLLBACK_MAX_LINES', 0);
+      if (limit === Number.POSITIVE_INFINITY) this.set('SCROLLBACK_MAX_LINES', 0);
       else {
-        view().setUint32(s.out, Math.floor(limit), true);
+        view().setUint32(s.out, limit, true);
         this.set('SCROLLBACK_MAX_LINES', s.out);
       }
     }
+    // Changing the budget can evict the page under a pinned viewport immediately.
+    this.stale = true;
   }
 
   private configure(config: GhosttyTerminalConfig | undefined): void {

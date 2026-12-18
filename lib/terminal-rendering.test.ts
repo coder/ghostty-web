@@ -280,3 +280,83 @@ test('DPR media changes re-arm at the new scale without an intersection observer
     expect(queries.at(-1)).not.toBe(query);
   }
 });
+
+test('link clicks wait for a live paint and never cross a held-frame boundary', async () => {
+  const { term, frame, renderer } = await open();
+  const canvas = renderer.getCanvas();
+  let activations = 0;
+  term.registerLinkProvider({
+    provideLinks(y, done) {
+      done([
+        {
+          text: 'link',
+          range: { start: { x: 0, y }, end: { x: 3, y } },
+          activate: () => activations++,
+        },
+      ]);
+    },
+  });
+  const send = (type: string) =>
+    canvas.dispatchEvent(
+      new MouseEvent(type, { clientX: 1, clientY: 1, ctrlKey: true, bubbles: true })
+    );
+  const click = async () => {
+    send('mouseup');
+    send('click');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  term.write('old\x1b[?2026h\x1b[Hnew');
+  send('mousedown');
+  await click(); // Hold started, first held paint still pending.
+  frame();
+  term.write('\x1b[?2026l');
+  send('mousedown');
+  await click(); // Hold released, old frame still visible.
+  send('mousedown');
+  frame();
+  await click(); // Press saw old, release saw new.
+  term.write('\x1b[?2026h\x1b[Hnext\x1b[?2026l');
+  send('mousedown');
+  await click(); // The entire synchronized update fit between two paints.
+  expect(activations).toBe(0);
+  frame();
+  send('mousedown');
+  await click();
+  expect(activations).toBe(1);
+});
+
+test('late link results cannot activate or repopulate the cache after output changes', async () => {
+  const { term, host, frame } = await open();
+  let resolve!: () => void;
+  let scans = 0;
+  let activations = 0;
+  term.registerLinkProvider({
+    provideLinks(y, done) {
+      if (++scans > 1) return done(undefined);
+      resolve = () =>
+        done([
+          {
+            text: 'stale',
+            range: { start: { x: 0, y }, end: { x: 4, y } },
+            activate: () => activations++,
+          },
+        ]);
+    },
+  });
+  const click = async () => {
+    host.dispatchEvent(new MouseEvent('click', { clientX: 1, clientY: 1, ctrlKey: true }));
+    await new Promise<void>((done) => setImmediate(done));
+  };
+  term.write('stale');
+  frame();
+  await click();
+  term.write('\x1b[?2026h\x1b[Hfresh');
+  frame();
+  term.write('\x1b[?2026l');
+  frame();
+  resolve();
+  await new Promise<void>((done) => setImmediate(done));
+  await click();
+  expect(activations).toBe(0);
+  expect(scans).toBe(2);
+});

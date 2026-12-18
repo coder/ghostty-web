@@ -347,7 +347,7 @@ export class SelectionManager {
       if (e.button !== 0) return;
       // Match InputHandler: the press chooses the owner for the whole drag,
       // even if Shift or application mouse modes change before release.
-      if (this.applicationOwnsMouse(e)) {
+      if (this.applicationOwnsMouse(e) || this.wasmTerm.isPresentationHeld()) {
         this.cancelGesture();
         return;
       }
@@ -371,6 +371,10 @@ export class SelectionManager {
       if (!this.pointer || e.button !== 0) return;
       this.pointer = undefined;
       this.stopAutoScroll();
+      if (this.wasmTerm.isPresentationHeld()) {
+        this.cancelGesture();
+        return;
+      }
       if (this.gesture('RELEASE', e) === 'cancelled') return;
       // Copy once, on release, including after a word or line drag.
       if (this.hasSelection()) {
@@ -476,6 +480,10 @@ export class SelectionManager {
 
   private drag(type: 'DRAG' | 'AUTOSCROLL_TICK'): void {
     if (!this.pointer) return;
+    if (this.wasmTerm.isPresentationHeld()) {
+      this.cancelGesture();
+      return;
+    }
     const before = type === 'AUTOSCROLL_TICK' ? this.terminal.getViewportY() : undefined;
     const direction = this.gesture(type, this.pointer);
     if (direction === 'cancelled') {

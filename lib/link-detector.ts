@@ -14,6 +14,13 @@ import type { IBufferCellPosition, ILink, ILinkProvider } from './types';
 export class LinkDetector {
   private providers: ILinkProvider[] = [];
 
+  private generation = 0;
+
+  /** @internal Identity of the content scanned by asynchronous providers. */
+  get revision(): number {
+    return this.generation;
+  }
+
   // Cache links by position range: `r${row}:${startX}-${endX}`
   private linkCache = new Map<string, ILink>();
 
@@ -74,8 +81,7 @@ export class LinkDetector {
    * Scan a row for links using all registered providers
    */
   private async scanRow(row: number): Promise<void> {
-    this.scannedRows.add(row);
-
+    const generation = this.generation;
     const allLinks: ILink[] = [];
 
     // Query all providers
@@ -84,11 +90,13 @@ export class LinkDetector {
         provider.provideLinks(row, resolve);
       });
 
+      if (generation !== this.generation) return;
       if (links) {
         allLinks.push(...links);
       }
     }
 
+    this.scannedRows.add(row);
     // Cache all discovered links
     for (const link of allLinks) {
       this.cacheLink(link);
@@ -145,6 +153,7 @@ export class LinkDetector {
    * Should be called on terminal write, resize, or clear
    */
   invalidateCache(): void {
+    this.generation++;
     this.linkCache.clear();
     this.scannedRows.clear();
   }
@@ -154,6 +163,7 @@ export class LinkDetector {
    * Used when only part of the terminal changed
    */
   invalidateRows(startRow: number, endRow: number): void {
+    this.generation++;
     // Remove scanned markers
     for (let row = startRow; row <= endRow; row++) {
       this.scannedRows.delete(row);
@@ -182,8 +192,7 @@ export class LinkDetector {
    * Dispose and cleanup
    */
   dispose(): void {
-    this.linkCache.clear();
-    this.scannedRows.clear();
+    this.invalidateCache();
 
     // Dispose all providers
     for (const provider of this.providers) {

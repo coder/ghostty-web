@@ -20,7 +20,8 @@ export interface ITerminalOptions {
    * Native scrollback budget in physical lines (default 10000).
    * Positive values are approximate: Ghostty allocates/prunes whole pages, so
    * retained history varies with page capacity, width and content. Zero disables
-   * history. This is deliberately not an exact xterm.js line-retention guarantee.
+   * history. Infinity removes the limit. Changes apply immediately and may
+   * discard history, including when the alternate screen is active.
    */
   scrollback?: number;
   fontSize?: number; // Default: 15

@@ -76,9 +76,9 @@ For a comprehensive client <-> server example, refer to the [demo](./demo/index.
 `scrollback` is Ghostty's **approximate physical-line budget** (default 10000).
 Ghostty allocates and prunes whole pages, so the history actually retained varies
 with terminal width and content; it is not an exact xterm.js line cap or a minimum
-retention guarantee. `scrollback: 0` disables history. Buffer APIs report the rows
-actually retained. Exact xterm-style retention is deferred rather than emulated
-with a hidden JavaScript clamp.
+retention guarantee. Assign `term.options.scrollback` to change the budget at runtime.
+`0` clears and disables history; use `Infinity` for unlimited history. Buffer APIs
+report the rows actually retained.
 
 ### Navigate prompts and search history
 
@@ -221,6 +221,8 @@ Mode 2026 holds presentation at the frame captured by Ghostty's render-hold
 callback, while buffer reads and protocol replies remain live. The hold ends on
 release/reset/resize or after a one-second draw-time timeout. History navigation
 and active selection show live content instead of mixing live and held rows.
+While the canvas shows a frozen frame, local clicks and drags can't open links
+or copy text from the pending update.
 
 ## Native paste and focus input
 
@@ -249,8 +251,8 @@ non-UTF-8 native mouse reports as xterm-compatible byte strings: each character'
 code is one byte (0–255). Send those as bytes, never as UTF-8 text. The demo handles
 binary WebSocket frames separately from its text/resize protocol.
 
-Without an `onBinary` subscriber, unsafe classic X10 reports remain withheld,
-preserving string-only integrations. SGR, URXVT, SGR-pixels and UTF8 mouse formats
+Forward both channels in order. A classic mouse press and release can use different
+channels, and reports that need `onBinary` are dropped without a subscriber. SGR, URXVT, SGR-pixels and UTF8 mouse formats
 continue through `onData` without duplication. See the
 [migration notes](./docs/migration-libghostty-vt.md) for remaining limitations.
 

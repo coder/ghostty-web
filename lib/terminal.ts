@@ -93,6 +93,7 @@ export class Terminal implements ITerminalCore {
   private mouseMoveThrottleTimeout?: number;
   private pendingMouseMove?: MouseEvent;
   private hoverGeneration = 0;
+  private linkPress?: { revision: number; top: number } | null;
 
   // Event emitters
   private dataEmitter = new EventEmitter<string>();
@@ -198,6 +199,12 @@ export class Terminal implements ITerminalCore {
     (this.options as any) = new Proxy(baseOptions, {
       set: (target: any, prop: string, value: any) => {
         const oldValue = target[prop];
+        if (prop === 'scrollback') {
+          // Validate and apply before publishing the option. Scroll callbacks below
+          // must see both the new budget and any resulting history pruning.
+          if (this.isOpen && value !== oldValue) this.wasmTerm!.setScrollbackLimit(value);
+          if (this.snapshotOptions) this.snapshotOptions.scrollback = value;
+        }
         target[prop] = value;
 
         // Apply runtime changes if terminal is open
@@ -232,6 +239,12 @@ export class Terminal implements ITerminalCore {
       case 'win32InputMode':
         // Input handler checks these options dynamically
         // No action needed
+        break;
+
+      case 'scrollback':
+        this.linkDetector?.invalidateCache();
+        this.rendererThread?.wakeup();
+        this.surface?.sync();
         break;
 
       case 'cursorBlink':
@@ -681,6 +694,9 @@ export class Terminal implements ITerminalCore {
       this.scrollbar.attach();
       this.browserSurface.listen(parent, 'mousemove', this.handleMouseMove);
       this.browserSurface.listen(parent, 'mouseleave', this.handleMouseLeave);
+      this.browserSurface.listen(parent, 'mousedown', (event) => {
+        if (event.button === 0) this.linkPress = this.linkPosition(event) ?? null;
+      });
       this.browserSurface.listen(parent, 'click', this.handleClick);
       this.browserSurface.listen(parent, 'wheel', this.handleWheel, {
         passive: false,
@@ -899,6 +915,7 @@ export class Terminal implements ITerminalCore {
     };
     try {
       this.wasmTerm!.resize(cols, rows);
+      this.linkDetector?.invalidateCache();
       this.cols = cols;
       this.rows = rows;
       generation = ++this.resizeGeneration;
@@ -1330,6 +1347,12 @@ export class Terminal implements ITerminalCore {
   /** Immediate paints and scheduled frames share one set of visual deadlines. */
   private render(force = false, timestamp = performance.now()): void {
     if (!this.visible || !this.renderer || !this.wasmTerm) return;
+    if (Number.isFinite(this.wasmTerm.renderHoldDeadline) && this.wasmTerm.isPresentationHeld()) {
+      // Don't carry an old hover or a partially started drag into a held frame.
+      this.selectionManager?.cancelGesture();
+      this.handleMouseLeave();
+      if (this.isDisposed) return;
+    }
     const full = force || this.redrawAll;
     // If a paint fails partway through, the retry must also repair clean rows.
     this.redrawAll = true;
@@ -1501,46 +1524,42 @@ export class Terminal implements ITerminalCore {
     }, 16);
   };
 
-  /**
-   * Process mouse move for link detection (internal, called by throttled handler)
-   */
-  private processMouseMove(e: MouseEvent): void {
-    if (!this.canvas || !this.renderer || !this.linkDetector || !this.wasmTerm) return;
-
-    // Convert mouse coordinates to terminal cell position
+  /** Link providers address the live buffer. Never hit-test a held presentation. */
+  private linkPosition(e: MouseEvent) {
+    if (
+      !this.canvas ||
+      !this.renderer ||
+      !this.linkDetector ||
+      !this.wasmTerm ||
+      this.wasmTerm.isPresentationHeld()
+    )
+      return;
     const rect = this.canvas.getBoundingClientRect();
     const x = Math.floor((e.clientX - rect.left) / this.renderer.charWidth);
     const y = Math.floor((e.clientY - rect.top) / this.renderer.charHeight);
+    if (x < 0 || y < 0 || x >= this.cols || y >= this.rows) return;
+    return {
+      x,
+      y,
+      top: this.wasmTerm.getScrollState().offset,
+      revision: this.linkDetector.revision,
+    };
+  }
 
-    // Get hyperlink_id directly from the cell at this position
-    // Must account for viewportY (scrollback position)
-    const viewportRow = y; // Row in the viewport (0 to rows-1)
-    let hyperlinkId = 0;
+  private linkFrameIsCurrent({ top, revision }: { top: number; revision: number }): boolean {
+    return (
+      !this.isDisposed &&
+      this.linkDetector?.revision === revision &&
+      !this.wasmTerm!.isPresentationHeld() &&
+      this.wasmTerm!.getScrollState().offset === top
+    );
+  }
 
-    // Public buffer reads address the active screen/history, unlike the native
-    // render view. Convert the whole-row compatibility offset for link lookup.
-    let line: GhosttyCell[] | null = null;
-    const rawViewportY = this.getViewportY();
-    const viewportY = Math.max(0, Math.floor(rawViewportY));
-    if (viewportY > 0) {
-      const scrollbackLength = this.wasmTerm.getScrollbackLength();
-      if (viewportRow < viewportY) {
-        // Mouse is over scrollback content
-        const scrollbackOffset = scrollbackLength - viewportY + viewportRow;
-        line = this.wasmTerm.getScrollbackLine(scrollbackOffset);
-      } else {
-        // Mouse is over screen content (bottom part of viewport)
-        const screenRow = viewportRow - viewportY;
-        line = this.wasmTerm.getLine(screenRow);
-      }
-    } else {
-      // At bottom - just use screen buffer
-      line = this.wasmTerm.getLine(viewportRow);
-    }
-
-    if (line && x >= 0 && x < line.length) {
-      hyperlinkId = line[x].hyperlink_id;
-    }
+  private processMouseMove(e: MouseEvent): void {
+    const position = this.linkPosition(e);
+    if (!position || !this.renderer || !this.linkDetector || !this.wasmTerm) return;
+    const { x, y, top } = position;
+    const hyperlinkId = this.wasmTerm.getRenderView().getLine(y)?.[x]?.hyperlink_id ?? 0;
 
     // Update renderer for underline rendering
     const previousHyperlinkId = (this.renderer as any).hoveredHyperlinkId || 0;
@@ -1549,37 +1568,12 @@ export class Terminal implements ITerminalCore {
       this.rendererThread?.wakeup();
     }
 
-    // Check if there's a link at this position (for click handling and cursor)
-    // Buffer API expects absolute buffer coordinates (including scrollback)
-    // When scrolled, we need to adjust the buffer row based on viewportY
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    let bufferRow: number;
-
-    // Use floored viewportY for buffer mapping (must match renderer & selection)
-    const rawViewportYForBuffer = this.getViewportY();
-    const viewportYForBuffer = Math.max(0, Math.floor(rawViewportYForBuffer));
-
-    if (viewportYForBuffer > 0) {
-      // When scrolled, the buffer row depends on where in the viewport we are
-      if (viewportRow < viewportYForBuffer) {
-        // Mouse is over scrollback content
-        bufferRow = scrollbackLength - viewportYForBuffer + viewportRow;
-      } else {
-        // Mouse is over screen content (bottom part of viewport)
-        const screenRow = viewportRow - viewportYForBuffer;
-        bufferRow = scrollbackLength + screenRow;
-      }
-    } else {
-      // At bottom - buffer row is scrollback + screen row
-      bufferRow = scrollbackLength + viewportRow;
-    }
-
     // Ignore results superseded by another move, mouseleave or teardown.
     const generation = ++this.hoverGeneration;
     this.linkDetector
-      .getLinkAt(x, bufferRow)
+      .getLinkAt(x, top + y)
       .then((link) => {
-        if (this.isDisposed || generation !== this.hoverGeneration) return;
+        if (generation !== this.hoverGeneration || !this.linkFrameIsCurrent(position)) return;
         // Update hover state for cursor changes and click handling
         if (link !== this.currentHoveredLink) {
           // Notify old link we're leaving
@@ -1603,15 +1597,8 @@ export class Terminal implements ITerminalCore {
           // Update renderer for underline (for regex URLs without hyperlink_id)
           if (this.renderer) {
             if (link) {
-              // Convert buffer coordinates to viewport coordinates
-              const scrollbackLength = this.wasmTerm?.getScrollbackLength() || 0;
-
-              // Calculate viewport Y for start and end positions
-              // Use floored viewportY so overlay rows match renderer & selection
-              const rawViewportYForLinks = this.getViewportY();
-              const viewportYForLinks = Math.max(0, Math.floor(rawViewportYForLinks));
-              const startViewportY = link.range.start.y - scrollbackLength + viewportYForLinks;
-              const endViewportY = link.range.end.y - scrollbackLength + viewportYForLinks;
+              const startViewportY = link.range.start.y - top;
+              const endViewportY = link.range.end.y - top;
 
               // Only show underline if link is visible in viewport
               if (startViewportY < this.rows && endViewportY >= 0) {
@@ -1655,10 +1642,8 @@ export class Terminal implements ITerminalCore {
 
     if (this.currentHoveredLink) {
       this.rendererThread?.wakeup();
-      // Notify link we're leaving
-      this.currentHoveredLink.hover?.(false);
-
-      // Clear hovered link
+      // Clear first: a custom hover callback can reenter render or reset.
+      const previous = this.currentHoveredLink;
       this.currentHoveredLink = undefined;
 
       // Reset cursor
@@ -1668,6 +1653,7 @@ export class Terminal implements ITerminalCore {
           this.canvas.style.cursor = 'text';
         }
       }
+      previous.hover?.(false);
     }
   };
 
@@ -1675,6 +1661,9 @@ export class Terminal implements ITerminalCore {
    * Handle mouse click for link activation
    */
   private handleClick = async (e: MouseEvent): Promise<void> => {
+    const press = this.linkPress;
+    this.linkPress = undefined;
+    if (press === null || (press && !this.linkFrameIsCurrent(press))) return;
     // Native-tracked clicks belong to the TUI, not local hyperlink activation.
     if (
       this.wasmTerm &&
@@ -1684,39 +1673,10 @@ export class Terminal implements ITerminalCore {
     )
       return;
 
-    // For more reliable clicking, detect the link at click time
-    // rather than relying on cached hover state (avoids async races)
-    if (!this.canvas || !this.renderer || !this.linkDetector || !this.wasmTerm) return;
-
-    // Get click position
-    const rect = this.canvas.getBoundingClientRect();
-    const x = Math.floor((e.clientX - rect.left) / this.renderer.charWidth);
-    const y = Math.floor((e.clientY - rect.top) / this.renderer.charHeight);
-
-    // Calculate buffer row (same logic as processMouseMove)
-    const viewportRow = y;
-    const scrollbackLength = this.wasmTerm.getScrollbackLength();
-    let bufferRow: number;
-
-    // Use floored viewportY for buffer mapping (must match renderer & selection)
-    const rawViewportYForClick = this.getViewportY();
-    const viewportYForClick = Math.max(0, Math.floor(rawViewportYForClick));
-
-    if (viewportYForClick > 0) {
-      if (viewportRow < viewportYForClick) {
-        bufferRow = scrollbackLength - viewportYForClick + viewportRow;
-      } else {
-        const screenRow = viewportRow - viewportYForClick;
-        bufferRow = scrollbackLength + screenRow;
-      }
-    } else {
-      bufferRow = scrollbackLength + viewportRow;
-    }
-
-    // Get the link at this position
-    const link = await this.linkDetector.getLinkAt(x, bufferRow);
-
-    if (link) {
+    const position = this.linkPosition(e);
+    if (!position || !this.linkDetector) return;
+    const link = await this.linkDetector.getLinkAt(position.x, position.top + position.y);
+    if (link && this.linkFrameIsCurrent(position)) {
       // Activate link
       link.activate(e);
 

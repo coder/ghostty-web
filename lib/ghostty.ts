@@ -498,6 +498,12 @@ export class GhosttyTerminal {
     this.impl.setDefaultCursorStyle(style, blink);
   }
 
+  /** @internal Set the primary screen's history budget without resetting the terminal. */
+  setScrollbackLimit(limit: number): void {
+    this.assertLive();
+    this.impl.setScrollbackLimit(limit);
+  }
+
   /**
    * @internal Replace the default colors and palette in place from the colour
    * fields of `config` (scrollback is ignored), with the same policy as
@@ -597,6 +603,12 @@ export class GhosttyTerminal {
     this.assertLive();
     this.impl.releaseRenderHold();
     this.holdId = 0;
+  }
+
+  /** @internal Live cell input must wait for a live frame. Doesn't advance the hold clock. */
+  isPresentationHeld(): boolean {
+    this.assertLive();
+    return this.impl.isPresentationHeld();
   }
 
   /** @internal Deadline of the active presentation, in the renderer's clock. */
