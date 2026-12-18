@@ -184,6 +184,16 @@ export class SurfaceScrollbar {
     return Math.min(fadeIn, clamp(1 - (now - fadeOutStart) / FADE_MS, 0, 1));
   }
 
+  /** Draw every frame only during a fade. Otherwise sleep until hide, release or activity. */
+  nextFrame(now: number): number {
+    if (this.shownAt === null) return Number.POSITIVE_INFINITY;
+    if (now < this.shownAt + FADE_MS) return now;
+    if (this.drag) return Number.POSITIVE_INFINITY;
+    const hide = this.activeAt + HIDE_DELAY_MS;
+    if (now < hide) return hide;
+    return now < hide + FADE_MS ? now : Number.POSITIVE_INFINITY;
+  }
+
   /** Visual bookkeeping only; callers request the frame. */
   private show(now: number): void {
     const hidden =

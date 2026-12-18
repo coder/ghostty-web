@@ -75,15 +75,18 @@ export class Surface {
       if (offset !== before) {
         this.published = offset;
         this.notification++;
+        this.host.queueRender();
       }
       return;
     }
     // Always issue the native command: offset 0 can still be pinned instead of
     // following. Only actual movement is scrollbar activity, not typing or a
     // no-op navigation. Record activity before reentrant public notifications.
-    if (this.offset !== before) this.host.activity();
+    if (this.offset !== before) {
+      this.host.activity();
+      this.host.queueRender();
+    }
     this.sync();
-    if (!this.closed && !this.host.disposed()) this.host.queueRender();
   }
 
   resetWheel(): void {

@@ -17,14 +17,10 @@
  *   mailbox, mutex and `xev.Loop` have no counterpart. `requestAnimationFrame` is the frame
  *   source and this class is its single owner: at most one frame is pending at any time.
  * - `draw(timestamp)` stands for `updateFrame` + `drawFrame`; the caller performs both.
- * - `continuous` (the default) re-arms after every frame. This is a compatibility mode for
- *   the existing render loop, which redraws every frame so cursor blink, synchronized-output
- *   hold timeouts and scrollbar fades progress. Upstream drives those from its cursor and
- *   animation timers instead; `continuous: false` is the upstream wakeup-driven shape.
- * - Errors: upstream logs a failed frame and keeps running. Here the thrown value (falsy
- *   values included) propagates unchanged out of the frame callback, where the host reports
- *   it. Scheduling is restored first, so a throwing frame neither silently ends the loop nor
- *   gets re-delivered later.
+ * - A frame sleeps until the next wakeup. One timeout covers the earliest visual deadline
+ *   (blink, synchronized-output expiry or fade); the timer requests a frame, never draws.
+ * - A failed frame gets one retry, not an unbounded loop if the error persists. The host
+ *   still receives the original thrown value (including falsy values).
  * - Reentrancy: `draw` may call `wakeup`, `stop`, `start` or `dispose`. The lifecycle is
  *   checked again after it returns, so a frame never re-arms after stop/dispose and a stale
  *   callback never replaces the frame owned by a newer `start`.
@@ -43,8 +39,6 @@ export interface FrameScheduler {
 }
 
 export interface RendererThreadOptions {
-  /** Re-arm after every frame (compatibility render loop). Default: true. */
-  continuous?: boolean;
   /** Frame source; injectable for deterministic tests. Default: the global rAF. */
   scheduler?: FrameScheduler;
 }
@@ -58,7 +52,7 @@ const animationFrameScheduler: FrameScheduler = {
 export class RendererThread {
   private readonly draw: FrameCallback;
   private readonly scheduler: FrameScheduler;
-  private readonly continuous: boolean;
+  private timer?: ReturnType<typeof setTimeout>;
   private state: 'stopped' | 'running' | 'disposed' = 'stopped';
   /** Bumped by every lifecycle change; a frame compares it after the external draw. */
   private generation = 0;
@@ -69,7 +63,6 @@ export class RendererThread {
   constructor(draw: FrameCallback, options: RendererThreadOptions = {}) {
     this.draw = draw;
     this.scheduler = options.scheduler ?? animationFrameScheduler;
-    this.continuous = options.continuous ?? true;
   }
 
   /** True between `start()` and `stop()`/`dispose()`. */
@@ -101,6 +94,29 @@ export class RendererThread {
     this.arm();
   }
 
+  /** Replace the next visual deadline (performance.now() timebase; Infinity for idle). */
+  wakeupAt(deadline: number): void {
+    if (!this.running || this.armedToken !== null) return;
+    this.clearTimer();
+    if (!Number.isFinite(deadline)) return;
+    const delay = Math.ceil(deadline - performance.now());
+    if (delay <= 0) {
+      this.arm();
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (this.timer !== timer) return;
+      this.timer = undefined;
+      this.wakeup();
+    }, delay);
+    this.timer = timer;
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== undefined) clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+
   /** Stop scheduling (`stopCallback`) and cancel the pending frame. `start()` may resume. */
   stop(): void {
     if (this.state !== 'running') return;
@@ -117,19 +133,21 @@ export class RendererThread {
 
   private disarm(): void {
     this.generation++;
+    this.clearTimer();
     const handle = this.armedHandle;
     this.armedToken = null;
     this.armedHandle = undefined;
     if (handle !== undefined) this.scheduler.cancel(handle);
   }
 
-  private arm(): void {
+  private arm(retry = false): void {
+    this.clearTimer();
     if (this.armedToken !== null) return; // one owner: the pending frame covers this request
     const token = {};
     this.armedToken = token;
     let handle: number;
     try {
-      handle = this.scheduler.request((timestamp) => this.frame(token, timestamp));
+      handle = this.scheduler.request((timestamp) => this.frame(token, timestamp, retry));
     } catch (error) {
       if (this.armedToken === token) this.armedToken = null;
       throw error;
@@ -138,34 +156,25 @@ export class RendererThread {
     if (this.armedToken === token) this.armedHandle = handle;
   }
 
-  private frame(token: object, timestamp: number): void {
+  private frame(token: object, timestamp: number, retry: boolean): void {
     // Cancelled, superseded by a restart, or delivered after stop/dispose.
     if (this.armedToken !== token || this.state !== 'running') return;
     this.armedToken = null;
     this.armedHandle = undefined;
     const generation = this.generation;
 
-    let failed = false;
-    let failure: unknown;
     try {
       this.draw(timestamp);
     } catch (error) {
-      failed = true;
-      failure = error;
-    }
-
-    // Lifecycle guard after the external callback: a stop, dispose or restart inside draw
-    // owns scheduling now. A `wakeup()` inside draw has already armed the next frame.
-    if (this.continuous && this.state === 'running' && this.generation === generation) {
-      try {
-        this.arm();
-      } catch (error) {
-        if (!failed) {
-          failed = true;
-          failure = error;
+      // A wakeup or restart during draw already owns the next frame.
+      if (!retry && this.running && this.generation === generation) {
+        try {
+          this.arm(true);
+        } catch {
+          // Preserve the draw error even when scheduling failed too.
         }
       }
+      throw error;
     }
-    if (failed) throw failure; // the first error, unchanged (falsy values included)
   }
 }

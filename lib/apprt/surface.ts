@@ -20,6 +20,8 @@ export type BrowserSurfaceEventMap = HTMLElementEventMap & DocumentEventMap & Wi
 export class BrowserSurface {
   private listeners: Array<[EventTarget, string, EventListenerOrEventListenerObject, boolean]> = [];
   private isDisposed = false;
+  private intersection?: IntersectionObserver;
+  private unwatchResolution?: () => void;
 
   get disposed(): boolean {
     return this.isDisposed;
@@ -51,6 +53,51 @@ export class BrowserSurface {
     this.listeners.push([target, type, listener, capture]);
   }
 
+  /** Start visible until the browser says otherwise (observers may be missing or inert). */
+  observeVisibility(canvas: HTMLCanvasElement, changed: (visible: boolean) => void): void {
+    if (this.isDisposed) return;
+    const doc = canvas.ownerDocument;
+    let intersecting = true;
+    let visible: boolean | undefined;
+    const update = () => {
+      const next = intersecting && !doc.hidden;
+      if (this.isDisposed || visible === next) return;
+      visible = next;
+      changed(next);
+    };
+    this.listen(doc, 'visibilitychange', update);
+    const Observer = doc.defaultView?.IntersectionObserver;
+    if (Observer) {
+      this.intersection = new Observer((entries) => {
+        intersecting = entries[entries.length - 1].isIntersecting;
+        update();
+      });
+      this.intersection.observe(canvas);
+    }
+    update();
+  }
+
+  /** Moving between displays can change DPR without a window resize. */
+  observePixelRatio(canvas: HTMLCanvasElement, changed: () => void): void {
+    const view = canvas.ownerDocument.defaultView;
+    if (this.isDisposed || !view) return;
+    let ratio = view.devicePixelRatio;
+    const watch = () => {
+      const query = view.matchMedia?.(`(resolution: ${ratio}dppx)`);
+      query?.addEventListener?.('change', update);
+      this.unwatchResolution = () => query?.removeEventListener?.('change', update);
+    };
+    const update = () => {
+      if (this.isDisposed || view.devicePixelRatio === ratio) return;
+      this.unwatchResolution?.();
+      ratio = view.devicePixelRatio;
+      watch();
+      changed();
+    };
+    this.listen(view, 'resize', update);
+    watch();
+  }
+
   /** Toolkit focus adapter: internal DOM transfers are not Surface focus changes. */
   observeFocus(parent: HTMLElement, changed: (focused: boolean) => void): void {
     if (this.isDisposed) return;
@@ -77,6 +124,10 @@ export class BrowserSurface {
   dispose(): void {
     if (this.isDisposed) return;
     this.isDisposed = true;
+    this.intersection?.disconnect();
+    this.intersection = undefined;
+    this.unwatchResolution?.();
+    this.unwatchResolution = undefined;
     const listeners = this.listeners;
     this.listeners = [];
     for (const [target, type, listener, capture] of listeners) {

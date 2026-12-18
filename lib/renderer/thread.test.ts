@@ -51,8 +51,34 @@ describe('RendererThread scheduling', () => {
 
     frames.frame(16);
     frames.frame(33);
-    expect(draws).toEqual([16, 33]);
-    expect(frames.handles()).toHaveLength(1); // continuous: re-armed once per frame
+    expect(draws).toEqual([16]);
+    expect(frames.handles()).toEqual([]);
+    thread.wakeup();
+    frames.frame(50);
+    expect(draws).toEqual([16, 50]);
+  });
+
+  test('a wakeup inside draw belongs to the next frame, even across a restart', () => {
+    const frames = controlledFrames();
+    const draws: number[] = [];
+    const thread = new RendererThread(
+      (timestamp) => {
+        draws.push(timestamp);
+        if (timestamp === 1) {
+          thread.wakeup();
+          thread.stop();
+          thread.start();
+          thread.wakeup();
+        }
+      },
+      { scheduler: frames.scheduler }
+    );
+    thread.start();
+    frames.frame(1);
+    expect(frames.handles()).toHaveLength(1);
+    frames.frame(2);
+    expect(draws).toEqual([1, 2]);
+    expect(frames.handles()).toEqual([]);
   });
 
   test('stop cancels the pending frame; start resumes; dispose is permanent', () => {
@@ -101,6 +127,22 @@ describe('RendererThread scheduling', () => {
 });
 
 describe('RendererThread errors', () => {
+  test('a persistent failure does not spin, but a new wakeup is still accepted', () => {
+    const frames = controlledFrames();
+    const thread = new RendererThread(
+      () => {
+        throw 0;
+      },
+      { scheduler: frames.scheduler }
+    );
+    thread.start();
+    expect(thrown(() => frames.frame(1))).toEqual({ value: 0 });
+    expect(thrown(() => frames.frame(2))).toEqual({ value: 0 });
+    expect(frames.handles()).toEqual([]);
+    thread.wakeup();
+    expect(frames.handles()).toHaveLength(1);
+  });
+
   test('a throwing draw propagates its error unchanged and the frame loop keeps running', () => {
     // A falsy thrown value must propagate too, not be mistaken for success.
     for (const error of [new Error('draw failed'), 0]) {

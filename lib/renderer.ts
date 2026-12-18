@@ -17,6 +17,8 @@ import type { GhosttyCell, ILink } from './types';
 import { CellFlags } from './types';
 import type { NativeScrollState } from './vt/types';
 
+const BLINK_MS = 530;
+
 // Interface for objects that can be rendered
 export interface IRenderable {
   /**
@@ -49,7 +51,7 @@ export interface IRenderable {
   /**
    * What to draw instead of this buffer, if anything: during a render hold
    * (synchronized output, mode 2026) the frame captured when the hold began.
-   * Consulted only at the bottom of the viewport with no selection, so a held
+   * Displayed only at the bottom of the viewport with no selection, so a held
    * frame is never mixed with live history rows or a live selection overlay
    * (those views show the live screen while the hold continues).
    */
@@ -143,6 +145,7 @@ export class CanvasRenderer {
   // Cursor blinking state
   private cursorVisible: boolean = true;
   private cursorBlinkSince?: number;
+  private blinkDeadline = Number.POSITIVE_INFINITY;
   private lastCursorPosition: { x: number; y: number } = { x: 0, y: 0 };
   private lastCursorVisible = true;
   private lastCursorStyle: 'block' | 'bar' | 'underline' = 'block';
@@ -357,13 +360,17 @@ export class CanvasRenderer {
     if (state.scroll)
       viewportY = Math.max(0, state.scroll.total - state.scroll.len - state.scroll.offset);
     buffer = state.live;
-    if (state.source.getPresentation && viewportY === 0 && !this.selectionManager?.hasSelection()) {
-      const presentation = state.source.getPresentation();
-      if (presentation !== state.source) {
-        held = true;
-        heldHistory = presentation.getScrollbackLength?.();
-        buffer = presentation;
-      }
+    // Advance the hold timeout even when a selection or history view needs live rows.
+    const presentation = state.source.getPresentation?.();
+    if (
+      presentation &&
+      presentation !== state.source &&
+      viewportY === 0 &&
+      !this.selectionManager?.hasSelection()
+    ) {
+      held = true;
+      heldHistory = presentation.getScrollbackLength?.();
+      buffer = presentation;
     }
 
     // Live frames use the latest theme; a held frame keeps the theme it was
@@ -447,9 +454,12 @@ export class CanvasRenderer {
     }
     // RendererThread is the only frame/clock owner. Keep the existing 530ms
     // compatibility period without an independent interval that survives stops.
-    if (this.cursorBlink && this.cursorBlinkSince !== undefined) {
-      this.cursorVisible =
-        Math.floor(Math.max(0, timestamp - this.cursorBlinkSince) / 530) % 2 === 0;
+    const showCursor = (nativeViewport || viewportY === 0) && cursor.visible;
+    this.blinkDeadline = Number.POSITIVE_INFINITY;
+    if (showCursor && this.cursorBlinkSince !== undefined) {
+      const phase = Math.floor(Math.max(0, timestamp - this.cursorBlinkSince) / BLINK_MS);
+      this.cursorVisible = phase % 2 === 0;
+      this.blinkDeadline = this.cursorBlinkSince + (phase + 1) * BLINK_MS;
     }
     const cursorAppearanceChanged =
       cursor.visible !== this.lastCursorVisible || effectiveCursorStyle !== this.lastCursorStyle;
@@ -596,7 +606,7 @@ export class CanvasRenderer {
     // Link underlines are drawn during cell rendering (see renderCell)
 
     // Render cursor (only if we're at the bottom, not scrolled)
-    if ((nativeViewport || viewportY === 0) && cursor.visible && this.cursorVisible) {
+    if (showCursor && this.cursorVisible) {
       this.renderCursor(cursor.x, cursor.y, effectiveCursorStyle);
     }
 
@@ -1057,6 +1067,11 @@ export class CanvasRenderer {
   // ==========================================================================
   // Cursor Blinking
   // ==========================================================================
+
+  /** @internal Next transition of the cursor actually presented in the last frame. */
+  get nextCursorBlink(): number {
+    return this.blinkDeadline;
+  }
 
   private startCursorBlink(): void {
     this.cursorBlinkSince = performance.now();

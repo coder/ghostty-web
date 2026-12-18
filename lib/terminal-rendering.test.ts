@@ -1,0 +1,282 @@
+import { afterEach, expect, test } from 'bun:test';
+import { SearchAddon } from './addons/search';
+import { Ghostty } from './ghostty';
+import type { ITerminalOptions } from './interfaces';
+import { Terminal } from './terminal';
+
+// Drive a real Terminal and WASM parser. Only the browser's clocks and frame delivery are fake.
+const cleanup: Array<() => void> = [];
+afterEach(() => {
+  while (cleanup.length) cleanup.pop()!();
+});
+
+async function open(options: ITerminalOptions = {}) {
+  const term = new Terminal({ ghostty: await Ghostty.load(), cols: 24, rows: 3, ...options });
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  let now = 0;
+  let handle = 0;
+  const frames = new Map<number, FrameRequestCallback>();
+  const timers = new Map<number, { at: number; callback: () => void }>();
+  const { requestAnimationFrame, cancelAnimationFrame, setTimeout, clearTimeout } = globalThis;
+  const clock = performance.now;
+  cleanup.push(() => {
+    term.dispose();
+    host.remove();
+    Object.assign(globalThis, {
+      requestAnimationFrame,
+      cancelAnimationFrame,
+      setTimeout,
+      clearTimeout,
+    });
+    performance.now = clock;
+  });
+  performance.now = () => now;
+  globalThis.requestAnimationFrame = (callback) => {
+    frames.set(++handle, callback);
+    return handle;
+  };
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+  globalThis.setTimeout = ((callback: () => void, delay: number) => {
+    timers.set(++handle, { at: now + delay, callback });
+    return handle;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: number) => timers.delete(id)) as typeof clearTimeout;
+  term.open(host);
+
+  const renderer = term.renderer!;
+  const render = renderer.render.bind(renderer);
+  const draws: Array<{ full: boolean; opacity: number }> = [];
+  renderer.render = (...args) => {
+    draws.push({ full: !!args[1], opacity: args[4]! });
+    render(...args);
+  };
+  const frame = (timestamp = now) => {
+    now = timestamp;
+    for (const [key, { at, callback }] of [...timers]) {
+      if (at <= now && timers.delete(key)) callback();
+    }
+    for (const [key, callback] of [...frames]) {
+      if (frames.delete(key)) callback(now);
+    }
+  };
+  frame(); // flush startup
+  draws.length = 0;
+  return {
+    term,
+    host,
+    renderer,
+    draws,
+    frame,
+    frames,
+    deadlines: () => [...timers.values()].map((t) => t.at),
+  };
+}
+
+test('idle frames and input alone do not draw; output, selection and search wake once', async () => {
+  const { term, host, draws, frame, frames, deadlines } = await open();
+  for (let i = 1; i < 60; i++) frame(i * 16);
+  expect(draws).toEqual([]);
+  expect(deadlines()).toEqual([]);
+  expect(frames.size).toBe(0);
+
+  const input: string[] = [];
+  term.onData((data) => input.push(data));
+  host.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', code: 'KeyX', bubbles: true }));
+  expect(input).toEqual(['x']);
+  expect(frames.size).toBe(0);
+  term.write('x');
+  expect(draws).toHaveLength(1); // synchronous echo
+  expect(frames.size).toBe(0);
+  draws.length = 0;
+  term.writeUntil(new TextEncoder().encode('not consumed'), ['ground']);
+  expect(frames.size).toBe(0);
+
+  term.write('a');
+  term.write('b');
+  term.write('c');
+  expect(draws).toHaveLength(0);
+  expect(frames.size).toBe(1);
+  frame();
+  expect(draws).toHaveLength(1);
+  const search = new SearchAddon();
+  term.loadAddon(search);
+  for (const change of [
+    () => term.writeUntil(new TextEncoder().encode('d'), ['osc-start']),
+    () => term.select(1, 0, 2),
+    () => term.clearSelection(),
+    () => expect(search.findNext('abcd')).toBe(true),
+    () => search.clear(),
+    () => {
+      term.options.cursorStyle = 'bar';
+    },
+  ]) {
+    expect(frames.size).toBe(0);
+    change();
+    expect(frames.size).toBe(1);
+    frame();
+  }
+  expect(frames.size).toBe(0);
+});
+
+test('a visible cursor sleeps between blink boundaries; native hide and steady style stop it', async () => {
+  const { term, frame, frames, deadlines, draws } = await open({ cursorBlink: true });
+  expect(deadlines()).toEqual([530]);
+  expect(frames.size).toBe(0);
+  frame(529);
+  expect(draws).toHaveLength(0);
+  frame(532);
+  expect(draws).toHaveLength(1);
+  expect(deadlines()).toEqual([1060]);
+  term.write('\x1b[?25l');
+  frame(550);
+  expect(deadlines()).toEqual([]);
+  term.write('\x1b[?25h');
+  frame(600);
+  expect(deadlines()).toEqual([1060]);
+  term.write('\x1b[2 q');
+  frame(650);
+  expect(deadlines()).toEqual([]);
+  term.write('\x1b[3 q');
+  frame(700);
+  expect(deadlines()).toEqual([1230]);
+  term.dispose();
+  expect(deadlines()).toEqual([]);
+});
+
+test('a restored hold expires without another write, even while viewing a selection', async () => {
+  const source = await open();
+  source.term.write('a\x1b[?2026hb');
+  const snapshot = source.term.snapshot();
+  source.term.dispose();
+  const { term, frame, frames, deadlines } = await open({ snapshot });
+  expect(term.getMode(2026)).toBe(true);
+  expect(deadlines()).toEqual([1000]);
+  frame(400);
+  term.write('\x1b[?2026hc');
+  term.select(0, 0, 1);
+  frame(401);
+  expect(deadlines()).toEqual([1000]);
+  expect(frames.size).toBe(0);
+  frame(1000);
+  expect(term.getMode(2026)).toBe(false);
+  expect(deadlines()).toEqual([]);
+  expect(frames.size).toBe(0);
+});
+
+test('scrollbar fades, sleeps while fully opaque and schedules the final erase', async () => {
+  const { term, frame, frames, draws, deadlines } = await open();
+  term.write('line\r\n'.repeat(10));
+  frame();
+  term.viewportY = 1; // silent navigation must still paint
+  expect(frames.size).toBe(1);
+  frame();
+  term.scrollToTop();
+  frame(100);
+  expect(draws.at(-1)?.opacity).toBe(0.5);
+  expect(frames.size).toBe(1);
+  frame(201);
+  expect(draws.at(-1)?.opacity).toBe(1);
+  expect(frames.size).toBe(0);
+  expect(deadlines()).toEqual([1500]);
+  frame(1600);
+  expect(draws.at(-1)?.opacity).toBe(0.5);
+  frame(1700);
+  expect(draws.at(-1)?.opacity).toBe(0);
+  expect(frames.size).toBe(0);
+  expect(deadlines()).toEqual([]);
+});
+
+test('intersection and page visibility jointly gate paint, deadlines, resize and disposal', async () => {
+  const observer = window.IntersectionObserver;
+  let observed: Element | undefined;
+  let disconnected = false;
+  let intersect!: (visible: boolean) => void;
+  window.IntersectionObserver = class {
+    constructor(callback: IntersectionObserverCallback) {
+      intersect = (isIntersecting) =>
+        callback(
+          [{ isIntersecting } as IntersectionObserverEntry],
+          this as unknown as IntersectionObserver
+        );
+    }
+    observe(target: Element) {
+      observed = target;
+    }
+    disconnect() {
+      disconnected = true;
+    }
+  } as typeof IntersectionObserver;
+  const hide = (hidden: boolean) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden });
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  cleanup.push(() => {
+    window.IntersectionObserver = observer;
+    Reflect.deleteProperty(document, 'hidden');
+  });
+  const { term, renderer, frame, frames, draws, deadlines } = await open({ cursorBlink: true });
+  expect(observed).toBe(renderer.getCanvas());
+  intersect(false);
+  expect(deadlines()).toEqual([]);
+  term.write('offscreen');
+  term.resize(30, 4);
+  term.options.fontSize = 18;
+  term.options.theme = { background: '#123456' };
+  hide(true);
+  intersect(true);
+  frame(2000);
+  expect(draws).toHaveLength(0);
+  expect(frames.size).toBe(0);
+  hide(false);
+  frame(2100);
+  expect(draws).toEqual([{ full: true, opacity: 0 }]);
+  expect(deadlines()).toEqual([2120]);
+  term.write('pending', () => {
+    throw new Error('late write callback');
+  });
+  term.dispose();
+  expect(disconnected).toBe(true);
+  intersect(false);
+  intersect(true);
+  expect(frames.size).toBe(0);
+  expect(deadlines()).toEqual([]);
+});
+
+test('hovering and leaving a URL repaint a previously idle canvas', async () => {
+  const { term, host, frame, frames, renderer } = await open();
+  term.write('https://example.com');
+  frame();
+  host.dispatchEvent(new MouseEvent('mousemove', { clientX: 1, clientY: 1 }));
+  await new Promise<void>((resolve) => setImmediate(resolve)); // async provider lookup
+  expect(renderer.getCanvas().style.cursor).toBe('pointer');
+  expect(frames.size).toBe(1);
+  frame();
+  expect(frames.size).toBe(0);
+  host.dispatchEvent(new MouseEvent('mouseleave'));
+  expect(frames.size).toBe(1);
+  expect(renderer.getCanvas().style.cursor).toBe('text');
+});
+
+test('DPR media changes re-arm at the new scale without an intersection observer', async () => {
+  const { devicePixelRatio, matchMedia, IntersectionObserver } = window;
+  cleanup.push(() => Object.assign(window, { devicePixelRatio, matchMedia, IntersectionObserver }));
+  const queries: EventTarget[] = [];
+  window.matchMedia = () => {
+    const query = new EventTarget();
+    queries.push(query);
+    return query as MediaQueryList;
+  };
+  Reflect.deleteProperty(window, 'IntersectionObserver');
+  const { frame, frames, renderer, term } = await open();
+  const canvas = renderer.getCanvas();
+  for (const scale of [1.5, 2]) {
+    const query = queries.at(-1)!;
+    Object.assign(window, { devicePixelRatio: scale });
+    query.dispatchEvent(new Event('change'));
+    expect(frames.size).toBe(1);
+    frame();
+    expect(canvas.width).toBe(Math.floor(renderer.charWidth * term.cols * scale));
+    expect(queries.at(-1)).not.toBe(query);
+  }
+});

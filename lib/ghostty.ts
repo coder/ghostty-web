@@ -586,6 +586,7 @@ export class GhosttyTerminal {
   enableRenderHold(): void {
     this.assertLive();
     this.impl.enableRenderHold();
+    this.noteRenderHold(); // A snapshot may already be inside a hold, even if hidden.
   }
 
   /**
@@ -598,12 +599,18 @@ export class GhosttyTerminal {
     this.holdId = 0;
   }
 
+  /** @internal Deadline of the active presentation, in the renderer's clock. */
+  get renderHoldDeadline(): number {
+    this.assertLive();
+    return this.holdId ? this.holdSince + RENDER_HOLD_TIMEOUT_MS : Number.POSITIVE_INFINITY;
+  }
+
   /**
    * @internal Renderer hook (`IRenderable.getPresentation`): what to draw now.
    * This terminal itself, or during a render hold the frame captured when it
    * began. A hold presented for RENDER_HOLD_TIMEOUT_MS since the write that
-   * began it is released here, at draw time as in upstream's example, so no
-   * timer exists. Re-enabling 2026 during a hold does not start a new hold
+   * began it is released here, at draw time. The browser schedules that frame.
+   * Re-enabling 2026 during a hold does not start a new hold
    * (no callback), so it never extends the deadline.
    */
   getPresentation(): IRenderable {

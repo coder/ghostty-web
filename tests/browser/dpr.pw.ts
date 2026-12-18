@@ -51,7 +51,10 @@ test('a display scale change resizes the canvas backing store once', async ({ ha
   const cdp = await harness.page.context().newCDPSession(harness.page);
   try {
     await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: 1000,
+      // CDP silently overrides devicePixelRatio at an unchanged viewport: it
+      // fires neither a resolution media query change nor a resize. Include a
+      // one-pixel window resize so the idle terminal receives a browser event.
+      width: 1001,
       height: 700,
       deviceScaleFactor: 1.5,
       mobile: false,
@@ -60,6 +63,7 @@ test('a display scale change resizes the canvas backing store once', async ({ ha
     await term.settle();
     const after = await term.capture();
     expect(after.raw.dpr, 'dpr-after-display-change').toStrictEqual(1.5);
+    expect([after.raw.cols, after.raw.rows]).toStrictEqual([before.raw.cols, before.raw.rows]);
     expect([after.raw.width, after.raw.height], 'backing-size-after-display-change').toStrictEqual([
       Math.floor(before.raw.cols * before.raw.cellWidth * 1.5),
       Math.floor(before.raw.rows * before.raw.cellHeight * 1.5),
