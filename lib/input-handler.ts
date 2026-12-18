@@ -212,11 +212,15 @@ const UNSHIFTED_ASCII: Readonly<Record<string, string>> = {
   '?': '/',
 };
 
-/**
- * InputHandler class
- * Attaches keyboard event listeners to a container and converts
- * keyboard events to terminal input data
- */
+/** XTSHIFTESCAPE controls Shift only; callers still check tracking and gesture ownership. */
+export function shiftBypassesMouse(terminal: GhosttyTerminal, event: MouseEvent): boolean {
+  if (!event.shiftKey) return false;
+  const capture = terminal.getMouseShiftCapture();
+  if (capture !== undefined) return !capture;
+  // Historically Shift starts local selections, but hover and wheel are reported.
+  return event.type !== 'wheel' && (event.type !== 'mousemove' || event.buttons !== 0);
+}
+
 /**
  * Mouse tracking configuration
  */
@@ -240,6 +244,7 @@ export class InputHandler {
   private onDataCallback: (data: string, preserveSelection?: boolean, userInput?: boolean) => void;
   private onBinaryCallback?: (data: string) => boolean;
   private isInputEnabled?: () => boolean;
+  private win32InputMode?: () => boolean;
   private onBellCallback: () => void;
   private onKeyCallback?: (keyEvent: IKeyEvent) => void;
   private customKeyEventHandler?: (event: KeyboardEvent) => boolean;
@@ -313,6 +318,7 @@ export class InputHandler {
    * @param onCopy - Optional callback to handle copy (Cmd+C/Ctrl+C with selection)
    * @param inputElement - Optional input element for beforeinput events
    * @param mouseConfig - Optional mouse tracking configuration
+   * @param win32InputMode - Live host opt-in to ConPTY records on a mode-9001 terminal
    */
   constructor(
     ghostty: Ghostty,
@@ -327,7 +333,8 @@ export class InputHandler {
     mouseConfig?: MouseTrackingConfig,
     getTerminal?: () => GhosttyTerminal | undefined,
     onBinary?: (data: string) => boolean,
-    isInputEnabled?: () => boolean
+    isInputEnabled?: () => boolean,
+    win32InputMode?: () => boolean
   ) {
     this.encoder = ghostty.createKeyEncoder();
     this.container = container;
@@ -335,6 +342,7 @@ export class InputHandler {
     this.onDataCallback = onData;
     this.onBinaryCallback = onBinary;
     this.isInputEnabled = isInputEnabled;
+    this.win32InputMode = win32InputMode;
     this.onBellCallback = onBell;
     this.onKeyCallback = onKey;
     this.customKeyEventHandler = customKeyEventHandler;
@@ -735,6 +743,11 @@ export class InputHandler {
     // Always synchronize, including zero/disabled modes after a pop, RIS or
     // screen switch. There is no independent JS copy of the terminal protocol.
     this.encoder.syncFromTerminal(terminal);
+    // Sync resets WIN32_INPUT: ConPTY sets 9001 even for hosts wanting raw VT
+    // bytes. Require both signals and let VT prioritize any active Kitty flags.
+    if (this.win32InputMode?.() && terminal.getMode(9001)) {
+      this.encoder.setOption(KeyEncoderOption.WIN32_INPUT, true);
+    }
     const encoded = this.encoder.encode({
       action,
       key,
@@ -1092,8 +1105,10 @@ export class InputHandler {
 
   /** Called by Terminal's capture-phase wheel router, after custom host policy. */
   handleNativeWheel(event: WheelEvent): boolean {
-    if (this.isDisposed || !this.nativeTerminal() || !this.mouseConfig?.hasMouseTracking())
-      return false;
+    if (this.isDisposed) return false;
+    const terminal = this.nativeTerminal();
+    if (!terminal || !this.mouseConfig?.hasMouseTracking()) return false;
+    if (shiftBypassesMouse(terminal, event)) return false;
     // Tracking owns the event, even when mode 9 encodes no wheels or stdin is disabled.
     if (!this.nativeMouseEnabled()) return true;
     const held = (event.buttons & this.nativeMouseButtons) !== 0;
@@ -1114,10 +1129,15 @@ export class InputHandler {
    */
   private handleMouseDown(event: MouseEvent): void {
     if (this.isDisposed) return;
-    if (this.nativeTerminal() && this.mouseConfig) {
+    const terminal = this.nativeTerminal();
+    if (terminal && this.mouseConfig) {
       const mask = this.mouseButtonMask(event.button);
       if (!mask) return;
-      if (event.shiftKey || !this.nativeMouseEnabled() || !this.mouseConfig.hasMouseTracking()) {
+      if (
+        !this.nativeMouseEnabled() ||
+        !this.mouseConfig.hasMouseTracking() ||
+        shiftBypassesMouse(terminal, event)
+      ) {
         this.localMouseButtons |= mask;
         this.nativeMouseButtons &= ~mask;
         return;
@@ -1191,7 +1211,8 @@ export class InputHandler {
    */
   private handleMouseMove(event: MouseEvent): void {
     if (this.isDisposed) return;
-    if (this.nativeTerminal() && this.mouseConfig) {
+    const terminal = this.nativeTerminal();
+    if (terminal && this.mouseConfig) {
       // DOM button state also repairs ownership after a release missed during blur.
       this.nativeMouseButtons &= event.buttons;
       this.localMouseButtons &= event.buttons;
@@ -1201,7 +1222,8 @@ export class InputHandler {
         !this.mouseConfig.hasMouseTracking()
       )
         return;
-      if (event.shiftKey && event.buttons !== 0 && !this.nativeMouseButtons) return;
+      // A drag keeps the owner chosen at press even if Shift or XTSHIFTESCAPE changes.
+      if (!this.nativeMouseButtons && shiftBypassesMouse(terminal, event)) return;
       const button = this.nativeMotionButton(this.nativeMouseButtons);
       this.sendNativeMouse(event, 'motion', button, this.nativeMouseButtons !== 0);
       return;
@@ -1237,7 +1259,10 @@ export class InputHandler {
    */
   private handleWheel(event: WheelEvent): void {
     if (this.isDisposed) return;
-    if (this.handleNativeWheel(event)) return;
+    if (this.nativeTerminal()) {
+      this.handleNativeWheel(event);
+      return; // Never re-encode a bypassed native wheel as a standalone report.
+    }
     if (!this.mouseConfig?.hasMouseTracking()) return;
 
     const cell = this.pixelToCell(event);

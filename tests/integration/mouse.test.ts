@@ -4,7 +4,7 @@
  * onBinary (raw X10 bytes). Expected bytes follow pinned Ghostty
  * `Surface.mouseReport` and src/input/mouse_encode.zig: modifier bits Shift 4 /
  * Alt 8 / Ctrl 16, no-button motion 35, X10 limited to column/row 223, motion
- * de-duplicated per cell, Shift reserved for local selection, and a single
+ * de-duplicated per cell, Shift reserved for local selection by default, and a single
  * tracking mode where any reset turns reporting off.
  */
 import { describe, expect, test } from 'bun:test';
@@ -30,16 +30,20 @@ function session(
     ({ term, data, container }) => {
       const canvas = container.querySelector('canvas')!;
       const { width, height } = term.renderer!.getMetrics();
+      // Otherwise Happy DOM's zero-sized bounds clamp every drag to the first cell.
+      canvas.getBoundingClientRect = () => new DOMRect(0, 0, term.cols * width, term.rows * height);
       const mouse: Session['mouse'] = (type, col, row, init = {}, outside = false) => {
-        (outside ? document : canvas).dispatchEvent(
-          new MouseEvent(type, {
-            bubbles: true,
-            cancelable: true,
-            clientX: (col - 0.5) * width,
-            clientY: (row - 0.5) * height,
-            ...init,
-          })
-        );
+        const event = new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          clientX: (col - 0.5) * width,
+          clientY: (row - 0.5) * height,
+          ...init,
+        });
+        // Happy DOM omits the canvas-relative coordinates used for selection.
+        Object.defineProperty(event, 'offsetX', { value: event.clientX });
+        Object.defineProperty(event, 'offsetY', { value: event.clientY });
+        (outside ? document : canvas).dispatchEvent(event);
       };
       const wheel: Session['wheel'] = (dx, dy, init = {}) => {
         const point = { clientX: 3.5 * width, clientY: 1.5 * height, ...init };
@@ -216,6 +220,75 @@ describe('mouse: wheel', () => {
       term.options.disableStdin = false;
       wheel(0, -99);
       expect(data).toEqual(['\x1b[A', '\x1b[A', '\x1b[A']);
+    }));
+});
+
+describe('mouse: XTSHIFTESCAPE', () => {
+  const shift = { shiftKey: true };
+
+  test('a captured Shift drag keeps its release outside even if the app changes policy', () =>
+    session(({ term, data, mouse }) => {
+      term.write('sample text\x1b[?1002h\x1b[?1006h\x1b[>1s');
+      mouse('click', 1, 1, { ...shift, detail: 2 });
+      expect(term.hasSelection()).toBe(false);
+      mouse('mousedown', 1, 1, { ...shift, buttons: 1 });
+      term.write('\x1b[>0s');
+      mouse('mousemove', 3, 1, { ...shift, buttons: 1 });
+      mouse('mouseup', 5, 1, shift, true);
+      expect(data).toEqual(['\x1b[<4;1;1M', '\x1b[<36;3;1M', '\x1b[<4;5;1m']);
+      expect(term.hasSelection()).toBe(false);
+    }));
+
+  test('a bypassed Shift drag stays local even if capture turns on mid-selection', () =>
+    session(({ term, data, mouse }) => {
+      term.write('sample text\x1b[?1003h\x1b[?1006h\x1b[>0s');
+      mouse('mousemove', 4, 1, shift);
+      mouse('mousedown', 1, 1, { ...shift, buttons: 1 });
+      term.write('\x1b[>1s');
+      mouse('mousemove', 3, 1, { ...shift, buttons: 1 });
+      mouse('mouseup', 3, 1, shift);
+      expect(data).toEqual([]);
+      expect(term.getSelection()).toBe('sam');
+      mouse('mousemove', 5, 1, shift);
+      expect(data).toEqual(['\x1b[<39;5;1M']);
+    }));
+
+  test('Shift wheel follows the live override without leaking alternate-screen arrows', () =>
+    session(({ term, data, wheel }) => {
+      term.write('line\r\n'.repeat(30) + SGR);
+      expect(term.wasmTerm!.getMouseShiftCapture()).toBeUndefined();
+      wheel(0, -100, shift);
+      expect(term.getViewportY()).toBe(0);
+      expect(data).toEqual(['\x1b[<68;4;2M']);
+      term.write('\x1b[>0s');
+      expect(term.wasmTerm!.getMouseShiftCapture()).toBe(false);
+      wheel(0, -1, { ...shift, deltaMode: 1 });
+      expect(term.getViewportY()).toBe(1);
+      wheel(0, -100);
+      term.write('\x1b[?1049h\x1b[>1s');
+      expect(term.wasmTerm!.getMouseShiftCapture()).toBe(true);
+      wheel(100, -100, shift);
+      term.write('\x1b[>s');
+      wheel(0, -99, shift);
+      expect(data).toEqual(['\x1b[<68;4;2M', '\x1b[<64;4;2M', '\x1b[<68;4;2M', '\x1b[<71;4;2M']);
+      term.write('\x1bc');
+      expect(term.wasmTerm!.getMouseShiftCapture()).toBeUndefined();
+    }));
+
+  test('capture alone does not enable tracking or override disabled stdin', () =>
+    session(({ term, data, mouse }) => {
+      term.write('sample text\x1b[>1s');
+      mouse('mousedown', 1, 1, { ...shift, buttons: 1 });
+      mouse('mousemove', 3, 1, { ...shift, buttons: 1 });
+      mouse('mouseup', 3, 1, shift);
+      expect(term.getSelection()).toBe('sam');
+      term.write(SGR);
+      term.options.disableStdin = true;
+      mouse('mousedown', 8, 1, { ...shift, buttons: 1 });
+      mouse('mousemove', 11, 1, { ...shift, buttons: 1 });
+      mouse('mouseup', 11, 1, shift);
+      expect(term.getSelection()).toBe('text');
+      expect(data).toEqual([]);
     }));
 });
 

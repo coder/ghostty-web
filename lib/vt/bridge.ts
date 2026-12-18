@@ -992,6 +992,18 @@ export class NativeTerminal {
     return this.abi.view().getInt32(s.out, true) === this.L.screen.ALTERNATE;
   }
 
+  getMouseShiftCapture(): boolean | undefined {
+    const { out } = this.scratch!;
+    const result = this.abi.exports.ghostty_terminal_get(
+      this.handle,
+      this.L.terminalData.MOUSE_SHIFT_CAPTURE,
+      out
+    ) as number;
+    if (result === this.L.result.NO_VALUE) return undefined;
+    this.abi.check(result, 'terminal_get MOUSE_SHIFT_CAPTURE');
+    return this.abi.bytes()[out] !== 0;
+  }
+
   /**
    * Whether the terminal's active mouse event mode reports anything. Mode bits
    * alone are not enough (resetting 1002 after 1000 turns reporting off while
@@ -2696,6 +2708,33 @@ export class NativeKeyEncoder {
     }
   }
 
+  private setWin32(ev: number, win32: NonNullable<KeyEvent['win32']>): void {
+    const { virtualKey = 0, scanCode = 0, unicodeChar = 0 } = win32;
+    for (const [name, value, max] of [
+      ['virtualKey', virtualKey, 0xff],
+      ['scanCode', scanCode, 0xff],
+      ['unicodeChar', unicodeChar, 0xffff],
+    ] as const) {
+      if (!Number.isInteger(value) || value < 0 || value > max) {
+        throw new RangeError(`libghostty-vt: win32.${name} must be an integer in 0..${max}`);
+      }
+    }
+    // The by-value struct is copied by the setter, unlike the borrowed UTF-8 text.
+    const W = this.abi.layout.keyEventWin32;
+    const ptr = this.abi.alloc(W.size);
+    try {
+      const view = this.abi.view();
+      view.setUint16(ptr + W.virtual_key, virtualKey, true);
+      view.setUint16(ptr + W.scan_code, scanCode, true);
+      view.setUint8(ptr + W.extended, win32.extended ? 1 : 0);
+      view.setUint8(ptr + W.has_unicode_char, win32.unicodeChar === undefined ? 0 : 1);
+      view.setUint16(ptr + W.unicode_char, unicodeChar, true);
+      this.abi.check(this.abi.exports.ghostty_key_event_set_win32(ev, ptr), 'key_event_set_win32');
+    } finally {
+      this.abi.free(ptr, W.size);
+    }
+  }
+
   encode(event: KeyEvent): Uint8Array {
     const abi = this.abi;
     const ex = abi.exports;
@@ -2732,6 +2771,7 @@ export class NativeKeyEncoder {
           'key_event_set_unshifted_codepoint'
         );
       }
+      if (event.win32) this.setWin32(ev, event.win32);
       if (utf8 && utf8.length > 0) {
         // The event borrows this memory; keep it alive until encoding completes.
         utf8Ptr = abi.alloc(utf8.length + L.string.size);
@@ -2770,7 +2810,7 @@ export class NativeKeyEncoder {
   /**
    * Copy cursor-key/keypad modes, alt-escape prefix, modifyOtherKeys and Kitty
    * flags from the terminal (ghostty_key_encoder_set_from_terminal). This
-   * also resets the macOS option-as-alt option to false.
+   * also resets macOS option-as-alt and Win32 input to false.
    */
   syncFromTerminal(terminal: NativeTerminal): void {
     if (terminal.owner.abi !== this.abi) {

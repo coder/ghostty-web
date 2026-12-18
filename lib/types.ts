@@ -112,6 +112,7 @@ export enum KeyEncoderOption {
   ALT_ESC_PREFIX = 3, // DEC mode 1036
   MODIFY_OTHER_KEYS_STATE_2 = 4, // xterm modifyOtherKeys
   KITTY_KEYBOARD_FLAGS = 5, // Kitty protocol flags
+  WIN32_INPUT = 6, // ConPTY key records; reset by syncFromTerminal
 }
 
 /**
@@ -347,6 +348,17 @@ export interface KeyEvent {
   composing?: boolean;
   utf8?: string;
   unshiftedCodepoint?: number;
+  /** Optional Windows message data for WIN32_INPUT. VT infers omitted fields. */
+  win32?: {
+    /** WM_KEYDOWN/UP virtual key (0..255; zero means infer). */
+    virtualKey?: number;
+    /** Low byte of the scan code (0..255; zero means infer). */
+    scanCode?: number;
+    /** Extended-key bit, used only with a nonzero scan code. */
+    extended?: boolean;
+    /** WM_CHAR UTF-16 code unit; explicit zero means no character. */
+    unicodeChar?: number;
+  };
 }
 
 // ============================================================================

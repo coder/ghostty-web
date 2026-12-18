@@ -12,6 +12,7 @@
 
 import { EventEmitter } from './event-emitter';
 import type { GhosttyTerminal } from './ghostty';
+import { shiftBypassesMouse } from './input-handler';
 import type { IEvent } from './interfaces';
 import type { CanvasRenderer } from './renderer';
 import type { Terminal } from './terminal';
@@ -506,7 +507,9 @@ export class SelectionManager {
   /** Native tracking owns pointer input unless the host's Shift-selection policy applies. */
   private applicationOwnsMouse(event: MouseEvent): boolean {
     return (
-      !this.terminal.options.disableStdin && this.wasmTerm.hasMouseTracking() && !event.shiftKey
+      !this.terminal.options.disableStdin &&
+      this.wasmTerm.hasMouseTracking() &&
+      !shiftBypassesMouse(this.wasmTerm, event)
     );
   }
 

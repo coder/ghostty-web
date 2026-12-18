@@ -6,7 +6,14 @@
  * modelled here (tests/browser/input.pw.ts covers trusted events).
  */
 import { describe, expect, test } from 'bun:test';
-import type { Terminal } from '../../lib/index';
+import {
+  Key,
+  KeyAction,
+  KeyEncoderOption,
+  type KeyEvent,
+  Mods,
+  type Terminal,
+} from '../../lib/index';
 import { withTerminal } from './support/terminal';
 
 /** Dispatch a key event; `locks` are the modifier states getModifierState reports. */
@@ -176,9 +183,9 @@ describe('keyboard: browser and host ownership', () => {
       expect(data).toEqual(['a', 'a']);
     }));
 
-  test('host-owned shortcuts send neither press nor release, with or without Kitty releases', async () => {
-    for (const flags of ['', '\x1b[>3u']) {
-      await withTerminal({}, ({ term, container, data }) => {
+  test('host-owned shortcuts send neither press nor release in default, Kitty or Win32 mode', async () => {
+    for (const flags of ['', '\x1b[>3u', '\x1b[?9001h']) {
+      await withTerminal({ win32InputMode: true }, ({ term, container, data }) => {
         term.write(flags);
         term.attachCustomKeyEventHandler((event) => event.code === 'KeyB');
         for (const event of [
@@ -204,6 +211,87 @@ describe('keyboard: browser and host ownership', () => {
         expect(key(container, init).defaultPrevented).toBe(false);
       }
       expect(data).toEqual([]);
+    }));
+});
+
+describe('keyboard: ConPTY win32-input-mode', () => {
+  const a = { key: 'a', code: 'KeyA' };
+  const down = '\x1b[65;30;97;1;0;1_';
+  const up = '\x1b[65;30;97;0;0;1_';
+
+  test('mode 9001 needs live host opt-in, including for repeats and releases', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      expect(term.options.win32InputMode).toBe(false);
+      term.write('\x1b[?9001h');
+      key(container, a);
+      key(container, a, 'keyup');
+      term.options.win32InputMode = true;
+      key(container, a);
+      key(container, { ...a, repeat: true });
+      key(container, a, 'keyup');
+      term.options.win32InputMode = false;
+      key(container, a);
+      key(container, a, 'keyup');
+      expect(data).toEqual(['a', down, down, up, 'a']);
+    }));
+
+  test('opt-in follows DECSET, Kitty push/pop, DECRST and RIS', () =>
+    withTerminal({ win32InputMode: true }, ({ term, container, data }) => {
+      key(container, a);
+      term.write('\x1b[?9001h');
+      key(container, { ...a, ctrlKey: true });
+      term.write('\x1b[>11u');
+      key(container, a);
+      key(container, a, 'keyup');
+      term.write('\x1b[<u');
+      key(container, a);
+      key(container, a, 'keyup');
+      term.write('\x1b[?9001l');
+      key(container, a);
+      term.write('\x1b[?9001h\x1bc');
+      key(container, a);
+      expect(data).toEqual([
+        'a',
+        '\x1b[65;30;1;1;8;1_',
+        '\x1b[97u',
+        '\x1b[97;1:3u',
+        down,
+        up,
+        'a',
+        'a',
+      ]);
+    }));
+
+  test('standalone encoders accept optional Windows metadata and clear the option on sync', () =>
+    withTerminal({}, ({ term, ghostty }) => {
+      const encoder = ghostty.createKeyEncoder();
+      const encode = (win32?: KeyEvent['win32']) =>
+        new TextDecoder().decode(
+          encoder.encode({
+            action: KeyAction.PRESS,
+            key: Key.A,
+            mods: Mods.NONE,
+            utf8: 'a',
+            win32,
+          })
+        );
+      try {
+        encoder.setOption(KeyEncoderOption.WIN32_INPUT, true);
+        expect(encode({ scanCode: 0x10 })).toBe('\x1b[65;16;97;1;0;1_');
+        expect(encode({ virtualKey: 66, scanCode: 31, extended: true, unicodeChar: 0 })).toBe(
+          '\x1b[66;31;0;1;256;1_'
+        );
+        expect(encode({ unicodeChar: 233 })).toBe('\x1b[65;30;233;1;0;1_');
+        expect(() => encode({ virtualKey: 256 })).toThrow(RangeError);
+        expect(() => encode({ scanCode: 0xe01d })).toThrow(RangeError);
+        expect(() => encode({ unicodeChar: 0x10000 })).toThrow(RangeError);
+        expect(encode()).toBe(down);
+        term.write('\x1b[?9001h');
+        encoder.syncFromTerminal(term.wasmTerm!);
+        expect(encode()).toBe('a');
+      } finally {
+        encoder.dispose();
+      }
     }));
 });
 

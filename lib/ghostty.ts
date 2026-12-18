@@ -240,8 +240,9 @@ export class KeyEncoder {
   /**
    * Copy the terminal's key-encoding state (cursor-key and keypad modes,
    * alt-escape prefix, modifyOtherKeys, Kitty flags) into this encoder. Also
-   * resets the encoder's macOS option-as-alt setting to false. The terminal
-   * must come from the same `Ghostty` instance.
+   * resets macOS option-as-alt and WIN32_INPUT to false, even in mode 9001.
+   * Set WIN32_INPUT after syncing if needed. The terminal must come from the
+   * same `Ghostty` instance.
    */
   syncFromTerminal(terminal: GhosttyTerminal): void {
     this.assertLive();
@@ -741,6 +742,12 @@ export class GhosttyTerminal {
   hasMouseTracking(): boolean {
     this.assertLive();
     return this.impl.hasMouseTracking();
+  }
+
+  /** XTSHIFTESCAPE: true to report Shift, false to bypass, undefined for host defaults. */
+  getMouseShiftCapture(): boolean | undefined {
+    this.assertLive();
+    return this.impl.getMouseShiftCapture();
   }
 
   // ==========================================================================

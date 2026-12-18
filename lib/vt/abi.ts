@@ -69,6 +69,7 @@ const REQUIRED_EXPORTS = {
   ghostty_key_event_set_composing: 2,
   ghostty_key_event_set_utf8: 2,
   ghostty_key_event_set_unshifted_codepoint: 2,
+  ghostty_key_event_set_win32: 2,
   ghostty_key_encoder_set_from_terminal: 2,
   ghostty_mouse_encoder_new: 2,
   ghostty_mouse_encoder_free: 1,
@@ -342,6 +343,7 @@ function resolveLayout(r: Resolver) {
       'CURSOR_VISIBLE',
       'ACTIVE_SCREEN',
       'MOUSE_TRACKING',
+      'MOUSE_SHIFT_CAPTURE',
       'SCROLLBACK_ROWS',
       'SCROLLBAR',
       'VIEWPORT_ACTIVE',
@@ -527,6 +529,16 @@ function resolveLayout(r: Resolver) {
     sizeReport: {
       size: r.size('GhosttySizeReportSize'),
       ...r.struct('GhosttySizeReportSize', { rows: 2, columns: 2, cell_width: 4, cell_height: 4 }),
+    },
+    keyEventWin32: {
+      size: r.size('GhosttyKeyEventWin32'),
+      ...r.struct('GhosttyKeyEventWin32', {
+        virtual_key: 2,
+        scan_code: 2,
+        extended: 1,
+        has_unicode_char: 1,
+        unicode_char: 2,
+      }),
     },
     optionMap,
     keyMap,

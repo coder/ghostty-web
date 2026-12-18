@@ -62,6 +62,7 @@ export interface OpenOptions {
   rows?: number;
   scrollback?: number;
   disableStdin?: boolean;
+  win32InputMode?: boolean;
   theme?: ITheme;
   ghostty?: Ghostty;
 }
@@ -74,6 +75,7 @@ export function openTerminal(options: OpenOptions = {}): WebSession {
     rows: options.rows ?? 4,
     ...(options.scrollback === undefined ? {} : { scrollback: options.scrollback }),
     ...(options.disableStdin === undefined ? {} : { disableStdin: options.disableStdin }),
+    ...(options.win32InputMode === undefined ? {} : { win32InputMode: options.win32InputMode }),
     ...(options.theme === undefined ? {} : { theme: options.theme }),
   });
   const container = document.createElement('div');

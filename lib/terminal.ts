@@ -21,7 +21,7 @@ import { BufferNamespace } from './buffer';
 import { EventEmitter } from './event-emitter';
 import type { Ghostty, GhosttyCell, GhosttyTerminal, GhosttyTerminalConfig } from './ghostty';
 import { getGhostty } from './index';
-import { InputHandler, type MouseTrackingConfig } from './input-handler';
+import { InputHandler, type MouseTrackingConfig, shiftBypassesMouse } from './input-handler';
 import type {
   IBufferNamespace,
   IBufferRange,
@@ -186,6 +186,7 @@ export class Terminal implements ITerminalCore {
       allowTransparency: options.allowTransparency ?? false,
       convertEol: options.convertEol ?? false,
       disableStdin: options.disableStdin ?? false,
+      win32InputMode: options.win32InputMode ?? false,
       smoothScrollDuration: options.smoothScrollDuration ?? 0, // Deprecated: native-parity scrolling is immediate
     };
 
@@ -224,7 +225,8 @@ export class Terminal implements ITerminalCore {
 
     switch (key) {
       case 'disableStdin':
-        // Input handler already checks this.options.disableStdin dynamically
+      case 'win32InputMode':
+        // Input handler checks these options dynamically
         // No action needed
         break;
 
@@ -613,7 +615,8 @@ export class Terminal implements ITerminalCore {
           this.binaryEmitter.fire(data);
           return true;
         },
-        () => !this.options.disableStdin
+        () => !this.options.disableStdin,
+        () => this.options.win32InputMode
       );
 
       // Create selection manager (pass textarea for context menu positioning)
@@ -1584,7 +1587,7 @@ export class Terminal implements ITerminalCore {
       this.wasmTerm &&
       !this.options.disableStdin &&
       this.wasmTerm.hasMouseTracking() &&
-      !e.shiftKey
+      !shiftBypassesMouse(this.wasmTerm, e)
     )
       return;
 

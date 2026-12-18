@@ -24,6 +24,8 @@ export interface ITerminalOptions {
   // Phase 1 additions
   convertEol?: boolean; // Convert \n to \r\n (default: false)
   disableStdin?: boolean; // Disable keyboard input (default: false)
+  /** Opt in to ConPTY key records when DEC mode 9001 is set. Kitty takes precedence. Default: false. */
+  win32InputMode?: boolean;
 
   // Scrolling options
   /** @deprecated Logical scrolling now follows Ghostty immediately. Retained for source compatibility; no easing is applied. */

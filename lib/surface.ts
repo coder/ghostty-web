@@ -146,7 +146,8 @@ export class Surface {
     }
     if (this.terminal.isAlternateScreen()) {
       this.mouse.pendingScrollY = 0;
-      if (!context.inputEnabled) return;
+      // A Shift wheel bypassing mouse tracking is local, not an arrow-key request.
+      if (!context.inputEnabled || (event.shiftKey && this.terminal.hasMouseTracking())) return;
       const count = Math.min(Math.abs(Math.round(event.deltaY / 33)), 5);
       for (let i = 0; i < count && !this.closed && !this.host.disposed(); i++) {
         context.sendData(event.deltaY > 0 ? '\x1b[B' : '\x1b[A');
