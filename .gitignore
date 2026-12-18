@@ -4,7 +4,7 @@ dist/
 *.log
 .vite/
 
-# WASM build output (built locally and in CI)
+# Verified upstream release artifact
 ghostty-vt.wasm
 
 # Playwright output
@@ -15,5 +15,6 @@ ghostty-vt.wasm
 # Local planning and review notes
 /docs/research/
 
-# Default local WASM build work directory (scripts/build-wasm.sh)
+# Leftover source checkouts and build directories from earlier versions
+/ghostty/
 /.wasm-build/

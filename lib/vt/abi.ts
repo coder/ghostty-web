@@ -57,7 +57,7 @@ const REQUIRED_EXPORTS = {
   ghostty_render_state_row_cells_get: 3,
   ghostty_key_encoder_new: 2,
   ghostty_key_encoder_free: 1,
-  ghostty_key_encoder_setopt: 3,
+  ghostty_key_encoder_set: 3,
   ghostty_key_encoder_encode: 5,
   ghostty_key_event_new: 2,
   ghostty_key_event_free: 1,
@@ -66,13 +66,13 @@ const REQUIRED_EXPORTS = {
   ghostty_key_event_set_mods: 2,
   ghostty_key_event_set_consumed_mods: 2,
   ghostty_key_event_set_composing: 2,
-  ghostty_key_event_set_utf8: 3,
+  ghostty_key_event_set_utf8: 2,
   ghostty_key_event_set_unshifted_codepoint: 2,
-  ghostty_key_encoder_setopt_from_terminal: 2,
+  ghostty_key_encoder_set_from_terminal: 2,
   ghostty_mouse_encoder_new: 2,
   ghostty_mouse_encoder_free: 1,
-  ghostty_mouse_encoder_setopt: 3,
-  ghostty_mouse_encoder_setopt_from_terminal: 2,
+  ghostty_mouse_encoder_set: 3,
+  ghostty_mouse_encoder_set_from_terminal: 2,
   ghostty_mouse_encoder_reset: 1,
   ghostty_mouse_encoder_encode: 5,
   ghostty_mouse_event_new: 2,
@@ -82,7 +82,10 @@ const REQUIRED_EXPORTS = {
   ghostty_mouse_event_clear_button: 1,
   ghostty_mouse_event_set_mods: 2,
   ghostty_mouse_event_set_position: 2,
-  ghostty_terminal_selection_format_buf: 5,
+  ghostty_formatter_terminal_new: 3,
+  ghostty_formatter_free: 1,
+  ghostty_formatter_set: 3,
+  ghostty_formatter_format_buf: 4,
   ghostty_terminal_point_from_grid_ref: 4,
 } as const;
 
@@ -253,17 +256,13 @@ function resolveLayout(r: Resolver) {
   for (const t of [
     'GhosttyRenderStateColors',
     'GhosttyRenderStateCursor',
-    'GhosttyStyle',
-    'GhosttyGridRef',
     'GhosttyMouseEncoderSize',
     'GhosttyPaste',
-    'GhosttySelection',
-    'GhosttyTerminalSelectionFormatOptions',
   ]) {
     r.sized(t);
   }
   const gridRefSize = r.size('GhosttyGridRef');
-  const styleColor = r.struct('GhosttyStyleColor', { tag: 4, value: 0 });
+  const styleColor = r.struct('GhosttyStyleColor', { tag: 1, value: 0 });
   const styleColorValue = r.struct('GhosttyStyleColorValue', { palette: 1, rgb: 3 });
   const keyActions = r.allEnums('GhosttyKeyAction');
   const keys = r.allEnums('GhosttyKey');
@@ -349,12 +348,7 @@ function resolveLayout(r: Resolver) {
       size: r.size('GhosttyTerminalScrollbar'),
       ...r.struct('GhosttyTerminalScrollbar', { total: 8, offset: 8, len: 8 }),
     },
-    terminalCursorStyle: r.enums('GhosttyTerminalCursorStyle', [
-      'BAR',
-      'BLOCK',
-      'UNDERLINE',
-    ] as const),
-    terminalCursorStyleSize: r.size('GhosttyTerminalCursorStyle'),
+    cursorStyleSize: r.size('GhosttyCursorStyle'),
     renderData: r.enums('GhosttyRenderStateData', [
       'DIRTY',
       'ROW_ITERATOR',
@@ -370,21 +364,12 @@ function resolveLayout(r: Resolver) {
     ] as const),
     rowFlag: r.enums('GhosttyRowData', ['WRAP_CONTINUATION'] as const),
     pointTag: r.enums('GhosttyPointTag', ['ACTIVE', 'VIEWPORT', 'SCREEN', 'HISTORY'] as const),
-    formatterFormat: r.enums('GhosttyFormatterFormat', ['PLAIN'] as const),
     selection: {
       size: r.size('GhosttySelection'),
       ...r.struct('GhosttySelection', { start: gridRefSize, end: gridRefSize, rectangle: 1 }),
     },
-    selectionFormat: {
-      size: r.size('GhosttyTerminalSelectionFormatOptions'),
-      ...r.struct('GhosttyTerminalSelectionFormatOptions', {
-        emit: 4,
-        unwrap: 1,
-        trim: 1,
-        selection: 4,
-      }),
-    },
-    cursorStyle: r.enums('GhosttyRenderStateCursorVisualStyle', [
+    formatter: r.enums('GhosttyFormatterOption', ['UNWRAP', 'SELECTION'] as const),
+    cursorStyle: r.enums('GhosttyCursorStyle', [
       'BAR',
       'BLOCK',
       'UNDERLINE',
@@ -474,6 +459,10 @@ function resolveLayout(r: Resolver) {
       hyperlink: r.bit('GhosttyCell', ['hyperlink'], 1),
     },
     rowSize: r.size('GhosttyRow'),
+    codepointBuffer: {
+      size: r.size('GhosttyCodepointBuffer'),
+      ...r.struct('GhosttyCodepointBuffer', { ptr: 4, cap: 4, len: 4 }),
+    },
     cellsView: {
       size: r.size('GhosttyCellsView'),
       ...r.struct('GhosttyCellsView', { ptr: 4, len: 4 }),
@@ -484,15 +473,16 @@ function resolveLayout(r: Resolver) {
       ...r.struct('GhosttyStyle', {
         fg_color: 0,
         bg_color: 0,
-        bold: 1,
-        italic: 1,
-        faint: 1,
-        blink: 1,
-        inverse: 1,
-        invisible: 1,
-        strikethrough: 1,
-        underline: 4,
+        flags: 2,
       }),
+      bold: r.bit('GhosttyStyleFlags', ['bold'], 1),
+      italic: r.bit('GhosttyStyleFlags', ['italic'], 1),
+      faint: r.bit('GhosttyStyleFlags', ['faint'], 1),
+      blink: r.bit('GhosttyStyleFlags', ['blink'], 1),
+      inverse: r.bit('GhosttyStyleFlags', ['inverse'], 1),
+      invisible: r.bit('GhosttyStyleFlags', ['invisible'], 1),
+      strikethrough: r.bit('GhosttyStyleFlags', ['strikethrough'], 1),
+      underline: r.bit('GhosttyStyleFlags', ['underline'], 3),
       colorTag: styleColor.tag,
       colorPalette: styleColor.value + styleColorValue.palette,
       colorRgb: styleColor.value + styleColorValue.rgb,
@@ -583,8 +573,8 @@ export class NativeAbi {
     if (this.layout.rowSize !== 8) problems.push('GhosttyRow must be 8 bytes');
     if (this.layout.kittyFlagsSize !== 1) problems.push('GhosttyKittyKeyFlags must be 1 byte');
     if (this.layout.modsSize !== 2) problems.push('GhosttyMods must be 2 bytes');
-    if (this.layout.terminalCursorStyleSize !== 4) {
-      problems.push('GhosttyTerminalCursorStyle must be 4 bytes');
+    if (this.layout.cursorStyleSize !== 4) {
+      problems.push('GhosttyCursorStyle must be 4 bytes');
     }
     if (problems.length > 0) throw abiError(problems);
   }

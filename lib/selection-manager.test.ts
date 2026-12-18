@@ -700,26 +700,28 @@ describe('Selection anchored to content', () => {
     }));
 
   test('a drag anchor stays on its content when history is pruned mid-drag', () =>
-    withTerminal({ cols: 80, rows: 8, scrollback: 100 }, (term, canvas) => {
-      term.write(lines(0, 678));
+    withTerminal({ cols: 80, rows: 8, scrollback: 1000 }, (term, canvas) => {
+      term.write(lines(0, 1007));
+      expect(term.getScrollbackLength()).toBe(1000);
       const anchored = term
         .wasmTerm!.getLine(2)!
         .map((c) => String.fromCodePoint(c.codepoint || 32));
       mouseAtCell(term, 'mousedown', canvas, 0, 2);
       mouseAtCell(term, 'mousemove', canvas, 3, 3);
       // Output prunes the oldest history page; absolute row indices shift.
-      term.write(lines(678, 700));
+      term.write(lines(1007, 1029));
+      expect(term.getScrollbackLength()).toBeLessThan(1000);
+      expect(bufferText(term, 0)).not.toBe(line(0));
       mouseAtCell(term, 'mousemove', canvas, 5, 7);
       mouseAtCell(term, 'mouseup', document, 5, 7);
       const text = term.getSelection().split('\n');
       expect(text[0]).toBe(anchored.join('').trimEnd());
-      expect(text.at(-1)).toBe(line(699).slice(0, 6));
+      expect(text.at(-1)).toBe(line(1028).slice(0, 6));
     }));
 
   test('endpoints on pruned or erased rows move to the oldest retained row', () =>
-    // 80 columns with a 100-line limit: the first page holds ~670 rows and is
-    // pruned as a whole once the history grows past it.
-    withTerminal({ cols: 80, rows: 8, scrollback: 100 }, (term, canvas) => {
+    // Fill exactly 1,000 history rows, then cross the limit; page capacity varies.
+    withTerminal({ cols: 80, rows: 8, scrollback: 1000 }, (term, canvas) => {
       /** Drags from history row 1, column 2 to the last written screen row. */
       const dragFromHistory = () => {
         term.scrollToTop();
@@ -729,30 +731,33 @@ describe('Selection anchored to content', () => {
         mouseAtCell(term, 'mousemove', canvas, 5, 6);
         mouseAtCell(term, 'mouseup', document, 5, 6);
       };
-      term.write(lines(0, 678));
+      term.write(lines(0, 1007));
+      expect(term.getScrollbackLength()).toBe(1000);
       dragFromHistory();
       expect(term.getSelection().split('\n')[0]).toBe('0001');
-      expect(term.getSelection().split('\n').at(-1)).toBe(line(677));
+      expect(term.getSelection().split('\n').at(-1)).toBe(line(1006));
 
-      term.write(lines(678, 700));
+      term.write(lines(1007, 1029));
+      expect(term.getScrollbackLength()).toBeLessThan(1000);
+      expect(bufferText(term, 0)).not.toBe(line(0));
       const oldest = bufferText(term, 0);
       expect(Number(oldest.slice(1))).toBeGreaterThan(1); // the start row is gone
       let text = term.getSelection().split('\n');
-      expect([text[0], text.at(-1)]).toEqual([oldest, line(677)]);
+      expect([text[0], text.at(-1)]).toEqual([oldest, line(1006)]);
 
       // ED3 erases the history: the start moves to the top screen row.
       dragFromHistory();
       term.write('\x1b[3J');
       expect(term.getScrollbackLength()).toBe(0);
       text = term.getSelection().split('\n');
-      expect([text[0], text.at(-1)]).toEqual([line(693), line(699)]);
+      expect([text[0], text.at(-1)]).toEqual([line(1022), line(1028)]);
 
       // Both endpoints pruned: one cell at the oldest row remains.
-      term.write(lines(700, 1000));
+      term.write(lines(1029, 1329));
       term.scrollToTop();
       term.selectLines(1, 2);
       expect(term.getSelection()).toBe(`${bufferText(term, 1)}\n${bufferText(term, 2)}`);
-      term.write(lines(1000, 1700));
+      term.write(lines(1329, 2729));
       expect(term.getSelection()).toBe('R');
     }));
 

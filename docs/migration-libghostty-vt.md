@@ -2,7 +2,7 @@
 
 Earlier ghostty-web releases ran Ghostty's VT core through a custom WASM API that
 was maintained as a patch against Ghostty. ghostty-web now runs **unpatched upstream
-libghostty-vt** (Ghostty's public C API) at a pinned commit. This note lists what
+libghostty-vt** (Ghostty's public C API) at a pinned release. This note lists what
 changes for applications upgrading from the patched engine, the known limitations,
 and how the WASM is built and pinned.
 
@@ -16,7 +16,7 @@ and how the WASM is built and pinned.
   interchangeable: at load, the module's exports and its own `ghostty_type_json()`
   layout manifest are validated, and a malformed or mismatched WASM throws
   `Malformed libghostty-vt WASM: ...` instead of misbehaving. The file grows from
-  about 424 KB to about 847 KB (reviewed budget: 1 MiB) because it contains the full
+  about 424 KB to about 875 KB (reviewed budget: 1 MiB) because it contains the full
   upstream API.
 - **`smoothScrollDuration` is deprecated.** It is still accepted, but has no effect:
   scrolling is immediate (see below).
@@ -196,28 +196,16 @@ link provider for other protocols.
   OS input methods, non-US keyboard layouts and the macOS Option key are unverified
   or best-effort; browser keyboard events do not expose a complete layout map.
 
-## How the WASM is built and pinned
+## WASM distribution
 
-- [`ghostty-build.json`](../ghostty-build.json) is the single source of truth: the
-  upstream commit (`246f702876b924a1cb7cade1e99274d1470302fc`, a `main` commit chosen
-  before the stable v1.4.0 tag with the terminal C API was released on 2026-10-27;
-  moving to v1.4.0 needs Zig 0.17), the reference Zig version (0.16.0), the
-  build arguments (`-Demit-lib-vt -Dtarget=wasm32-freestanding -Doptimize=ReleaseSmall`),
-  the expected sha256 and the size budget. No patches are applied.
-- `bun run build:wasm` runs [`scripts/build-wasm.sh`](../scripts/build-wasm.sh). It
-  fetches only the pinned commit (by SHA) into an owned work directory, builds with
-  Zig 0.16.0 or newer (`ZIG_0_16_BIN` or `zig` on `PATH`; the pinned source itself
-  requires 0.16.x), checks the WebAssembly magic, size budget and sha256, and only
-  then publishes `ghostty-vt.wasm` atomically. Output matching the pinned sha256 is
-  verified. With Zig 0.16.0 a mismatch is an error; with a newer compiler it is
-  published as an unverified local build unless `GHOSTTY_WASM_REQUIRE_VERIFIED=1`
-  (set in CI and release workflows) or `--require-verified` makes it an error. It
-  never touches the `ghostty/` submodule, global Git configuration or global Zig
-  caches. See `scripts/build-wasm.sh --help` for options.
-- Moving the pin: change `ghosttyCommit`, set `wasmSha256` to `null`, build once with
-  `--allow-unverified` into an `--out-dir` other than the repo root, review, then record
-  the printed sha256. Normal builds refuse an unverified pin.
-- The bundled library inlines `ghostty-vt.wasm` as a `data:` URL, which `init()` and
-  `Ghostty.load()` use by default; a strict `connect-src` Content-Security-Policy
-  blocks that. The npm package also ships the file: serve it yourself and pass its URL
-  to `Ghostty.load(url)`, then `new Terminal({ ghostty })`. `init()` takes no path.
+`bun run build:wasm` fetches the official size-optimized [libghostty-vt release](https://github.com/ghostty-org/ghostty/tree/vt-1.1.0).
+The version, SHA-256 and size budget live in [`ghostty-build.json`](../ghostty-build.json).
+The script verifies the cached or downloaded bytes before using them. Neither a Ghostty
+checkout nor Zig is needed. When updating the pin, [verify the release signature](https://github.com/ghostty-org/ghostty/blob/vt-1.1.0/PACKAGING-LIBGHOSTTY.md)
+for the new `-small.wasm` before recording its SHA-256. Snapshots are versioned
+separately from the 1.x C ABI.
+
+The bundled library inlines `ghostty-vt.wasm` as a `data:` URL, which `init()` and
+`Ghostty.load()` use by default; a strict `connect-src` Content-Security-Policy
+blocks that. The npm package also ships the file: serve it yourself and pass its URL
+to `Ghostty.load(url)`, then `new Terminal({ ghostty })`. `init()` takes no path.

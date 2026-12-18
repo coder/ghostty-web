@@ -9,10 +9,6 @@ on:
 permissions:
   contents: read
 
-# A newer local Zig may publish an unverified WASM; CI and releases must not.
-env:
-  GHOSTTY_WASM_REQUIRE_VERIFIED: '1'
-
 jobs:
   fmt:
     name: fmt
@@ -67,19 +63,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - uses: oven-sh/setup-bun@v1
         with:
           bun-version: 1.2.15
 
-      - uses: ./.github/actions/setup-zig
-        with:
-          version: 0.16.0
-
-      - name: Build WASM
-        run: ./scripts/build-wasm.sh
+      - name: Fetch verified WASM
+        run: bun run build:wasm
 
       - name: Install dependencies
         run: bun install
@@ -141,19 +131,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - uses: oven-sh/setup-bun@v1
         with:
           bun-version: 1.2.15
 
-      - uses: ./.github/actions/setup-zig
-        with:
-          version: 0.16.0
-
-      - name: Build WASM
-        run: ./scripts/build-wasm.sh
+      - name: Fetch verified WASM
+        run: bun run build:wasm
 
       # The unpatched current API includes render/selection/formatter facilities:
       # intentionally budget 1 MiB instead of the old custom shim's 512 KiB.

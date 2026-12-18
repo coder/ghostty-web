@@ -332,7 +332,6 @@ class Scratch {
   readonly pasteMimeText: number;
   readonly title: number;
   readonly selection: number;
-  readonly selectionFormat: number;
   readonly scrollViewport: number;
   readonly scrollbar: number;
 
@@ -363,7 +362,6 @@ class Scratch {
       pasteMimeText: take(TEXT_PLAIN.length),
       title: take(L.string.size),
       selection: take(L.selection.size),
-      selectionFormat: take(L.selectionFormat.size),
       scrollViewport: take(L.scrollViewport.size),
       scrollbar: take(L.scrollbar.size),
     };
@@ -387,7 +385,6 @@ class Scratch {
     this.pasteMimeText = this.base + rel.pasteMimeText;
     this.title = this.base + rel.title;
     this.selection = this.base + rel.selection;
-    this.selectionFormat = this.base + rel.selectionFormat;
     this.scrollViewport = this.base + rel.scrollViewport;
     this.scrollbar = this.base + rel.scrollbar;
   }
@@ -512,21 +509,11 @@ export class NativeTerminal {
   /**
    * Encoder/event for real host input, created on first use. Kept apart from
    * the probe because its motion-dedup state (last reported cell) persists
-   * between DOM events, and every setopt_from_terminal call clears it.
+   * between DOM events. A synthetic press must not move that cell.
    */
   private mouseEncoder = 0;
   private mouseEvent = 0;
   private readonly mouseOut: GrowBuffer;
-  /** Tracking mode/format must be re-read from the terminal (after any write). */
-  private mouseModesStale = true;
-  /** Geometry last applied with OPT_SIZE (which also clears dedup); null = not yet. */
-  private mouseGeometry: {
-    cols: number;
-    rows: number;
-    cellWidth: number;
-    cellHeight: number;
-  } | null = null;
-
   // ---- decoded snapshot of the visible viewport (the render state) ----
   private stale = true;
   private decodeAll = true;
@@ -684,9 +671,9 @@ export class NativeTerminal {
     } finally {
       this.instance.writing = false;
       this.stale = true;
-      // Any write may change mouse modes (set/reset, RIS, ...); re-read them
-      // before the next mouse event. Dedup survives between writes.
-      this.mouseModesStale = true;
+      // Observe off/on transitions even when no pointer event occurs in between.
+      // Since VT 1.0.2 a sync preserves the last cell unless the mode changed.
+      if (this.mouseEncoder) this.syncMouseMode(this.mouseEncoder);
       // In-band DECCOLM resizes through upstream's Terminal.resize, which turns
       // 2026 off without RENDER_HOLD(false) (even for an unchanged width), so
       // the size restore above sees no hold to end. End such a hold here, also
@@ -783,7 +770,7 @@ export class NativeTerminal {
     if (style !== 'block' && style !== 'underline' && style !== 'bar') {
       throw new RangeError(`libghostty-vt: unknown cursor style ${String(style)}`);
     }
-    const T = this.L.terminalCursorStyle;
+    const T = this.L.cursorStyle;
     const value = style === 'block' ? T.BLOCK : style === 'underline' ? T.UNDERLINE : T.BAR;
     const s = this.scratch!;
     this.abi.view().setInt32(s.out, value, true);
@@ -979,8 +966,14 @@ export class NativeTerminal {
       let event = 0;
       try {
         event = abi.newHandle(ex.ghostty_mouse_event_new, 'ghostty_mouse_event_new');
-        ex.ghostty_mouse_event_set_action(event, L.mouseAction.PRESS);
-        ex.ghostty_mouse_event_set_button(event, L.mouseButton.LEFT);
+        abi.check(
+          ex.ghostty_mouse_event_set_action(event, L.mouseAction.PRESS),
+          'mouse_event_set_action'
+        );
+        abi.check(
+          ex.ghostty_mouse_event_set_button(event, L.mouseButton.LEFT),
+          'mouse_event_set_button'
+        );
       } catch (error) {
         if (event) ex.ghostty_mouse_event_free(event);
         ex.ghostty_mouse_encoder_free(encoder);
@@ -989,7 +982,7 @@ export class NativeTerminal {
       this.mouseProbe = encoder;
       this.mouseProbeEvent = event;
     }
-    ex.ghostty_mouse_encoder_setopt_from_terminal(this.mouseProbe, this.handle);
+    this.syncMouseMode(this.mouseProbe);
     const s = this.scratch!;
     // A NULL/0-byte buffer counts the bytes the event would need.
     const result = ex.ghostty_mouse_encoder_encode(
@@ -1051,21 +1044,32 @@ export class NativeTerminal {
     const y = clampMousePx(event.y, cellHeight);
 
     this.ensureMouseEncoder();
-    this.syncMouseEncoder(cellWidth, cellHeight);
+    this.setMouseSize(cellWidth, cellHeight);
     const encoder = this.mouseEncoder;
     const ev = this.mouseEvent;
     const s = this.scratch!;
     abi.bytes()[s.out] = event.anyButtonPressed ? 1 : 0;
-    ex.ghostty_mouse_encoder_setopt(encoder, L.mouseEncoderOption.ANY_BUTTON_PRESSED, s.out);
-    ex.ghostty_mouse_event_set_action(ev, L.mouseAction[MOUSE_ACTIONS[event.action]]);
-    if (event.button === null) ex.ghostty_mouse_event_clear_button(ev);
-    else ex.ghostty_mouse_event_set_button(ev, L.mouseButton[MOUSE_BUTTONS[event.button]]);
-    ex.ghostty_mouse_event_set_mods(ev, event.mods & 0xffff);
+    abi.check(
+      ex.ghostty_mouse_encoder_set(encoder, L.mouseEncoderOption.ANY_BUTTON_PRESSED, s.out),
+      'mouse_encoder_set'
+    );
+    abi.check(
+      ex.ghostty_mouse_event_set_action(ev, L.mouseAction[MOUSE_ACTIONS[event.action]]),
+      'mouse_event_set_action'
+    );
+    if (event.button === null)
+      abi.check(ex.ghostty_mouse_event_clear_button(ev), 'mouse_event_clear_button');
+    else
+      abi.check(
+        ex.ghostty_mouse_event_set_button(ev, L.mouseButton[MOUSE_BUTTONS[event.button]]),
+        'mouse_event_set_button'
+      );
+    abi.check(ex.ghostty_mouse_event_set_mods(ev, event.mods & 0xffff), 'mouse_event_set_mods');
     const P = L.mousePosition;
     const view = abi.view();
     view.setFloat32(s.mousePosition + P.x, x, true);
     view.setFloat32(s.mousePosition + P.y, y, true);
-    ex.ghostty_mouse_event_set_position(ev, s.mousePosition);
+    abi.check(ex.ghostty_mouse_event_set_position(ev, s.mousePosition), 'mouse_event_set_position');
 
     // A failed (OUT_OF_SPACE) encode restores the dedup cell natively, so one
     // retry with the reported size encodes the same event exactly once.
@@ -1083,7 +1087,11 @@ export class NativeTerminal {
 
   /** Clear the input encoder's last reported cell; no-op before the first mouse event. */
   resetMouseEncoder(): void {
-    if (this.mouseEncoder) this.abi.exports.ghostty_mouse_encoder_reset(this.mouseEncoder);
+    if (this.mouseEncoder)
+      this.abi.check(
+        this.abi.exports.ghostty_mouse_encoder_reset(this.mouseEncoder),
+        'mouse_encoder_reset'
+      );
   }
 
   /** Create the input encoder/event pair, all or nothing. */
@@ -1096,8 +1104,12 @@ export class NativeTerminal {
     try {
       event = abi.newHandle(ex.ghostty_mouse_event_new, 'ghostty_mouse_event_new');
       const s = this.scratch!;
+      this.syncMouseMode(encoder);
       abi.bytes()[s.out] = 1;
-      ex.ghostty_mouse_encoder_setopt(encoder, this.L.mouseEncoderOption.TRACK_LAST_CELL, s.out);
+      abi.check(
+        ex.ghostty_mouse_encoder_set(encoder, this.L.mouseEncoderOption.TRACK_LAST_CELL, s.out),
+        'mouse_encoder_set'
+      );
     } catch (error) {
       if (event) ex.ghostty_mouse_event_free(event);
       ex.ghostty_mouse_encoder_free(encoder);
@@ -1105,30 +1117,18 @@ export class NativeTerminal {
     }
     this.mouseEncoder = encoder;
     this.mouseEvent = event;
-    this.mouseModesStale = true;
-    this.mouseGeometry = null;
   }
 
-  /**
-   * Bring the input encoder up to date. Both steps clear native dedup, so each
-   * runs only when needed: modes after a write, OPT_SIZE when the grid or cell
-   * metrics changed.
-   */
-  private syncMouseEncoder(cellWidth: number, cellHeight: number): void {
+  private syncMouseMode(encoder: number): void {
+    this.abi.check(
+      this.abi.exports.ghostty_mouse_encoder_set_from_terminal(encoder, this.handle),
+      'mouse_encoder_set_from_terminal'
+    );
+  }
+
+  /** The native encoder compares sizes before invalidating the last cell. */
+  private setMouseSize(cellWidth: number, cellHeight: number): void {
     const ex = this.abi.exports;
-    if (this.mouseModesStale) {
-      ex.ghostty_mouse_encoder_setopt_from_terminal(this.mouseEncoder, this.handle);
-      this.mouseModesStale = false;
-    }
-    const g = this.mouseGeometry;
-    if (
-      g?.cols === this.cols &&
-      g.rows === this.rows &&
-      g.cellWidth === cellWidth &&
-      g.cellHeight === cellHeight
-    ) {
-      return;
-    }
     const S = this.L.mouseEncoderSize;
     const at = this.scratch!.mouseSize;
     this.abi.bytes().fill(0, at, at + S.size); // zero padding
@@ -1138,8 +1138,10 @@ export class NativeTerminal {
     view.setUint32(at + S.screen_height, this.rows * cellHeight, true);
     view.setUint32(at + S.cell_width, cellWidth, true);
     view.setUint32(at + S.cell_height, cellHeight, true);
-    ex.ghostty_mouse_encoder_setopt(this.mouseEncoder, this.L.mouseEncoderOption.SIZE, at);
-    this.mouseGeometry = { cols: this.cols, rows: this.rows, cellWidth, cellHeight };
+    this.abi.check(
+      ex.ghostty_mouse_encoder_set(this.mouseEncoder, this.L.mouseEncoderOption.SIZE, at),
+      'mouse_encoder_set'
+    );
   }
 
   // ==========================================================================
@@ -1303,7 +1305,7 @@ export class NativeTerminal {
     }
     const s = this.scratch!;
     const S = this.L.selection;
-    this.initSized(s.selection, S.size);
+    this.abi.bytes().fill(0, s.selection, s.selection + S.size);
     this.refAt(this.L.pointTag.SCREEN, start.x, start.y, s.selection + S.start);
     this.refAt(this.L.pointTag.SCREEN, end.x, end.y, s.selection + S.end);
     this.set('SELECTION', s.selection);
@@ -1316,18 +1318,24 @@ export class NativeTerminal {
   getSelectionRange(): ScreenSelection | null {
     const s = this.scratch!;
     const S = this.L.selection;
-    this.initSized(s.selection, S.size);
+    if (!this.readSelection()) return null;
+    return {
+      start: this.screenPoint(s.selection + S.start),
+      end: this.screenPoint(s.selection + S.end),
+    };
+  }
+
+  /** Grid refs remain valid until the next native mutation. */
+  private readSelection(): boolean {
+    const s = this.scratch!;
     const result = this.abi.exports.ghostty_terminal_get(
       this.handle,
       this.L.terminalData.SELECTION,
       s.selection
     ) as number;
-    if (result === this.L.result.NO_VALUE) return null;
+    if (result === this.L.result.NO_VALUE) return false;
     this.abi.check(result, 'terminal_get SELECTION');
-    return {
-      start: this.screenPoint(s.selection + S.start),
-      end: this.screenPoint(s.selection + S.end),
-    };
+    return true;
   }
 
   clearSelection(): void {
@@ -1342,49 +1350,41 @@ export class NativeTerminal {
   getSelectionText(): string {
     const abi = this.abi;
     const L = this.L;
-    const F = L.selectionFormat;
     const s = this.scratch!;
-    const opts = s.selectionFormat;
-    this.initSized(opts, F.size);
-    const view = abi.view();
-    view.setInt32(opts + F.emit, L.formatterFormat.PLAIN, true);
-    view.setUint8(opts + F.unwrap, 1);
-    view.setUint8(opts + F.trim, 1);
-    view.setUint32(opts + F.selection, 0, true); // NULL: the terminal's active selection
-    const format = (buf: number, len: number) =>
-      abi.exports.ghostty_terminal_selection_format_buf(
-        this.handle,
-        opts,
-        buf,
-        len,
-        s.out2
-      ) as number;
-    let cap = this.selectionText.cap;
-    for (;;) {
-      const buf = cap > 0 ? this.selectionText.ensure(cap) : 0;
-      const result = format(buf, cap);
-      if (result === L.result.NO_VALUE) return '';
-      const n = abi.view().getUint32(s.out2, true);
+    if (!this.readSelection()) return '';
+    const ex = abi.exports;
+    const formatter = abi.newHandle(
+      ex.ghostty_formatter_terminal_new,
+      'formatter_terminal_new',
+      this.handle
+    );
+    try {
+      // Plain text and trimming are the formatter defaults. The formatter copies
+      // the refs, not their contents: never reuse them after a write or resize.
+      abi.bytes()[s.out] = 1;
+      abi.check(ex.ghostty_formatter_set(formatter, L.formatter.UNWRAP, s.out), 'formatter unwrap');
+      abi.check(
+        ex.ghostty_formatter_set(formatter, L.formatter.SELECTION, s.selection),
+        'formatter selection'
+      );
+      const buffer = this.selectionText;
+      const format = () =>
+        ex.ghostty_formatter_format_buf(formatter, buffer.ptr, buffer.cap, s.out2);
+      let result = format();
       if (result === L.result.OUT_OF_SPACE) {
-        // A size query reports OUT_OF_SPACE even when the text is empty.
-        if (n === 0) return '';
-        if (n > cap) {
-          cap = n;
-          continue;
-        }
+        const needed = abi.view().getUint32(s.out2, true);
+        if (!needed) return '';
+        buffer.ensure(needed);
+        result = format();
       }
-      abi.check(result, 'ghostty_terminal_selection_format_buf');
-      return n === 0 ? '' : abi.readString(buf, n);
+      abi.check(result, 'formatter_format_buf');
+      return abi.readString(buffer.ptr, abi.view().getUint32(s.out2, true));
+    } finally {
+      ex.ghostty_formatter_free(formatter);
     }
   }
 
-  /** Zero a sized struct and set its leading `size` field. */
-  private initSized(ptr: number, size: number): void {
-    this.abi.bytes().fill(0, ptr, ptr + size);
-    this.abi.view().setUint32(ptr, size, true);
-  }
-
-  /** SCREEN coordinates of an untracked grid ref (valid only until the next mutation). */
+  /** SCREEN coordinates of a borrowed grid ref. */
   private screenPoint(ref: number): ScreenPoint {
     const out = this.scratch!.out2;
     const P = this.L.point;
@@ -1502,7 +1502,10 @@ export class NativeTerminal {
     view.setInt32(ptr + S.tag, tag, true);
     if (tag === T.DELTA) view.setInt32(ptr + S.value + S.delta, value, true);
     else if (tag === T.ROW) view.setUint32(ptr + S.value + S.row, value, true);
-    this.abi.exports.ghostty_terminal_scroll_viewport(this.handle, ptr);
+    this.abi.check(
+      this.abi.exports.ghostty_terminal_scroll_viewport(this.handle, ptr),
+      'terminal_scroll_viewport'
+    );
     // The render state shows other rows now (a moved viewport is a FULL redraw).
     this.stale = true;
   }
@@ -1976,8 +1979,9 @@ export class NativeTerminal {
       this.set('SCROLLBACK_MAX_BYTES', s.out);
       this.set('SCROLLBACK_MAX_LINES', s.out);
     } else {
-      // The line limit replaces the native 10 kB default byte limit.
-      this.set('SCROLLBACK_MAX_BYTES', 0);
+      // SIZE_MAX disables the byte limit. NULL now restores the 10 kB default.
+      view().setUint32(s.out, 0xffffffff, true);
+      this.set('SCROLLBACK_MAX_BYTES', s.out);
       if (limit >= 0xffffffff) this.set('SCROLLBACK_MAX_LINES', 0);
       else {
         view().setUint32(s.out, Math.floor(limit), true);
@@ -2303,17 +2307,23 @@ export class NativeTerminal {
         );
         const n = abi.view().getUint32(s.out2, true);
         if (n === 0) return [];
-        const buf = this.codepoints.ensure(n * 4);
+        const B = L.codepointBuffer;
+        const out = this.codepoints.ensure(B.size + n * 4);
+        const buf = out + B.size;
+        abi.view().setUint32(out + B.ptr, buf, true);
+        abi.view().setUint32(out + B.cap, n, true);
         abi.check(
           ex.ghostty_render_state_row_cells_get(
             this.rowCells,
             L.cellsData.GRAPHEMES_BUF,
-            buf
+            out
           ) as number,
           'GRAPHEMES_BUF'
         );
         const v = abi.view();
-        return Array.from({ length: n }, (_, i) => v.getUint32(buf + i * 4, true));
+        return Array.from({ length: v.getUint32(out + B.len, true) }, (_, i) =>
+          v.getUint32(buf + i * 4, true)
+        );
       },
       hyperlinkId: (x) => this.linkId(L.pointTag.VIEWPORT, x, y),
     };
@@ -2406,19 +2416,17 @@ export class NativeTerminal {
     const abi = this.abi;
     const S = this.L.style;
     const ptr = this.scratch!.style;
-    abi.view().setUint32(ptr, S.size, true);
     abi.check(query(ptr), 'style');
     const view = abi.view();
-    const flag = (offset: number, bit: number) => (view.getUint8(ptr + offset) ? bit : 0);
+    const flags = view.getUint16(ptr + S.flags, true);
+    const flag = (field: typeof S.bold, bit: number) => (bitsOf(flags, 0, field) ? bit : 0);
     return {
       fg: this.styleColor(ptr + S.fg_color),
       bg: this.styleColor(ptr + S.bg_color),
       flags:
         flag(S.bold, CellFlags.BOLD) |
         flag(S.italic, CellFlags.ITALIC) |
-        (view.getInt32(ptr + S.underline, true) !== this.L.underline.NONE
-          ? CellFlags.UNDERLINE
-          : 0) |
+        (bitsOf(flags, 0, S.underline) !== this.L.underline.NONE ? CellFlags.UNDERLINE : 0) |
         flag(S.strikethrough, CellFlags.STRIKETHROUGH) |
         flag(S.inverse, CellFlags.INVERSE) |
         flag(S.invisible, CellFlags.INVISIBLE) |
@@ -2432,7 +2440,7 @@ export class NativeTerminal {
     const S = this.L.style;
     const T = this.L.styleColorTag;
     const view = this.abi.view();
-    const tag = view.getInt32(at + S.colorTag, true);
+    const tag = view.getUint8(at + S.colorTag);
     if (tag === T.NONE) return -1;
     if (tag === T.PALETTE) return this.paletteRgb(view.getUint8(at + S.colorPalette));
     if (tag === T.RGB) return this.readRgb(at + S.colorRgb);
@@ -2497,7 +2505,7 @@ export class NativeTerminal {
     this.refAt(tag, x, y, this.scratch!.gridRef);
   }
 
-  /** Resolve a point into the (sized) GhosttyGridRef at `out`. */
+  /** Resolve a point into the GhosttyGridRef at `out`. */
   private refAt(tag: number, x: number, y: number, out: number): void {
     const s = this.scratch!;
     const P = this.L.point;
@@ -2506,7 +2514,6 @@ export class NativeTerminal {
     view.setInt32(s.point + P.tag, tag, true);
     view.setUint16(s.point + P.value + P.x, x, true);
     view.setUint32(s.point + P.value + P.y, y, true);
-    view.setUint32(out, this.L.gridRefSize, true);
     this.abi.check(
       this.abi.exports.ghostty_terminal_grid_ref(this.handle, s.point, out) as number,
       `grid_ref (${x}, ${y})`
@@ -2635,7 +2642,10 @@ export class NativeKeyEncoder {
     const ptr = this.abi.alloc(1);
     try {
       this.abi.bytes()[ptr] = byte;
-      this.abi.exports.ghostty_key_encoder_setopt(this.encoder, entry.value, ptr);
+      this.abi.check(
+        this.abi.exports.ghostty_key_encoder_set(this.encoder, entry.value, ptr),
+        'key_encoder_set'
+      );
     } finally {
       this.abi.free(ptr, 1);
     }
@@ -2657,22 +2667,33 @@ export class NativeKeyEncoder {
     let lenPtr = 0;
     try {
       lenPtr = abi.alloc(4);
-      ex.ghostty_key_event_set_action(ev, action);
-      ex.ghostty_key_event_set_key(ev, key);
-      ex.ghostty_key_event_set_mods(ev, event.mods & 0xffff);
+      abi.check(ex.ghostty_key_event_set_action(ev, action), 'key_event_set_action');
+      abi.check(ex.ghostty_key_event_set_key(ev, key), 'key_event_set_key');
+      abi.check(ex.ghostty_key_event_set_mods(ev, event.mods & 0xffff), 'key_event_set_mods');
       if (event.consumedMods !== undefined) {
-        ex.ghostty_key_event_set_consumed_mods(ev, event.consumedMods & 0xffff);
+        abi.check(
+          ex.ghostty_key_event_set_consumed_mods(ev, event.consumedMods & 0xffff),
+          'key_event_set_consumed_mods'
+        );
       }
       if (event.composing !== undefined)
-        ex.ghostty_key_event_set_composing(ev, event.composing ? 1 : 0);
+        abi.check(
+          ex.ghostty_key_event_set_composing(ev, event.composing ? 1 : 0),
+          'key_event_set_composing'
+        );
       if (event.unshiftedCodepoint !== undefined) {
-        ex.ghostty_key_event_set_unshifted_codepoint(ev, event.unshiftedCodepoint);
+        abi.check(
+          ex.ghostty_key_event_set_unshifted_codepoint(ev, event.unshiftedCodepoint),
+          'key_event_set_unshifted_codepoint'
+        );
       }
       if (utf8 && utf8.length > 0) {
         // The event borrows this memory; keep it alive until encoding completes.
-        utf8Ptr = abi.alloc(utf8.length);
-        abi.bytes().set(utf8, utf8Ptr);
-        ex.ghostty_key_event_set_utf8(ev, utf8Ptr, utf8.length);
+        utf8Ptr = abi.alloc(utf8.length + L.string.size);
+        abi.bytes().set(utf8, utf8Ptr + L.string.size);
+        abi.view().setUint32(utf8Ptr + L.string.ptr, utf8Ptr + L.string.size, true);
+        abi.view().setUint32(utf8Ptr + L.string.len, utf8.length, true);
+        abi.check(ex.ghostty_key_event_set_utf8(ev, utf8Ptr), 'set utf8');
       }
       outPtr = abi.alloc(outCap);
       let result = ex.ghostty_key_encoder_encode(
@@ -2695,7 +2716,7 @@ export class NativeKeyEncoder {
       return abi.bytes().slice(outPtr, outPtr + written);
     } finally {
       ex.ghostty_key_event_free(ev);
-      if (utf8Ptr) abi.free(utf8Ptr, utf8!.length);
+      if (utf8Ptr) abi.free(utf8Ptr, utf8!.length + L.string.size);
       if (outPtr) abi.free(outPtr, outCap);
       if (lenPtr) abi.free(lenPtr, 4);
     }
@@ -2703,14 +2724,17 @@ export class NativeKeyEncoder {
 
   /**
    * Copy cursor-key/keypad modes, alt-escape prefix, modifyOtherKeys and Kitty
-   * flags from the terminal (ghostty_key_encoder_setopt_from_terminal). This
+   * flags from the terminal (ghostty_key_encoder_set_from_terminal). This
    * also resets the macOS option-as-alt option to false.
    */
   syncFromTerminal(terminal: NativeTerminal): void {
     if (terminal.owner.abi !== this.abi) {
       throw new Error('libghostty-vt: syncFromTerminal needs a terminal from the same instance');
     }
-    this.abi.exports.ghostty_key_encoder_setopt_from_terminal(this.encoder, terminal.nativeHandle);
+    this.abi.check(
+      this.abi.exports.ghostty_key_encoder_set_from_terminal(this.encoder, terminal.nativeHandle),
+      'key_encoder_set_from_terminal'
+    );
   }
 
   dispose(): void {

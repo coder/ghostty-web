@@ -6,6 +6,7 @@
 
 ```bash
 bun install                          # Install dependencies
+bun run build:wasm                   # Download and verify libghostty-vt
 bun test                            # Run unit and integration tests
 bun run dev                         # Start Vite dev server (http://localhost:8000)
 ```
@@ -43,7 +44,7 @@ This is a **fully functional terminal emulator** (MVP complete) that uses Ghostt
 
 - TypeScript + Bun runtime for tests
 - Vite for dev server and bundling
-- Ghostty WASM (404 KB, committed) for VT100 parsing
+- Ghostty WASM (downloaded and verified by `bun run build:wasm`) for VT100 parsing
 - Canvas API for rendering
 
 ## Architecture
@@ -322,11 +323,10 @@ python3 -m http.server
 
 **Why:** Demos import TypeScript modules directly (`from './lib/terminal.ts'`). Need Vite to transpile.
 
-### 2. **WASM Binary is Committed**
+### 2. **WASM Binary is not committed**
 
-- `ghostty-vt.wasm` (404 KB) is in the repo
-- Don't need to rebuild unless updating Ghostty version
-- Rebuild instructions in README.md if needed
+Use `bun run build:wasm` before testing or running the demo. It verifies the
+upstream release pinned in `ghostty-build.json` and reuses a valid local copy.
 
 ### 3. **Test Timeouts**
 

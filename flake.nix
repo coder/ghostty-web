@@ -4,25 +4,23 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    zig-overlay.url = "github:mitchellh/zig-overlay";
   };
 
-  outputs = { self, nixpkgs, flake-utils, zig-overlay }:
+  outputs = { self, nixpkgs, flake-utils }:
     flake-utils.lib.eachDefaultSystem (system:
       let
-        pkgs = import nixpkgs {
-          inherit system;
-          overlays = [ zig-overlay.overlays.default ];
+        pkgs = import nixpkgs { inherit system; };
+        vt = builtins.fromJSON (builtins.readFile ./ghostty-build.json);
+        wasm = pkgs.fetchurl {
+          url = "https://release.files.ghostty.org/libghostty-vt/${vt.version}/ghostty-vt-${vt.version}-small.wasm";
+          sha256 = vt.wasmSha256;
         };
-        zig = pkgs.zigpkgs."0.16.0";
       in {
         devShells.default = pkgs.mkShell {
-          ZIG_0_16_BIN = "${zig}/bin/zig";
           buildInputs = [
             pkgs.bun
             pkgs.nodejs_22
             pkgs.git
-            zig
           ];
         };
 
@@ -32,10 +30,11 @@
 
           src = ./.;
 
-          nativeBuildInputs = [ pkgs.bun pkgs.nodejs_22 pkgs.git zig ];
+          nativeBuildInputs = [ pkgs.bun pkgs.nodejs_22 pkgs.git ];
 
           buildPhase = ''
             export HOME=$TMPDIR
+            cp ${wasm} ghostty-vt.wasm
             bun install --frozen-lockfile
             bun run build
           '';

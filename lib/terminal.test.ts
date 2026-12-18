@@ -1319,22 +1319,23 @@ describe('Terminal Config', () => {
     if (typeof document === 'undefined') return;
 
     // Create terminal with custom scrollback
-    const term = await createIsolatedTerminal({ cols: 80, rows: 24, scrollback: 500 });
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24, scrollback: 1000 });
     const container = document.createElement('div');
     term.open(container);
 
     try {
       // Write enough lines to fill scrollback
-      for (let i = 0; i < 600; i++) {
+      for (let i = 0; i < 1023; i++) {
         term.write(`Line ${i}\r\n`);
       }
 
-      // Scrollback should be limited based on the config
-      const scrollbackLength = term.wasmTerm!.getScrollbackLength();
-      // With 500 scrollback limit, we wrote 600 lines so scrollback should be capped
-      // The actual value depends on ghostty's implementation but should be around 500
-      expect(scrollbackLength).toBeLessThan(600);
-      expect(scrollbackLength).toBeGreaterThan(450);
+      expect(term.getScrollbackLength()).toBe(1000);
+      term.write('Next\r\n');
+      expect(term.getScrollbackLength()).toBeLessThan(1000);
+      expect(term.getScrollbackLength()).toBeGreaterThan(0);
+      expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe(
+        `Line ${1001 - term.getScrollbackLength()}`
+      );
     } finally {
       term.dispose();
     }
