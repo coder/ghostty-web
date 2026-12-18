@@ -144,7 +144,7 @@ bun test -t "test name pattern"       # Run matching tests
 
 **Test files:** unit tests colocated as `lib/**/*.test.ts`; whole-`Terminal` behavior in
 `tests/integration/*.test.ts`; Chromium pixel/input tests in `tests/browser/*.pw.ts`
-(`bun run test:browser:container`). See `tests/README.md`.
+(`bun run test:browser:container`).
 
 ### Running Demos
 
