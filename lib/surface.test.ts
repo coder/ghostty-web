@@ -24,7 +24,8 @@ function fixture() {
       if (command.kind === 'top') state.offset = 0;
       else if (command.kind === 'bottom') state.offset = max;
       else if (command.kind === 'row') state.offset = Math.max(0, Math.min(max, command.row));
-      else state.offset = Math.max(0, Math.min(max, state.offset + command.rows));
+      else if (command.kind === 'delta')
+        state.offset = Math.max(0, Math.min(max, state.offset + command.rows));
       state.following = state.offset === max;
     },
   } as unknown as GhosttyTerminal;

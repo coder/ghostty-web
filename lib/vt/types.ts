@@ -5,6 +5,7 @@
  * re-export the ones that appear in their method signatures.
  */
 import type { GhosttyCell, Mods, RenderStateCursor } from '../types';
+import type { TerminalReport } from './reports';
 
 /**
  * One terminal-to-host effect, in the order the native parser produced it.
@@ -12,6 +13,7 @@ import type { GhosttyCell, Mods, RenderStateCursor } from '../types';
  * returns; a bell or title splits them at its position.
  */
 export type NativeHostEvent =
+  | TerminalReport
   | { readonly type: 'reply'; readonly data: string }
   /** One BEL (0x07) executed by the parser; never an OSC/DCS terminator. */
   | { readonly type: 'bell' }
@@ -87,6 +89,7 @@ export type NativeScrollState = {
 export type NativeScrollCommand =
   | { kind: 'top' | 'bottom' }
   | { kind: 'delta'; rows: number }
+  | { kind: 'prompt'; count: number }
   | { kind: 'row'; row: number };
 
 /**

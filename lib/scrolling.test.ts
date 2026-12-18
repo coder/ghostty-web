@@ -1402,3 +1402,26 @@ describe('Scrollbar', () => {
     expect(term.viewportY).toBe(0);
   });
 });
+
+test('prompt navigation follows OSC 133 marks relative to the viewport, not the cursor', async () => {
+  const term = await openTerminal({ rows: 2 });
+  const offsets: number[] = [];
+  term.onScroll((offset) => offsets.push(offset));
+  term.scrollPrompts(-1);
+  expect(offsets).toEqual([]);
+  const prompt = (n: number) => `\x1b]133;P;k=i\x07p${n}`;
+  for (let n = 1; n <= 3; n++) {
+    term.write(`${prompt(n)}\r\n\x1b]133;B\x07cmd${n}\r\n\x1b]133;C\x07out${n}\r\n`);
+  }
+  term.write(prompt(4));
+  term.scrollPrompts(-2);
+  expect(topText(term)).toBe('p2');
+  term.scrollPrompts(1);
+  expect(topText(term)).toBe('p3');
+  expect(offsets).toEqual([5, 2]);
+  term.write('\x1b[?1049h');
+  term.scrollPrompts(-1);
+  expect(term.viewportY).toBe(0);
+  term.write('\x1b[?1049l');
+  expect(topText(term)).toBe('p3');
+});

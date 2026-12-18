@@ -32,6 +32,7 @@ const REQUIRED_EXPORTS = {
   ghostty_terminal_set: 3,
   ghostty_terminal_get: 3,
   ghostty_terminal_vt_write: 3,
+  ghostty_terminal_vt_write_until: 5,
   ghostty_terminal_paste: 3,
   ghostty_focus_encode: 4,
   ghostty_terminal_grid_ref: 3,
@@ -164,6 +165,12 @@ class Resolver {
     return out;
   }
 
+  /** The wire values are from the manifest; public report names are lower case. */
+  labels<const K extends string>(type: string, names: readonly K[]): Map<number, Lowercase<K>> {
+    const values = this.enums(type, names);
+    return new Map(names.map((name) => [values[name], name.toLowerCase() as Lowercase<K>]));
+  }
+
   /** All enum values except the MAX_VALUE sentinel. */
   allEnums(type: string): Map<string, number> {
     const values = this.type(type)?.values ?? {};
@@ -258,9 +265,19 @@ function resolveLayout(r: Resolver) {
     'GhosttyRenderStateCursor',
     'GhosttyMouseEncoderSize',
     'GhosttyPaste',
+    'GhosttyTerminalWriteStop',
   ]) {
     r.sized(t);
   }
+  const boundaries = r.enums('GhosttyTerminalBoundary', [
+    'GROUND',
+    'APC_START',
+    'APC_END',
+    'DCS_START',
+    'DCS_END',
+    'OSC_START',
+    'OSC_END',
+  ] as const);
   const gridRefSize = r.size('GhosttyGridRef');
   const styleColor = r.struct('GhosttyStyleColor', { tag: 1, value: 0 });
   const styleColorValue = r.struct('GhosttyStyleColorValue', { palette: 1, rgb: 3 });
@@ -300,6 +317,9 @@ function resolveLayout(r: Resolver) {
       'WRITE_PTY',
       'BELL',
       'TITLE_CHANGED',
+      'PROGRAM_STATUS',
+      'PROGRESS_REPORT',
+      'RESIZE_WINDOW',
       'RENDER_HOLD',
       'MODE',
       'SIZE',
@@ -332,16 +352,82 @@ function resolveLayout(r: Resolver) {
       'SELECTION',
     ] as const),
     screen: r.enums('GhosttyTerminalScreen', ['PRIMARY', 'ALTERNATE'] as const),
+    writeStop: {
+      size: r.size('GhosttyTerminalWriteStop'),
+      ...r.struct('GhosttyTerminalWriteStop', {
+        consumed: 4,
+        reached: 4,
+        kind: 4,
+        introducer: 4,
+        end: 4,
+        byte: 1,
+      }),
+      flags: {
+        ground: boundaries.GROUND,
+        'apc-start': boundaries.APC_START,
+        'apc-end': boundaries.APC_END,
+        'dcs-start': boundaries.DCS_START,
+        'dcs-end': boundaries.DCS_END,
+        'osc-start': boundaries.OSC_START,
+        'osc-end': boundaries.OSC_END,
+      },
+      kinds: r.labels('GhosttyTerminalStringKind', ['APC', 'DCS', 'OSC']),
+      introducers: r.labels('GhosttyTerminalStringIntroducer', ['ESC', 'C1']),
+      ends: r.labels('GhosttyTerminalStringEnd', [
+        'ST_ESC',
+        'ST_C1',
+        'CANCELLED',
+        'ABORTED',
+        'BEL',
+      ]),
+    },
+    programStatus: {
+      ...r.struct('GhosttyTerminalProgramStatus', {
+        state: 4,
+        kind: 4,
+        progress: 1,
+        id: 8,
+        app: 8,
+        title: 8,
+        message: 8,
+      }),
+      states: r.labels('GhosttyProgramStatusState', [
+        'IDLE',
+        'WORKING',
+        'DONE',
+        'BLOCKED',
+        'ERROR',
+        'CLEAR',
+      ]),
+      kinds: r.labels('GhosttyProgramStatusKind', ['NONE', 'PERMISSION', 'QUESTION', 'AUTH']),
+    },
+    progressReport: {
+      ...r.struct('GhosttyTerminalProgressReport', { state: 4, progress: 1 }),
+      states: r.labels('GhosttyTerminalProgressState', [
+        'REMOVE',
+        'SET',
+        'ERROR',
+        'INDETERMINATE',
+        'PAUSE',
+      ]),
+    },
+    resizeWindow: {
+      ...r.struct('GhosttyTerminalResizeWindow', { tag: 4, value: 16 }),
+      ...r.struct('GhosttyTerminalResizeWindowValue', { grid: 4 }),
+      ...r.struct('GhosttyTerminalResizeWindowGrid', { rows: 2, columns: 2 }),
+      tags: r.enums('GhosttyTerminalResizeWindowTag', ['GRID'] as const),
+    },
     scrollViewport: {
       size: r.size('GhosttyTerminalScrollViewport'),
       ...r.struct('GhosttyTerminalScrollViewport', { tag: 4, value: 16 }),
       // wasm32: `intptr_t delta` and `size_t row` share the union's first 4 bytes.
-      ...r.struct('GhosttyTerminalScrollViewportValue', { delta: 4, row: 4 }),
+      ...r.struct('GhosttyTerminalScrollViewportValue', { delta: 4, row: 4, delta_prompt: 4 }),
     },
     scrollViewportTag: r.enums('GhosttyTerminalScrollViewportTag', [
       'TOP',
       'BOTTOM',
       'DELTA',
+      'DELTA_PROMPT',
       'ROW',
     ] as const),
     scrollbar: {
@@ -644,6 +730,13 @@ export class NativeAbi {
 
   readString(ptr: number, len: number): string {
     return this.decoder.decode(this.bytes().subarray(ptr, ptr + len));
+  }
+
+  /** Copy a borrowed GhosttyString, whose length need not include a terminator. */
+  readStringAt(at: number): string {
+    const { ptr, len } = this.layout.string;
+    const view = this.view();
+    return this.readString(view.getUint32(at + ptr, true), view.getUint32(at + len, true));
   }
 
   private cString(ptr: number): string {

@@ -70,6 +70,9 @@ export type {
   IUnicodeVersionProvider,
 } from './interfaces';
 
+export type { ProgramStatus, ProgressReport, WindowResizeRequest } from './vt/reports';
+export type { VTBoundary, VTWriteResult } from './vt/stream';
+
 // Ghostty WASM components (for advanced usage)
 export {
   Ghostty,

@@ -4,6 +4,8 @@
  * in FIFO order, never by reentering vt_write from a native callback.
  */
 import type { GhosttyTerminal } from '../ghostty';
+import type { TerminalReport } from '../vt/reports';
+import type { VTBoundary, VTWriteResult } from '../vt/stream';
 import type { NativeHostEvent } from '../vt/types';
 
 const FOCUS_REPORT = Object.freeze({ type: 'focus-report' as const });
@@ -15,6 +17,7 @@ export interface TermioHost {
   data(data: string): void;
   bell(): void;
   title(title: string): void;
+  report(event: TerminalReport): void;
   focusReport(): void;
 }
 
@@ -30,12 +33,18 @@ export class Termio {
     private readonly host: TermioHost
   ) {}
 
-  processOutput(data: string | Uint8Array): void {
+  processOutput(
+    data: string | Uint8Array,
+    boundaries?: readonly VTBoundary[]
+  ): VTWriteResult | undefined {
     const focusWasEnabled = this.terminal.hasFocusEvents();
-    this.terminal.write(data);
+    let stop: VTWriteResult | undefined;
+    if (boundaries && typeof data !== 'string') stop = this.terminal.writeUntil(data, boundaries);
+    else this.terminal.write(data);
     this.collect();
     if (!focusWasEnabled && this.terminal.hasFocusEvents()) this.queue.push(FOCUS_REPORT);
     this.dispatch();
+    return stop;
   }
 
   suspend(): void {
@@ -70,6 +79,11 @@ export class Termio {
             break;
           case 'title':
             this.host.title(event.title);
+            break;
+          case 'program-status':
+          case 'progress':
+          case 'resize-request':
+            this.host.report(event);
             break;
           case 'focus-report':
             this.host.focusReport();

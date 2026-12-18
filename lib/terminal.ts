@@ -42,6 +42,8 @@ import { SelectionManager } from './selection-manager';
 import { Surface } from './surface';
 import { Termio } from './termio/termio';
 import type { ILink, ILinkProvider } from './types';
+import type { ProgramStatus, ProgressReport, WindowResizeRequest } from './vt/reports';
+import type { VTBoundary, VTWriteResult } from './vt/stream';
 
 // ============================================================================
 // Terminal Class
@@ -93,6 +95,9 @@ export class Terminal implements ITerminalCore {
   private bellEmitter = new EventEmitter<void>();
   private selectionChangeEmitter = new EventEmitter<void>();
   private keyEmitter = new EventEmitter<IKeyEvent>();
+  private programStatusEmitter = new EventEmitter<ProgramStatus>();
+  private progressEmitter = new EventEmitter<ProgressReport>();
+  private resizeRequestEmitter = new EventEmitter<WindowResizeRequest>();
   private titleChangeEmitter = new EventEmitter<string>();
   private scrollEmitter = new EventEmitter<number>();
   private renderEmitter = new EventEmitter<{ start: number; end: number }>();
@@ -112,6 +117,21 @@ export class Terminal implements ITerminalCore {
   public readonly onSelectionChange: IEvent<void> = this.selectionChangeEmitter.event;
   public readonly onKey: IEvent<IKeyEvent> = this.keyEmitter.event;
   public readonly onTitleChange: IEvent<string> = this.titleChangeEmitter.event;
+  /** OSC 7501 reports. Ghostty answers capability queries only while subscribed. */
+  public readonly onProgramStatus: IEvent<ProgramStatus> = (listener) => {
+    if (!this.programStatusEmitter.hasListeners) this.wasmTerm?.setProgramStatusEnabled(true);
+    const subscription = this.programStatusEmitter.event(listener);
+    return {
+      dispose: () => {
+        subscription.dispose();
+        if (!this.programStatusEmitter.hasListeners) this.wasmTerm?.setProgramStatusEnabled(false);
+      },
+    };
+  };
+  /** OSC 9;4 progress from the running application. */
+  public readonly onProgress: IEvent<ProgressReport> = this.progressEmitter.event;
+  /** CSI 8;t requests are advisory. Only the host decides whether to resize. */
+  public readonly onResizeRequest: IEvent<WindowResizeRequest> = this.resizeRequestEmitter.event;
   public readonly onScroll: IEvent<number> = this.scrollEmitter.event;
   public readonly onRender: IEvent<{ start: number; end: number }> = this.renderEmitter.event;
   public readonly onCursorMove: IEvent<void> = this.cursorMoveEmitter.event;
@@ -436,6 +456,7 @@ export class Terminal implements ITerminalCore {
       this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, config);
       // Bells and titles come from the parser (host events), in output order.
       this.wasmTerm.enableHostEvents();
+      if (this.programStatusEmitter.hasListeners) this.wasmTerm.setProgramStatusEnabled(true);
       // Synchronized output (2026): the renderer presents the frame each hold
       // began with (see GhosttyTerminal.getPresentation); buffer reads stay live.
       this.wasmTerm.enableRenderHold();
@@ -449,6 +470,20 @@ export class Terminal implements ITerminalCore {
           if (title !== this.currentTitle) {
             this.currentTitle = title;
             this.titleChangeEmitter.fire(title, () => !this.isDisposed);
+          }
+        },
+        report: (report) => {
+          const live = () => !this.isDisposed;
+          switch (report.type) {
+            case 'program-status':
+              this.programStatusEmitter.fire(report.data, live);
+              break;
+            case 'progress':
+              this.progressEmitter.fire(report.data, live);
+              break;
+            case 'resize-request':
+              this.resizeRequestEmitter.fire(report.data, live);
+              break;
           }
         },
         focusReport: () => this.surface?.reportFocus(),
@@ -655,17 +690,28 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Internal write implementation (extracted from write())
+   * Stop parsing at a native VT boundary. Resume with data.subarray(result.consumed).
+   * Requesting `ground` while already there consumes zero bytes.
    */
-  private writeInternal(data: string | Uint8Array, callback?: () => void): void {
+  writeUntil(data: Uint8Array, boundaries: readonly VTBoundary[]): VTWriteResult {
+    this.assertOpen();
+    return this.writeInternal(data, undefined, boundaries)!;
+  }
+
+  private writeInternal(
+    data: string | Uint8Array,
+    callback?: () => void,
+    boundaries?: readonly VTBoundary[]
+  ): VTWriteResult | undefined {
     // Note: We intentionally do NOT clear selection on write - most modern terminals
     // preserve selection when new data arrives. Selection is cleared by user actions
     // like clicking or typing, not by incoming data.
 
+    let stop: VTWriteResult | undefined;
     let failed = false;
     let firstError: unknown;
     try {
-      this.termio!.processOutput(data);
+      stop = this.termio!.processOutput(data, boundaries);
     } catch (error) {
       failed = true;
       firstError = error;
@@ -683,7 +729,7 @@ export class Terminal implements ITerminalCore {
       }
     }
     if (failed) throw firstError;
-    if (this.isDisposed) return;
+    if (this.isDisposed) return stop;
 
     // Call callback if provided
     if (callback) {
@@ -698,7 +744,7 @@ export class Terminal implements ITerminalCore {
       }
     }
 
-    // Render will happen on next animation frame
+    return stop;
   }
 
   /**
@@ -1084,6 +1130,11 @@ export class Terminal implements ITerminalCore {
   public scrollPages(amount: number): void {
     this.scrollLines(amount * this.rows);
   }
+  /** Navigate OSC 133 shell prompts relative to the top of the viewport. */
+  public scrollPrompts(count: number): void {
+    if (!Number.isFinite(count) || !Math.trunc(count)) return;
+    this.surface?.performBindingAction({ kind: 'prompt', count: Math.trunc(count) });
+  }
   public scrollToTop(): void {
     // Public compatibility: an empty history's top is the following position.
     this.surface?.performBindingAction({
@@ -1141,6 +1192,9 @@ export class Terminal implements ITerminalCore {
     this.selectionChangeEmitter.dispose();
     this.keyEmitter.dispose();
     this.titleChangeEmitter.dispose();
+    this.programStatusEmitter.dispose();
+    this.progressEmitter.dispose();
+    this.resizeRequestEmitter.dispose();
     this.scrollEmitter.dispose();
     this.renderEmitter.dispose();
     this.cursorMoveEmitter.dispose();

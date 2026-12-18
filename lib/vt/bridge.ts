@@ -38,6 +38,8 @@ import {
   type RenderStateCursor,
 } from '../types';
 import { type NativeAbi, type NativeLayout, bitsOf } from './abi';
+import { type TerminalReport, copyReport } from './reports';
+import { type VTWriteResult, readStop } from './stream';
 import type {
   HeldFrameView,
   NativeHostEvent,
@@ -153,6 +155,7 @@ export class NativeInstance {
   private bellIndex = 0;
   private titleChangedIndex = 0;
   private renderHoldIndex = 0;
+  private readonly reports = new Map<TerminalReport['type'], number>();
   private callbackError: unknown = undefined;
   /** True while a vt_write or paste is running on any terminal of this instance. */
   writing = false;
@@ -252,7 +255,9 @@ export class NativeInstance {
    * after parsing, never from inside the native callback.
    */
   bellCallback(): number {
-    this.bellIndex ||= this.eventCallback('bell', (terminal) => terminal.onBell());
+    this.bellIndex ||= this.eventCallback('bell', (terminal) =>
+      terminal.queueHostEvent(BELL_EVENT)
+    );
     return this.bellIndex;
   }
 
@@ -270,29 +275,42 @@ export class NativeInstance {
    * only bridge code (no host listener).
    */
   renderHoldCallback(): number {
-    if (!this.renderHoldIndex) {
-      this.renderHoldIndex = this.abi.addFunction(3, false, (handle, _userdata, held) => {
-        try {
-          const terminal = this.terminals.get(handle);
-          if (!terminal)
-            throw new Error(`libghostty-vt: render hold for unknown terminal ${handle}`);
-          terminal.onRenderHold(held !== 0);
-        } catch (error) {
-          this.callbackError ??= error;
-        }
-        return undefined;
-      });
-    }
+    this.renderHoldIndex ||= this.eventCallback(
+      'render hold',
+      (terminal, held) => terminal.onRenderHold(held !== 0),
+      3
+    );
     return this.renderHoldIndex;
   }
 
-  private eventCallback(what: string, effect: (terminal: NativeTerminal) => void): number {
-    return this.abi.addFunction(2, false, (handle) => {
+  /** One function-table entry per report kind, shared by every terminal. */
+  reportCallback(type: TerminalReport['type']): number {
+    let index = this.reports.get(type);
+    if (!index) {
+      index = this.eventCallback(
+        type,
+        (terminal, ptr) => {
+          const report = copyReport(this.abi, type, ptr);
+          if (report) terminal.queueHostEvent(report);
+        },
+        3
+      );
+      this.reports.set(type, index);
+    }
+    return index;
+  }
+
+  private eventCallback(
+    what: string,
+    effect: (terminal: NativeTerminal, arg: number) => void,
+    arity = 2
+  ): number {
+    return this.abi.addFunction(arity, false, (handle, _userdata, arg) => {
       // Never throw into WASM mid-parse: record and rethrow after vt_write.
       try {
         const terminal = this.terminals.get(handle);
         if (!terminal) throw new Error(`libghostty-vt: ${what} for unknown terminal ${handle}`);
-        effect(terminal);
+        effect(terminal, arg);
       } catch (error) {
         this.callbackError ??= error;
       }
@@ -318,6 +336,7 @@ class Scratch {
   readonly out2: number;
   readonly iterRef: number;
   readonly cellsRef: number;
+  readonly writeStop: number;
   readonly cellsView: number;
   readonly colors: number;
   readonly cursor: number;
@@ -348,6 +367,7 @@ class Scratch {
       out2: take(16),
       iterRef: take(8),
       cellsRef: take(8),
+      writeStop: take(L.writeStop.size),
       cellsView: take(L.cellsView.size),
       colors: take(L.colors.size),
       cursor: take(L.cursor.size),
@@ -371,6 +391,7 @@ class Scratch {
     this.out2 = this.base + rel.out2;
     this.iterRef = this.base + rel.iterRef;
     this.cellsRef = this.base + rel.cellsRef;
+    this.writeStop = this.base + rel.writeStop;
     this.cellsView = this.base + rel.cellsView;
     this.colors = this.base + rel.colors;
     this.cursor = this.base + rel.cursor;
@@ -642,18 +663,38 @@ export class NativeTerminal {
   // Lifecycle
   // ==========================================================================
 
-  write(bytes: Uint8Array): void {
+  write(bytes: Uint8Array): void;
+  write(bytes: Uint8Array, boundaries: number): VTWriteResult;
+  write(bytes: Uint8Array, boundaries = 0): VTWriteResult | undefined {
     if (this.instance.writing) {
       throw new Error('libghostty-vt: reentrant write while another write is in progress');
     }
     const ex = this.abi.exports;
     this.instance.writing = true;
+    let stop: VTWriteResult | undefined;
     try {
-      for (let start = 0; start < bytes.length; start += WRITE_CHUNK) {
+      // Even a zero-length query can report that the parser is already at ground.
+      for (let start = 0; start < bytes.length || start === 0; start += WRITE_CHUNK) {
         const chunk = bytes.subarray(start, Math.min(bytes.length, start + WRITE_CHUNK));
         const ptr = this.input.ensure(chunk.length);
         this.abi.bytes().set(chunk, ptr);
-        ex.ghostty_terminal_vt_write(this.handle, ptr, chunk.length);
+        if (!boundaries) {
+          ex.ghostty_terminal_vt_write(this.handle, ptr, chunk.length);
+        } else {
+          const at = this.scratch!.writeStop;
+          this.abi.view().setUint32(at, this.L.writeStop.size, true);
+          const result = ex.ghostty_terminal_vt_write_until(
+            this.handle,
+            ptr,
+            chunk.length,
+            boundaries,
+            at
+          );
+          if (result !== this.L.result.NO_VALUE) {
+            this.abi.check(result, 'terminal_vt_write_until');
+            stop = readStop(this.abi, at, start);
+          }
+        }
         // DECCOLM can resize upstream's grid while parsing PTY output. The web
         // host owns the canvas/PTY dimensions, so restore them before exposing
         // a render snapshot whose row sizes would disagree with our cell pool.
@@ -667,6 +708,7 @@ export class NativeTerminal {
           this.decodeAll = true;
           this.nativeResize(this.cols, this.rows);
         }
+        if (stop) break;
       }
     } finally {
       this.instance.writing = false;
@@ -681,6 +723,7 @@ export class NativeTerminal {
       if (this.activeHold) this.endHoldIfSyncOff();
     }
     this.instance.rethrowCallbackError();
+    if (boundaries) return stop ?? { consumed: bytes.length, reached: [] };
   }
 
   resize(cols: number, rows: number): void {
@@ -1467,14 +1510,15 @@ export class NativeTerminal {
       case 'bottom':
         tag = T.BOTTOM;
         break;
-      case 'delta': {
-        const rows = command.rows;
+      case 'delta':
+      case 'prompt': {
+        const rows = command.kind === 'delta' ? command.rows : command.count;
         if (!Number.isInteger(rows)) {
           throw new RangeError(`libghostty-vt: scroll delta must be an integer, got ${rows}`);
         }
         // wasm32 isize; beyond it the native clamp to top/active is the same.
         value = Math.max(-0x80000000, Math.min(0x7fffffff, rows));
-        tag = T.DELTA;
+        tag = command.kind === 'delta' ? T.DELTA : T.DELTA_PROMPT;
         break;
       }
       case 'row': {
@@ -1501,6 +1545,7 @@ export class NativeTerminal {
     const view = this.abi.view();
     view.setInt32(ptr + S.tag, tag, true);
     if (tag === T.DELTA) view.setInt32(ptr + S.value + S.delta, value, true);
+    else if (tag === T.DELTA_PROMPT) view.setInt32(ptr + S.value + S.delta_prompt, value, true);
     else if (tag === T.ROW) view.setUint32(ptr + S.value + S.row, value, true);
     this.abi.check(
       this.abi.exports.ghostty_terminal_scroll_viewport(this.handle, ptr),
@@ -1848,6 +1893,8 @@ export class NativeTerminal {
     if (this.hostEventsEnabled) return;
     this.set('BELL', this.instance.bellCallback());
     this.set('TITLE_CHANGED', this.instance.titleChangedCallback());
+    this.set('PROGRESS_REPORT', this.instance.reportCallback('progress'));
+    this.set('RESIZE_WINDOW', this.instance.reportCallback('resize-request'));
     this.hostEventsEnabled = true;
   }
 
@@ -1875,10 +1922,13 @@ export class NativeTerminal {
     return out;
   }
 
-  /** @internal BELL effect. */
-  onBell(): void {
-    if (!this.hostEventsEnabled) return;
-    this.hostEvents.push(BELL_EVENT);
+  /** Only advertise OSC 7501 support when the host consumes reports. */
+  setProgramStatusEnabled(enabled: boolean): void {
+    this.set('PROGRAM_STATUS', enabled ? this.instance.reportCallback('program-status') : 0);
+  }
+
+  queueHostEvent(event: NativeHostEvent): void {
+    this.hostEvents.push(event);
     this.hostEventAt.push(this.replyBytesQueued);
   }
 
@@ -1892,12 +1942,7 @@ export class NativeTerminal {
     const S = this.L.string;
     this.abi.bytes().fill(0, at, at + S.size);
     this.getData('TITLE', at);
-    const view = this.abi.view();
-    const ptr = view.getUint32(at + S.ptr, true);
-    const len = view.getUint32(at + S.len, true);
-    const title = len > 0 ? this.abi.readString(ptr, len) : '';
-    this.hostEvents.push({ type: 'title', title });
-    this.hostEventAt.push(this.replyBytesQueued);
+    this.queueHostEvent({ type: 'title', title: this.abi.readStringAt(at) });
   }
 
   // ==========================================================================

@@ -25,6 +25,7 @@ import {
 } from './types';
 import { NativeAbi } from './vt/abi';
 import { NativeInstance, type NativeKeyEncoder, type NativeTerminal } from './vt/bridge';
+import { type VTBoundary, type VTWriteResult, boundaryMask } from './vt/stream';
 import type {
   NativeHostEvent,
   NativeMouseEvent,
@@ -347,6 +348,20 @@ export class GhosttyTerminal {
     this.noteRenderHold();
   }
 
+  /** Feed bytes up to and including the first requested native parser boundary. */
+  writeUntil(data: Uint8Array, boundaries: readonly VTBoundary[]): VTWriteResult {
+    this.assertLive();
+    const mask = boundaryMask(this.impl.owner.abi, boundaries);
+    if (this.pendingHighSurrogate && data.length) {
+      // This belongs to the preceding string, not to this call's consumed count.
+      this.pendingHighSurrogate = '';
+      this.impl.write(Uint8Array.of(0xef, 0xbf, 0xbd));
+    }
+    const result = this.impl.write(data, mask);
+    this.noteRenderHold();
+    return result;
+  }
+
   // ==========================================================================
   // Native viewport
   // ==========================================================================
@@ -509,6 +524,12 @@ export class GhosttyTerminal {
   enableHostEvents(): void {
     this.assertLive();
     this.impl.enableHostEvents();
+  }
+
+  /** @internal Advertise OSC 7501 only while a host listener is present. */
+  setProgramStatusEnabled(enabled: boolean): void {
+    this.assertLive();
+    this.impl.setProgramStatusEnabled(enabled);
   }
 
   /**

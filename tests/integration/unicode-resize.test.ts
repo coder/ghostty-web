@@ -170,3 +170,74 @@ describe('scrollback', () => {
       })
   );
 });
+
+describe('writeUntil', () => {
+  test('reports byte offsets and only delivers events in the consumed prefix', () =>
+    withTerminal({}, ({ term, titles, data }) => {
+      const bytes = utf8(`é${E}]2;hello\x07${E}[5nZ`);
+      const start = term.writeUntil(bytes, ['osc-start', 'osc-end']);
+      expect(start).toEqual({
+        consumed: 4,
+        reached: ['osc-start'],
+        kind: 'osc',
+        introducer: 'esc',
+        byte: 93,
+      });
+      expect(titles).toEqual([]);
+      const end = term.writeUntil(bytes.subarray(start.consumed), ['osc-end', 'ground']);
+      expect(end).toEqual({
+        consumed: 8,
+        reached: ['ground', 'osc-end'],
+        kind: 'osc',
+        end: 'bel',
+        byte: 7,
+      });
+      expect(titles).toEqual(['hello']);
+      expect(data).toEqual([]);
+      term.write(bytes.subarray(start.consumed + end.consumed));
+      expect(data).toEqual([`${E}[0n`]);
+      expect(bufferLines(term)[0]).toBe('éZ');
+    }));
+
+  test('ground can consume zero bytes or finish a partial UTF-8 sequence', () =>
+    withTerminal({}, ({ term }) => {
+      const bytes = utf8('😀!');
+      expect(term.writeUntil(new Uint8Array(), ['ground'])).toEqual({
+        consumed: 0,
+        reached: ['ground'],
+      });
+      expect(term.writeUntil(bytes, ['ground']).consumed).toBe(0);
+      term.write(bytes.subarray(0, 2));
+      expect(term.writeUntil(bytes.subarray(2), ['ground'])).toEqual({
+        consumed: 2,
+        reached: ['ground'],
+      });
+      expect(bufferLines(term)[0]).toBe('😀');
+      expect(() => term.writeUntil(bytes, [])).toThrow(RangeError);
+    }));
+
+  test('DCS and APC boundaries work across chunks and stop before the backslash of ST', () =>
+    withTerminal({}, ({ term }) => {
+      const prefix = '\r'.repeat(65535);
+      const dcs = term.writeUntil(utf8(`${prefix}${E}Pqbody${E}\\after`), ['dcs-end']);
+      expect(dcs).toEqual({
+        consumed: prefix.length + 8,
+        reached: ['dcs-end'],
+        kind: 'dcs',
+        end: 'st_esc',
+        byte: 27,
+      });
+      expect(term.writeUntil(utf8(`\\${E}_payload`), ['apc-end'])).toEqual({
+        consumed: 10,
+        reached: [],
+      });
+      expect(term.writeUntil(utf8('\x18rest'), ['apc-end'])).toEqual({
+        consumed: 1,
+        reached: ['apc-end'],
+        kind: 'apc',
+        end: 'cancelled',
+        byte: 24,
+      });
+      expect(bufferLines(term)[0]).toBe('');
+    }));
+});

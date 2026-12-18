@@ -330,3 +330,77 @@ describe('event dispatch', () => {
       expect(log).toEqual(['bell', 'title:later', 'bell']);
     }));
 });
+
+describe('application reports', () => {
+  test('program status queries are answered only between the first and last subscription', () =>
+    withTerminal({}, ({ term, data }) => {
+      const query = `${E}]7501;?${E}\\`;
+      term.write(query);
+      expect(data).toEqual([]);
+      const first = term.onProgramStatus(() => {});
+      const second = term.onProgramStatus(() => {});
+      first.dispose();
+      term.write(query);
+      expect(data.join('')).toContain(
+        '?:states=idle,working,done,blocked,error:kinds=permission,question,auth'
+      );
+      data.length = 0;
+      second.dispose();
+      term.write(query);
+      expect(data).toEqual([]);
+    }));
+
+  test('copied OSC reports stay ordered with replies, bells and reentrant writes', () =>
+    withTerminal({}, ({ term }) => {
+      const log: unknown[] = [];
+      term.onData((text) => log.push(text));
+      term.onBell(() => log.push('bell'));
+      term.onProgramStatus((status) => {
+        log.push(status);
+        if (status.state === 'blocked') term.write(`${E}]9;4;3\x07`);
+      });
+      term.onProgress((progress) => log.push(progress));
+      term.write(
+        `${E}[5n${E}]7501;state=blocked:kind=permission:progress=40:id=a/b:app=terraform:`
+      );
+      term.write(
+        new TextEncoder().encode(
+          `title=UGxhbg==:msg=QXBwbHk/\x07${E}]9;4;1;0\x07\x07${E}]7501;state=done${E}\\${E}[6n`
+        )
+      );
+      expect(log).toEqual([
+        `${E}[0n`,
+        {
+          state: 'blocked',
+          kind: 'permission',
+          progress: 40,
+          id: 'a/b',
+          app: 'terraform',
+          title: 'Plan',
+          message: 'Apply?',
+        },
+        { state: 'set', progress: 0 },
+        'bell',
+        { state: 'done', kind: 'none', progress: null, id: '', app: '', title: '', message: '' },
+        `${E}[1;1R`,
+        { state: 'indeterminate', progress: null },
+      ]);
+    }));
+
+  test('a window resize request does not change the grid unless the host accepts it', () =>
+    withTerminal({ cols: 20, rows: 4 }, ({ term }) => {
+      const requests: unknown[] = [];
+      term.onResizeRequest((request) => {
+        requests.push(request);
+        if (request.cols === 40) term.resize(request.cols, request.rows || term.rows);
+      });
+      term.write(`${E}[8;30;100t`);
+      expect([term.cols, term.rows]).toEqual([20, 4]);
+      term.write(`${E}[8;0;40t`);
+      expect(requests).toEqual([
+        { cols: 100, rows: 30 },
+        { cols: 40, rows: 0 },
+      ]);
+      expect([term.cols, term.rows]).toEqual([40, 4]);
+    }));
+});
