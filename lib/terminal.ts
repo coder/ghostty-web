@@ -976,7 +976,9 @@ export class Terminal implements ITerminalCore {
     // dispatch once host and native state agree.
     this.wasmTerm!.takeHostEvents();
     this.termio?.clear();
-    this.wasmTerm!.write('\x1bc\x1b[?2027h');
+    // CAN cancels partial control strings: the ESC of RIS alone would finish
+    // a pending OSC and spuriously deliver a title, status or query reply.
+    this.wasmTerm!.write('\x18\x1bc\x1b[?2027h');
     this.lastCursorY = 0;
 
     this.renderer!.clear();

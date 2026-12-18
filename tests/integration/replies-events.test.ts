@@ -387,6 +387,19 @@ describe('application reports', () => {
       ]);
     }));
 
+  test('reset cancels unfinished strings without dispatching their payloads or replies', () =>
+    withTerminal({}, ({ term, data, titles }) => {
+      const states: string[] = [];
+      term.onProgramStatus(({ state }) => states.push(state));
+      for (const partial of ['2;discard', '10;?', '7501;state=working']) {
+        term.write(`${E}]${partial}`);
+        term.reset();
+      }
+      expect(data).toEqual([]);
+      expect(titles).toEqual([]);
+      expect(states).toEqual(['clear', 'clear', 'clear']);
+    }));
+
   test('reset clears progress and program status without delivering the superseded report', () =>
     withTerminal({}, ({ term }) => {
       const states: string[] = [];
