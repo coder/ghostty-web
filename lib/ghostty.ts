@@ -550,9 +550,8 @@ export class GhosttyTerminal {
   }
 
   /**
-   * @internal From now on, queue every bell (BEL executed by the parser) and
-   * title change (OSC 0/2) for `takeHostEvents()`. Idempotent. Without it
-   * nothing is queued and `readResponse()` is unchanged.
+   * @internal Queue bells, titles, progress and resize requests for `takeHostEvents()`.
+   * Program status is opt-in because enabling it changes query responses.
    */
   enableHostEvents(): void {
     this.assertLive();
@@ -566,7 +565,7 @@ export class GhosttyTerminal {
   }
 
   /**
-   * @internal Remove and return all pending replies and queued bells/titles in
+   * @internal Remove and return all pending replies and host effects in
    * the order the parser produced them. Reply chunks are what `readResponse()`
    * would return, split where an event occurred. Nothing here calls back into
    * host code; the caller dispatches.

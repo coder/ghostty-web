@@ -27,7 +27,7 @@ own type manifest is rejected.
 adapters. DOM input reaches `Surface` or the existing input/selection adapters;
 `Surface` issues native commands, never a predicted row target. Writes reach native
 parsing through `Termio`. After mutations the surface polls actual scrollbar state;
-the frame loop draws the coherent native view and polls again for native changes.
+each requested frame draws the coherent native view and checks for changes again.
 The browser scrollbar reads current native metadata and sends row commands back.
 No independent wheel router, viewport controller or scroll animation owns position.
 
@@ -46,7 +46,7 @@ No independent wheel router, viewport controller or scroll animation owns positi
   buffer getters remain; the separately deferred coordinate-documentation items
   are not resolved here.
 - **Effects leave parsing first.** Native callbacks copy replies, titles, bells and application reports;
-  `Termio` delivers the FIFO after `vt_write` returns. Reentrant writes append behind
+  `Termio` delivers the FIFO after `vt_write` or `vt_write_until` returns. Reentrant writes append behind
   queued effects. Resize suspends delivery until public resize notification finishes.
   Falsy thrown values are preserved, not mistaken for success.
 - **Public notification semantics are an explicit shim.** Actual native offsets are
@@ -58,11 +58,16 @@ No independent wheel router, viewport controller or scroll animation owns positi
   contain no `await` or user callback. Read-only cached rows and last-published event
   values do not advance the viewport. Held presentation still shows captured active
   content at the bottom; history navigation and active selection use live content.
-- **There is one render scheduler.** `RendererThread` generation-guards rAF ownership,
-  including stop/dispose inside callbacks. Cursor blink and scrollbar opacity are
-  sampled from clocks instead of independent interval/fade loops. The loop remains
-  continuous to observe draw-time hold expiry and visual deadlines; this is not a
-  claim of an idle-rendering performance optimization.
+- **Rendering is on demand.** `RendererThread` coalesces wakeups into a single
+  pending animation frame. The next cursor blink, scrollbar transition or synchronized
+  output timeout shares one deadline timer; only active fades require consecutive
+  frames. An idle terminal with a steady cursor schedules neither. Output, selection,
+  search, hover, scrolling, DPR and appearance changes invalidate the display. Input
+  alone does not trigger a redundant paint before the PTY echo.
+- **Visibility gates presentation, not parsing.** Document visibility and canvas
+  intersection pause the scheduler and cancel its timer. The first visible frame
+  redraws the latest state. Without an intersection observer, document visibility
+  still applies. A drawing exception schedules one retry; new wakeups remain usable.
 
 ## Deliberate browser and compatibility differences
 
@@ -121,7 +126,8 @@ sequences, held-thumb changes, reentrant/throwing/disposal callbacks and hold/li
 presentation.
 
 Firefox, WebKit, physical trackpads, OS IME and cross-platform parity are unverified.
-General inactive-normal-screen reads and exact repeated/in-write focus-enable reports
-remain C-API limits. App-specific pre-ED2 follow hooks, pin scrolling and desktop
-clear helpers are not recreated with a JS VT parser. See the
+Inactive-normal-screen reads and exact repeated/in-write focus-enable reports
+remain C-API limits. Prompt navigation uses the native `DELTA_PROMPT` command.
+App-specific pre-ED2 follow hooks and desktop clear helpers are not recreated
+with a JS VT parser. See the
 [migration notes](./migration-libghostty-vt.md) for other known limitations.

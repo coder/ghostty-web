@@ -167,6 +167,11 @@ the backslash on the next write. The same API is available on `GhosttyTerminal`.
 
 ## Runtime appearance and viewport input
 
+Rendering is on demand. Bursts of output share a frame, and an idle terminal with
+no blinking cursor or active animation stops requesting frames. Hidden documents
+and offscreen canvases keep processing PTY output without scheduling paints. The
+canvas redraws when visible again.
+
 Assigning `term.options.theme` updates the renderer and Ghostty's default
 colors/palette in place, preserving content, history and active terminal state. A
 synchronized-output frame keeps its capture theme until released; live

@@ -10,7 +10,7 @@ import type { TerminalReport } from './reports';
 /**
  * One terminal-to-host effect, in the order the native parser produced it.
  * `reply` chunks are the same ≤256-byte, UTF-8-safe strings `readResponse()`
- * returns; a bell or title splits them at its position.
+ * returns; other events split them at their position.
  */
 export type NativeHostEvent =
   | TerminalReport
@@ -82,7 +82,8 @@ export type NativeScrollState = {
  * A native viewport command, upstream `Terminal.ScrollViewport`
  * (src/terminal/Terminal.zig:2809-2854 @246f7028):
  * `top` = oldest retained row, `bottom` = follow the active area, `delta` =
- * rows down (negative is up), `row` = absolute first visible row (the
+ * rows down (negative is up), `prompt` = signed OSC 133 prompt count,
+ * `row` = absolute first visible row (the
  * `NativeScrollState.offset` space). Native `PageList.scroll` clamps and
  * decides whether the result follows the active area.
  */

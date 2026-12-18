@@ -2029,8 +2029,8 @@ export class NativeTerminal {
   }
 
   /**
-   * Install the BELL and TITLE_CHANGED callbacks; from now on every bell and
-   * title change is queued, ordered against the replies, for `takeHostEvents`.
+   * Install the default host callbacks. Queued events are interleaved with
+   * protocol replies by `takeHostEvents()`.
    */
   enableHostEvents(): void {
     if (this.hostEventsEnabled) return;

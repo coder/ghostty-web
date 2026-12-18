@@ -1198,8 +1198,10 @@ export class Terminal implements ITerminalCore {
   }
   /** Navigate OSC 133 shell prompts relative to the top of the viewport. */
   public scrollPrompts(count: number): void {
-    if (!Number.isFinite(count) || !Math.trunc(count)) return;
-    this.surface?.performBindingAction({ kind: 'prompt', count: Math.trunc(count) });
+    this.assertOpen();
+    const prompts = Math.trunc(count);
+    if (!Number.isFinite(prompts) || prompts === 0) return;
+    this.surface!.performBindingAction({ kind: 'prompt', count: prompts });
   }
   public scrollToTop(): void {
     // Public compatibility: an empty history's top is the following position.
