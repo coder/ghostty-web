@@ -2,7 +2,7 @@
 
 Earlier ghostty-web releases ran Ghostty's VT core through a custom WASM API that
 was maintained as a patch against Ghostty. ghostty-web now runs **unpatched upstream
-libghostty-vt** (Ghostty's public C API) at a pinned release. This note lists what
+libghostty-vt** (Ghostty's public C API) at release `vt-1.1.0`. This note lists what
 changes for applications upgrading from the patched engine, the known limitations,
 and how the WASM is built and pinned.
 
@@ -68,6 +68,11 @@ for presses that were forwarded to the terminal (never for host shortcuts or
 copy/paste). Custom key handlers, copy/paste shortcuts, dead keys, IME composition
 and `beforeinput` remain browser-owned.
 
+ConPTY hosts can opt into Windows input records with `win32InputMode: true`.
+This needs DEC mode 9001 as well; Kitty keyboard flags take precedence. The
+low-level `KeyEncoder` accepts `KeyEncoderOption.WIN32_INPUT` and optional
+`KeyEvent.win32` metadata. Set the option **after** `syncFromTerminal()`.
+
 A standalone `InputHandler` without a terminal callback keeps its previous
 `KeyEncoder`-based encoding.
 
@@ -79,8 +84,9 @@ format, out-of-view handling and per-cell motion deduplication come from Ghostty
 - Application tracking takes precedence over local history scrolling and the
   alternate-screen arrow-key fallback. Each wheel event produces one report per
   axis (no trackpad acceleration).
-- Hold **Shift** while starting a drag to select locally instead. Tracked clicks do
-  not activate local hyperlinks or the context menu; Shift bypasses that.
+- By default, **Shift** starts local selection instead. An explicit XTSHIFTESCAPE
+  request (`CSI > 1 s` to capture or `CSI > 0 s` to bypass) overrides this policy.
+  A drag stays with its initial owner through release.
 - **`onBinary`:** `onData` remains a UTF-8 string channel. Mouse reports that are
   not valid UTF-8 (classic X10 reports with coordinates of 95 and above) are emitted
   on the new `onBinary` event as byte strings, one character per byte (0-255). Send
@@ -171,6 +177,14 @@ link provider for other protocols.
   (`setSelectionRange`, `getSelectionRange`, `clearSelection`, `getSelectionText`)
   and `KeyEncoder.syncFromTerminal`.
 
+### Additional VT 1.1 APIs
+
+See the [usage examples](../README.md#navigate-prompts-and-search-history) for
+`SearchAddon`, `scrollPrompts`, `onProgramStatus`, `onProgress`, `onResizeRequest`,
+`writeUntil` and `snapshot()`. Use `new Terminal({ snapshot })` to restore an opened
+terminal's native state, or `ghostty.restoreTerminal(bytes)` for a low-level
+`GhosttyTerminal`. Snapshots contain terminal content, not a running process.
+
 ## Known limitations
 
 - `scrollback` is not an exact line cap (see [Scrollback](#scrollback)).
@@ -183,12 +197,10 @@ link provider for other protocols.
   stream.
 - Selection gestures (word and line selection, drag auto-scroll) remain
   ghostty-web's host policy rather than Ghostty's native gesture handling.
-- The XTSHIFTESCAPE override is not exposed by the C API; Shift-selection always
-  uses the default host policy.
 - Application wheel reports stay one per DOM event; mode 1007 (alternate scroll) and
   per-row wheel reporting are unchanged.
 - Shell-integration niceties of Ghostty's desktop app (follow hooks before ED2,
-  prompt-based scrolling, clear helpers) are not recreated.
+  clear helpers) are not recreated. `scrollPrompts()` uses native OSC 133 markers.
 - `trimRight` in the buffer API still removes all trailing whitespace, not only
   unwritten cells as in xterm.js.
 - Tall combining marks and other glyphs taller than a cell may overflow it.

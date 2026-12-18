@@ -543,45 +543,6 @@ describe('SelectionManager', () => {
 
       term.dispose();
     });
-
-    test('triple-click selects correct line in scrollback region', async () => {
-      const container = document.createElement('div');
-      Object.defineProperty(container, 'clientWidth', { value: 800 });
-      Object.defineProperty(container, 'clientHeight', { value: 480 });
-      if (!container) return;
-
-      const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
-      term.open(container);
-
-      // Write enough lines to create scrollback
-      for (let i = 0; i < 50; i++) {
-        term.write(`TestLine${i}\r\n`);
-      }
-
-      const wasmTerm = (term as any).wasmTerm;
-      const scrollbackLen = wasmTerm.getScrollbackLength();
-      expect(scrollbackLen).toBeGreaterThan(0);
-
-      // Verify multiple scrollback lines have correct content
-      for (let i = 0; i < Math.min(5, scrollbackLen); i++) {
-        const line = wasmTerm.getScrollbackLine(i);
-        expect(line).not.toBeNull();
-        const text = line!
-          .map((c: any) => (c.codepoint ? String.fromCodePoint(c.codepoint) : ''))
-          .join('')
-          .trim();
-        expect(text).toContain(`TestLine${i}`);
-      }
-
-      // Use selectLines to select a single line and verify content
-      const selMgr = (term as any).selectionManager;
-      selMgr.selectLines(0, 0);
-      expect(selMgr.hasSelection()).toBe(true);
-      const selectedText = selMgr.getSelection();
-      expect(selectedText.length).toBeGreaterThan(0);
-
-      term.dispose();
-    });
   });
 });
 

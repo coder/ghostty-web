@@ -158,3 +158,16 @@ test('dragging past the top edge auto-scrolls and extends the selection into his
     expectedHighlight(6, 40, { row: 1, col: 0 }, { row: 5, col: 39 }, STRIP_40).slice(1)
   );
 });
+
+test('double click respects word boundaries and triple click copies only the indented physical row in history', async ({
+  harness,
+}) => {
+  const term = await textTerminal(harness, 16, 3, '  key=value more than one row\r\nlast\r\n');
+  await term.scrollLines(-1);
+  await term.settle();
+  const { x, y } = await term.cellCenter(0, 3);
+  await harness.page.mouse.dblclick(x, y);
+  expect(await term.selection()).toBe('key');
+  await harness.page.mouse.click(x, y, { clickCount: 3 });
+  expect(await term.selection()).toBe('  key=value more');
+});

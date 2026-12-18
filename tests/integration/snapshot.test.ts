@@ -213,3 +213,24 @@ describe('native terminal snapshots', () => {
     expect(() => term.snapshot()).toThrow(/disposed/);
   });
 });
+
+test('resume a streamed OSC after restoring and deliver the report to the new host only', async () => {
+  const input = new TextEncoder().encode('ok\x1b]7501;state=working:progress=63\x07Z');
+  const { bytes, consumed } = await withTerminal({}, ({ term }) => {
+    const { consumed } = term.writeUntil(input, ['osc-start']);
+    return { bytes: term.snapshot(), consumed };
+  });
+  const term = new Terminal({ ghostty: freshGhostty(), snapshot: bytes });
+  const progress: (number | null)[] = [];
+  term.onProgramStatus((event) => progress.push(event.progress));
+  try {
+    term.open(document.createElement('div'));
+    const end = term.writeUntil(input.subarray(consumed), ['osc-end']);
+    expect(progress).toEqual([63]);
+    expect(bufferLines(term)[0]).toBe('ok');
+    term.write(input.subarray(consumed + end.consumed));
+    expect(bufferLines(term)[0]).toBe('okZ');
+  } finally {
+    term.dispose();
+  }
+});

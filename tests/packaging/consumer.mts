@@ -1,5 +1,14 @@
 // Compiled against the extracted npm tarball, not the source tree.
-import { FitAddon, type IDisposable, type ITerminalOptions, Terminal, init } from 'ghostty-web';
+import {
+  FitAddon,
+  type IDisposable,
+  type ITerminalOptions,
+  type ProgramStatus,
+  SearchAddon,
+  Terminal,
+  type VTWriteResult,
+  init,
+} from 'ghostty-web';
 
 const options: ITerminalOptions = { cols: 80, rows: 24, cursorBlink: false };
 await init();
@@ -20,4 +29,17 @@ terminal.select(0, 0, 1);
 const text: string = terminal.getSelection();
 console.log(text, terminal.buffer.active.getLine(0)?.translateToString());
 subscription.dispose();
+const bytes: Uint8Array = terminal.snapshot();
 terminal.dispose();
+const restored = new Terminal({ snapshot: bytes, win32InputMode: true });
+const search = new SearchAddon();
+restored.loadAddon(search);
+restored.onProgramStatus((status: ProgramStatus) => console.log(status.state));
+restored.onResizeRequest(({ rows, cols }) => console.log(rows, cols));
+restored.onProgress(({ progress }) => console.log(progress));
+restored.open(document.createElement('div'));
+const stop: VTWriteResult = restored.writeUntil(new Uint8Array([65]), ['osc-start']);
+restored.scrollPrompts(-1);
+search.findNext('A');
+console.log(stop.consumed);
+restored.dispose();

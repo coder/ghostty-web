@@ -387,6 +387,16 @@ describe('application reports', () => {
       ]);
     }));
 
+  test('reset clears progress and program status without delivering the superseded report', () =>
+    withTerminal({}, ({ term }) => {
+      const states: string[] = [];
+      term.onProgress(({ state }) => states.push(state));
+      term.onProgramStatus(({ state }) => states.push(state));
+      term.onBell(() => term.reset());
+      term.write(`${E}]7501;state=working\x07${E}]9;4;1;12\x07\x07${E}]7501;state=done\x07`);
+      expect(states).toEqual(['working', 'set', 'remove', 'clear']);
+    }));
+
   test('a window resize request does not change the grid unless the host accepts it', () =>
     withTerminal({ cols: 20, rows: 4 }, ({ term }) => {
       const requests: unknown[] = [];

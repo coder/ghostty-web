@@ -6,7 +6,7 @@
 
 - Migrate from xterm by changing your import: `@xterm/xterm` → `ghostty-web`
 - WASM-compiled parser from Ghostty—the same code that runs the native app
-- Zero runtime dependencies, ~828 KiB uncompressed upstream WASM bundle
+- Zero runtime dependencies, ~855 KiB uncompressed upstream WASM bundle
 
 Originally created for [Mux](https://github.com/coder/mux) (a desktop app for isolated, parallel agentic development), but designed to be used anywhere.
 
@@ -80,6 +80,91 @@ retention guarantee. `scrollback: 0` disables history. Buffer APIs report the ro
 actually retained. Exact xterm-style retention is deferred rather than emulated
 with a hidden JavaScript clamp.
 
+### Navigate prompts and search history
+
+`term.scrollPrompts(-1)` moves to the previous prompt, `term.scrollPrompts(1)` to
+the next. Ghostty follows the shell's OSC 133 markers relative to the viewport top.
+Without markers the view stays put. No key bindings are reserved by the library.
+For example, the dev demo binds Ctrl+Shift+Up/Down on the normal screen:
+
+```js
+term.attachCustomKeyEventHandler((event) => {
+  if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return false;
+  if (term.buffer.active.type !== 'normal') return false;
+  if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return false;
+  term.scrollPrompts(event.key === 'ArrowUp' ? -1 : 1);
+  return true; // consumed: don't forward to the application
+});
+```
+
+```js
+import { SearchAddon } from 'ghostty-web';
+
+const search = new SearchAddon();
+term.loadAddon(search);
+search.onDidChangeResults(({ resultIndex, resultCount }) => {
+  console.log(`${resultIndex + 1} of ${resultCount}`);
+});
+search.findNext('error'); // select and reveal the newest match, then step toward older matches
+search.findPrevious('error'); // reverse direction
+search.clear();
+```
+
+Search is native, synchronous and literal, with case-insensitive ASCII letters. Both
+directions wrap. Each find refreshes the results from the active screen and its
+history; there is no background scan. Only the current match is highlighted.
+
+### Application reports
+
+```js
+term.onProgramStatus(({ state, kind, id, app, title, message, progress }) => {
+  // OSC 7501. Treat application-provided strings as text, not markup.
+  console.log({ state, kind, id, app, title, message, progress });
+});
+term.onProgress(({ state, progress }) => console.log(state, progress)); // OSC 9;4
+term.onResizeRequest(({ rows, cols }) => console.log(rows, cols)); // CSI 8;rows;cols t
+```
+
+`onProgramStatus` advertises support only while subscribed. A report replaces the
+record for `id` (empty for the root); `clear` removes it and its descendants. The
+host owns the records. Progress is a percentage or `null`. Resize requests never
+resize the grid automatically; a zero dimension means keep its current value.
+These events are delivered in order with replies, bells and title changes after
+parsing. As with `onData`, call `.dispose()` on the subscription to stop listening.
+
+### Save and restore
+
+```js
+const snapshot = term.snapshot(); // independent Uint8Array
+const restored = new Terminal({ snapshot });
+restored.open(anotherContainer);
+```
+
+This restores native state, including history, both screens, modes, cursor and
+unfinished VT/UTF-8 input. It does **not** restore a shell process, connection,
+listeners, selection or viewport position. Reconnect the PTY separately. The saved
+grid size is used unless `cols` or `rows` is supplied. Keep the bytes unchanged until
+`open()` returns. Only restore trusted snapshots from the same libghostty-vt version;
+the format is not covered by upstream's ABI guarantee. Limits: 64 MiB per snapshot,
+1 MiB of unfinished input and 1,048,576 grid cells. Finish any split UTF-16 pair
+before taking a snapshot.
+
+### Stop at a VT boundary
+
+Use `writeUntil` instead of `write` to consume only a prefix of a byte stream:
+
+```js
+const bytes = new TextEncoder().encode('\x1b]2;title\x07after');
+const stop = term.writeUntil(bytes, ['osc-end']);
+term.write(bytes.subarray(stop.consumed)); // resume with "after"
+```
+
+`stop.reached` lists the requested boundaries hit by the stopping byte, or is empty
+when all input was consumed without a match. Request `osc-start`, `osc-end`, the
+corresponding `apc-*` and `dcs-*` names, or `ground`. Asking for `ground` while
+already there consumes **zero** bytes. For `ESC \`, the string ends on ESC; pass
+the backslash on the next write. The same API is available on `GhosttyTerminal`.
+
 ## Runtime appearance and viewport input
 
 Assigning `term.options.theme` updates the renderer and Ghostty's default
@@ -139,11 +224,16 @@ Mode 1004 reports terminal focus changes without treating internal textarea focu
 transfers as a loss/gain pair. The pinned C API limits exact report-on-enable
 behavior; see the [migration notes](./docs/migration-libghostty-vt.md).
 
-## Mouse input
+## Application input modes
 
-Application mouse tracking uses Ghostty's mouse encoder. Hold
-Shift while starting a drag to select locally instead; without tracking, normal
-history scrolling and the existing alternate-screen wheel behavior are retained.
+Set `win32InputMode: true` for hosts that need ConPTY key records. The default is
+`false`. The application must also enable DEC mode 9001, and Kitty keyboard flags
+take precedence. This option does not enable graphics.
+
+Application mouse tracking uses Ghostty's mouse encoder. By default, Shift starts
+a local selection. Applications can use XTSHIFTESCAPE to capture Shift events
+(`CSI > 1 s`) or bypass reporting (`CSI > 0 s`). Without tracking, normal history
+scrolling and the existing alternate-screen wheel behavior are retained.
 
 `onData` remains a UTF-8 string channel. The additive `onBinary` event carries
 non-UTF-8 native mouse reports as xterm-compatible byte strings: each character's

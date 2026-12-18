@@ -132,7 +132,7 @@ export class Terminal implements ITerminalCore {
   };
   /** OSC 9;4 progress from the running application. */
   public readonly onProgress: IEvent<ProgressReport> = this.progressEmitter.event;
-  /** CSI 8;t requests are advisory. Only the host decides whether to resize. */
+  /** CSI 8;rows;cols t requests are advisory. Only the host decides whether to resize. */
   public readonly onResizeRequest: IEvent<WindowResizeRequest> = this.resizeRequestEmitter.event;
   public readonly onScroll: IEvent<number> = this.scrollEmitter.event;
   public readonly onRender: IEvent<{ start: number; end: number }> = this.renderEmitter.event;
@@ -962,31 +962,28 @@ export class Terminal implements ITerminalCore {
     this.inputHandler?.resetMouseState();
     this.surface!.resetWheel();
     this.selectionManager?.clearSelection();
+    if (this.isDisposed) return;
     this.currentHoveredLink?.hover?.(false);
+    if (this.isDisposed) return;
     this.currentHoveredLink = undefined;
     this.renderer?.setHoveredHyperlinkId(0);
     this.renderer?.setHoveredLinkRange(null);
     this.linkDetector?.invalidateCache();
     this.currentTitle = '';
 
-    // RIS (ESC c) is an "anywhere" transition, so it also aborts a partial
-    // sequence. RIS restores the core's default modes, which do not include
-    // ghostty-web's grapheme-clustering default, so re-enable mode 2027.
-    this.wasmTerm!.write('\x1bc\x1b[?2027h');
-    // RIS produces no replies; drop anything a partial query may have left.
-    while (this.wasmTerm!.readResponse() !== null) {
-      // discard
-    }
-    // Native bells/titles not yet dispatched belong to the discarded state
-    // (also when a listener resets mid-dispatch).
+    // Discard pre-reset effects, including those pending in a reentrant write.
+    // RIS itself reports progress removal and status clearing; keep those for
+    // dispatch once host and native state agree.
     this.wasmTerm!.takeHostEvents();
     this.termio?.clear();
+    this.wasmTerm!.write('\x1bc\x1b[?2027h');
     this.lastCursorY = 0;
 
     this.renderer!.clear();
     this.renderer!.render(this.wasmTerm!, true, this.viewportY, this, this.scrollbarOpacity);
     // Observers must see the reset buffer, not the old history with a new viewport.
     this.surface!.sync();
+    this.termio?.flush();
   }
 
   /**

@@ -1,6 +1,7 @@
 # Upstream-shaped browser host
 
-The host follows Ghostty **246f702876b924a1cb7cade1e99274d1470302fc**. This is a
+The runtime uses **libghostty-vt 1.1.0** (`58deb5fb9`). The browser host was
+initially ported from Ghostty `246f7028`. This is a
 port of the relevant scrolling, I/O-effect and lifecycle boundaries, not a clone
 of Ghostty's desktop application, PTY implementation or GPU renderer. The shipped
 native source and WASM are unpatched; a WASM whose ABI does not validate against its
@@ -8,19 +9,19 @@ own type manifest is rejected.
 
 ## Owners and dependencies
 
-| Responsibility                                                                       | Owner                                              | Relationship to upstream                                                                   |
-| ------------------------------------------------------------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| Viewport, following, content anchors, pruning, reset, reflow, per-screen restoration | Native `Terminal` / `Screen` / `PageList`          | Delegate to the existing WASM, never mirror a mutable native reading position in JS        |
-| Visible rows, cursor, dirty state                                                    | Native `RenderState`, via `lib/vt/bridge.ts`       | Native visible view; public active-buffer reads use separate grid refs                     |
-| Wheel remainder/routing, binding actions, follow-on-input, focus state               | `lib/surface.ts`                                   | Port of the corresponding `Surface` subset, with documented compatibility differences      |
-| Parse and copied reply/title/bell/focus-enable effects                               | `lib/termio/termio.ts`                             | Browser counterpart of `termio.Termio` and ordered host mailboxes                          |
-| Coherent frame access                                                                | `lib/renderer/state.ts`                            | Browser counterpart of `renderer.State`; synchronous access replaces the native mutex      |
-| Frame requests and stop/rearm ownership                                              | `lib/renderer/thread.ts`                           | `renderer.Thread` counterpart using rAF, not an imitation desktop thread                   |
-| Canvas drawing, dirty rows, scrollbar metadata comparison                            | `lib/renderer.ts`                                  | Generic renderer's update/draw flow with Canvas2D as the backend                           |
-| DOM subscription lifetime and focus containment                                      | `lib/apprt/surface.ts`                             | Browser toolkit adapter feeding `Surface`                                                  |
-| Canvas scrollbar gesture and visibility                                              | `lib/apprt/scrollbar.ts`                           | Browser toolkit adapter, not a literal GTK/AppKit widget port                              |
-| Public options/events/coordinates                                                    | `lib/terminal.ts`, `lib/buffer.ts`                 | xterm-shaped compatibility facades and component assembly                                  |
-| DOM key/mouse translation, clipboard and selection gestures                          | `lib/input-handler.ts`, `lib/selection-manager.ts` | Existing adapters; native key/mouse/paste encoders and selection formatting remain in WASM |
+| Responsibility                                                                        | Owner                                              | Relationship to upstream                                                                   |
+| ------------------------------------------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Viewport, following, content anchors, pruning, reset, reflow, per-screen restoration  | Native `Terminal` / `Screen` / `PageList`          | Delegate to the existing WASM, never mirror a mutable native reading position in JS        |
+| Visible rows, cursor, dirty state                                                     | Native `RenderState`, via `lib/vt/bridge.ts`       | Native visible view; public active-buffer reads use separate grid refs                     |
+| Wheel remainder/routing, binding actions, follow-on-input, focus state                | `lib/surface.ts`                                   | Port of the corresponding `Surface` subset, with documented compatibility differences      |
+| Parse and copied replies, titles, bells, application reports and focus-enable effects | `lib/termio/termio.ts`                             | Browser counterpart of `termio.Termio` and ordered host mailboxes                          |
+| Coherent frame access                                                                 | `lib/renderer/state.ts`                            | Browser counterpart of `renderer.State`; synchronous access replaces the native mutex      |
+| Frame requests and stop/rearm ownership                                               | `lib/renderer/thread.ts`                           | `renderer.Thread` counterpart using rAF, not an imitation desktop thread                   |
+| Canvas drawing, dirty rows, scrollbar metadata comparison                             | `lib/renderer.ts`                                  | Generic renderer's update/draw flow with Canvas2D as the backend                           |
+| DOM subscription lifetime and focus containment                                       | `lib/apprt/surface.ts`                             | Browser toolkit adapter feeding `Surface`                                                  |
+| Canvas scrollbar gesture and visibility                                               | `lib/apprt/scrollbar.ts`                           | Browser toolkit adapter, not a literal GTK/AppKit widget port                              |
+| Public options/events/coordinates                                                     | `lib/terminal.ts`, `lib/buffer.ts`                 | xterm-shaped compatibility facades and component assembly                                  |
+| DOM key/mouse translation, clipboard and selection gestures                           | `lib/input-handler.ts`, `lib/selection-manager.ts` | Existing adapters; native key/mouse/paste encoders and selection formatting remain in WASM |
 
 `Terminal` constructs the native facade, `Surface`, `Termio`, renderer and browser
 adapters. DOM input reaches `Surface` or the existing input/selection adapters;
@@ -44,7 +45,7 @@ No independent wheel router, viewport controller or scroll animation owns positi
   in this implementation. Existing bottom-relative navigation/events and absolute
   buffer getters remain; the separately deferred coordinate-documentation items
   are not resolved here.
-- **Effects leave parsing first.** Native callbacks copy reply/title/bell data;
+- **Effects leave parsing first.** Native callbacks copy replies, titles, bells and application reports;
   `Termio` delivers the FIFO after `vt_write` returns. Reentrant writes append behind
   queued effects. Resize suspends delivery until public resize notification finishes.
   Falsy thrown values are preserved, not mistaken for success.
@@ -79,13 +80,13 @@ Other intentionally unchanged policies:
 - Application wheel reports remain per-event, and the existing alternate-screen
   arrow fallback remains. Mode-1007/per-row wire-policy changes are separate work.
 - Fractional local wheel remainder survives output; this intentionally differs from
-  the pinned upstream's untruncated remainder subtraction.
+  the old pin, but VT 1.1 also carries the fractional remainder forward.
 - DOM focus transfers inside a terminal are one focus domain. Surface focus state
   is updated before reporting; stdin suppression does not defer catch-up reports.
   Synthetic key releases on focus loss and desktop focus visuals are not ported.
 - Browser clipboard/public selection conventions stay intact. The selection manager's
-  existing gesture/autoscroll clock remains outside `RendererThread` pending the
-  native gesture compatibility decision; not every host timer is claimed removed.
+  existing gesture/autoscroll clock remains outside `RendererThread` to preserve
+  browser-specific gesture timing.
 
 ## Shutdown
 
@@ -96,16 +97,16 @@ Runtime adapters are idempotent and refuse new work after disposal. Failed `open
 uses the same cleanup path. Public callback errors keep their synchronous behavior;
 there is no asynchronous error-redelivery mechanism.
 
-## Native selection gesture gate
+## Selection gesture compatibility
 
-A raw-WASM probe exercised gesture/event allocation, press/drag/release, native result
-installation/formatting, out-of-grid autoscroll ticks, alternate/reset transitions
-and teardown using manifest layouts. The ABI is usable, but automatic adoption would
-change midpoint endpoint inclusion, word boundaries, logical-line triple-click and
-edge-autoscroll behavior. Native autoscroll advances one row per tick; the host must
-supply timing/distance, and RIS requires explicit gesture reset. The existing JS
-three-row/50ms/30px edge policy is not silently replaced with the probed native
-one-row/15ms/1px policy. Product gesture adoption remains gated on separate approval.
+Native selection anchors and formatting remain authoritative. The browser still
+chooses the endpoints. In VT 1.1, dragging between the centers of `2` and `6` in
+`0123456789` selects `2345` natively but `23456` here. A double-click in `key=value`
+selects the entire token natively rather than one side of `=`. Native triple-click
+now preserves indentation, but follows logical wraps rather than selecting the
+physical row and treats blank lines differently. Native autoscroll advances one
+row per host tick near the edge; the web policy is three rows per 50 ms within
+30 px. Switching gestures would change clipboard contents and drag behavior.
 
 ## Trace maintenance and validation
 
@@ -121,6 +122,6 @@ presentation.
 
 Firefox, WebKit, physical trackpads, OS IME and cross-platform parity are unverified.
 General inactive-normal-screen reads and exact repeated/in-write focus-enable reports
-remain C-API limits. App-specific pre-ED2 follow hooks, pin/prompt scrolling and desktop
+remain C-API limits. App-specific pre-ED2 follow hooks, pin scrolling and desktop
 clear helpers are not recreated with a JS VT parser. See the
 [migration notes](./migration-libghostty-vt.md) for other known limitations.

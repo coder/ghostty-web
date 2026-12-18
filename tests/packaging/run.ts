@@ -44,6 +44,7 @@ const expectedExports = [
   'LinkDetector',
   'Mods',
   'OSC8LinkProvider',
+  'SearchAddon',
   'SelectionManager',
   'Terminal',
   'UrlRegexProvider',
@@ -169,13 +170,22 @@ try {
       const terminal = new api.Terminal({ cols: 10, rows: 2, cursorBlink: false });
       terminal.open(document.getElementById('terminal'));
       terminal.write('PACKED');
-      const line = terminal.buffer.active.getLine(0).translateToString(true);
+      const snapshot = terminal.snapshot();
+      terminal.dispose();
+      const restored = new api.Terminal({ snapshot });
+      restored.open(document.getElementById('terminal'));
+      const search = new api.SearchAddon();
+      restored.loadAddon(search);
+      search.findNext('pack');
+      const selected = restored.getSelection();
+      const line = restored.buffer.active.getLine(0).translateToString(true);
       const canvas = document.querySelector('canvas');
       const pixels = canvas?.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
-      terminal.dispose();
-      return { line, canvas: !!canvas, pixelBytes: pixels?.data.length ?? 0 };
+      restored.dispose();
+      return { line, selected, canvas: !!canvas, pixelBytes: pixels?.data.length ?? 0 };
     });
     assert.equal(result.line, 'PACKED');
+    assert.equal(result.selected, 'PACK');
     assert.equal(result.canvas, true);
     assert.ok(result.pixelBytes > 0);
     assert.deepEqual(errors, [], `${mode} browser errors`);
