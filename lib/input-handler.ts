@@ -509,6 +509,10 @@ export class InputHandler {
       }
     }
 
+    // Tab would send nothing with input disabled. Keep its browser default so
+    // keyboard users can move focus out of the terminal.
+    if (event.key === 'Tab' && this.isInputEnabled?.() === false) return;
+
     const nativeTerminal = this.nativeTerminal();
     const altGraph = !!nativeTerminal && event.getModifierState?.('AltGraph') === true;
 

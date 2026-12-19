@@ -152,3 +152,40 @@ test('focus reports leave the selection alone and follow the replies of the enab
     expect(term.getSelection()).toBe('hello');
     expect(data.slice(-2)).toEqual(['\x1b[O', '\x1b[I']);
   }));
+
+test('autoFocus: false leaves focus in place; focus() and pointer input still focus', async () => {
+  const ghostty = await Ghostty.load();
+  const button = document.createElement('button');
+  document.body.appendChild(button);
+  const containers = [document.createElement('div'), document.createElement('div')];
+  for (const container of containers) document.body.appendChild(container);
+  const terms = [new Terminal({ ghostty }), new Terminal({ ghostty, autoFocus: false })];
+  try {
+    terms[0].open(containers[0]);
+    expect(document.activeElement).toBe(containers[0]);
+
+    button.focus();
+    terms[1].open(containers[1]);
+    expect(document.activeElement).toBe(button);
+    terms[1].focus();
+    expect(document.activeElement).toBe(containers[1]);
+    button.focus();
+    const canvas = containers[1].querySelector('canvas')!;
+    canvas.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(containers[1].querySelector('textarea'));
+  } finally {
+    for (const term of terms) term.dispose();
+    for (const element of [button, ...containers]) element.remove();
+  }
+});
+
+test('the container is the only tab stop; touch still focuses the hidden textarea', () =>
+  session(({ container, textarea }) => {
+    expect(container.tabIndex).toBe(0);
+    expect(textarea.tabIndex).toBe(-1);
+    (document.activeElement as HTMLElement).blur();
+    container
+      .querySelector('canvas')!
+      .dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true }));
+    expect(document.activeElement).toBe(textarea);
+  }));
