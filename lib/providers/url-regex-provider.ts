@@ -8,6 +8,7 @@
  * take precedence over regex-detected URLs.
  */
 
+import type { ITerminalOptions } from '../interfaces';
 import type { IBufferRange, ILink, ILinkProvider } from '../types';
 
 /**
@@ -82,9 +83,10 @@ export class UrlRegexProvider implements ILinkProvider {
           },
           activate: (event) => {
             // Open link if Ctrl/Cmd is pressed
-            if (event.ctrlKey || event.metaKey) {
-              window.open(url, '_blank', 'noopener,noreferrer');
-            }
+            if (!event.ctrlKey && !event.metaKey) return;
+            const onLinkActivate = this.terminal.options?.onLinkActivate;
+            if (onLinkActivate) onLinkActivate(url, event);
+            else window.open(url, '_blank', 'noopener,noreferrer');
           },
         });
       }
@@ -135,6 +137,7 @@ export interface ITerminalForUrlProvider {
       getLine(y: number): IBufferLineForUrlProvider | undefined;
     };
   };
+  options?: Pick<ITerminalOptions, 'onLinkActivate'>;
 }
 
 /**

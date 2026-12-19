@@ -524,3 +524,82 @@ describe('mouse: X10 reports and onBinary', () => {
       { cols: 120 }
     ));
 });
+
+describe('mouse: link activation', () => {
+  const output =
+    'see https://example.com/a\r\n' +
+    '\x1b]8;;HTTPS://Example.COM/b\x07docs\x1b]8;;\x07\r\n' +
+    '\x1b]8;;javascript:alert(1)\x07evil\x1b]8;;\x07';
+
+  async function withLinks(
+    body: (s: {
+      term: Terminal;
+      data: string[];
+      opened: unknown[][];
+      activated: [string, string][];
+      click: (col: number, row: number, init?: MouseEventInit) => Promise<void>;
+    }) => Promise<void>
+  ): Promise<void> {
+    const originalOpen = window.open;
+    const opened: unknown[][] = [];
+    window.open = ((...args: unknown[]) => {
+      opened.push(args);
+      return null;
+    }) as typeof window.open;
+    try {
+      await session(async ({ term, data, mouse }) => {
+        const activated: [string, string][] = [];
+        term.options.onLinkActivate = (url, event) =>
+          activated.push([url, event.metaKey ? 'meta' : event.ctrlKey ? 'ctrl' : 'none']);
+        term.write(output);
+        const click = async (col: number, row: number, init: MouseEventInit = {}) => {
+          mouse('mousedown', col, row, { button: 0, buttons: 1, ...init });
+          mouse('mouseup', col, row, { button: 0, ...init });
+          mouse('click', col, row, { button: 0, ...init });
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        };
+        await body({ term, data, opened, activated, click });
+      });
+    } finally {
+      window.open = originalOpen;
+    }
+  }
+
+  test('Ctrl/Cmd+click on built-in links calls onLinkActivate with allowed URLs only', () =>
+    withLinks(async ({ term, opened, activated, click }) => {
+      await click(10, 1);
+      await click(10, 1, { shiftKey: true });
+      await click(10, 1, { altKey: true });
+      expect(activated).toEqual([]);
+
+      await click(10, 1, { ctrlKey: true });
+      await click(2, 2, { metaKey: true });
+      await click(2, 3, { ctrlKey: true });
+      expect(activated).toEqual([
+        ['https://example.com/a', 'ctrl'],
+        ['https://example.com/b', 'meta'],
+      ]);
+      expect(opened).toEqual([]);
+
+      term.options.onLinkActivate = undefined;
+      await click(10, 1, { ctrlKey: true });
+      await click(2, 2, { ctrlKey: true });
+      expect(opened).toEqual([
+        ['https://example.com/a', '_blank', 'noopener,noreferrer'],
+        ['https://example.com/b', '_blank', 'noopener,noreferrer'],
+      ]);
+    }));
+
+  test('with mouse tracking, clicks go to the app unless Shift bypasses it', () =>
+    withLinks(async ({ term, data, activated, click }) => {
+      term.write(SGR);
+      await click(10, 1, { ctrlKey: true });
+      expect(data).toEqual(['\x1b[<16;10;1M', '\x1b[<16;10;1m']);
+      expect(activated).toEqual([]);
+
+      data.length = 0;
+      await click(10, 1, { ctrlKey: true, shiftKey: true });
+      expect(data).toEqual([]);
+      expect(activated).toEqual([['https://example.com/a', 'ctrl']]);
+    }));
+});
