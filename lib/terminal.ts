@@ -103,6 +103,7 @@ export class Terminal implements ITerminalCore {
   private selectionChangeEmitter = new EventEmitter<void>();
   private keyEmitter = new EventEmitter<IKeyEvent>();
   private programStatusEmitter = new EventEmitter<ProgramStatus>();
+  private clipboardWriteEmitter = new EventEmitter<string>();
   private progressEmitter = new EventEmitter<ProgressReport>();
   private resizeRequestEmitter = new EventEmitter<WindowResizeRequest>();
   private titleChangeEmitter = new EventEmitter<string>();
@@ -138,6 +139,27 @@ export class Terminal implements ITerminalCore {
   };
   /** OSC 9;4 progress from the running application. */
   public readonly onProgress: IEvent<ProgressReport> = this.progressEmitter.event;
+  /**
+   * Decoded text the running application asked to place on the system
+   * clipboard with OSC 52 (`c`, an empty or a numbered selection; upstream
+   * Ghostty delivers iTerm2 OSC 1337 Copy and Kitty OSC 5522 text writes the
+   * same way). The text is untrusted output. Ghostty-web never touches the
+   * clipboard itself and accepts these writes only while subscribed.
+   * Clipboard queries, clears, the primary and selection clipboards, invalid
+   * base64 and invalid UTF-8 are ignored.
+   */
+  public readonly onClipboardWrite: IEvent<string> = (listener) => {
+    if (!this.clipboardWriteEmitter.hasListeners) this.wasmTerm?.setClipboardWriteEnabled(true);
+    const subscription = this.clipboardWriteEmitter.event(listener);
+    return {
+      dispose: () => {
+        subscription.dispose();
+        if (!this.clipboardWriteEmitter.hasListeners) {
+          this.wasmTerm?.setClipboardWriteEnabled(false);
+        }
+      },
+    };
+  };
   /** CSI 8;rows;cols t requests are advisory. Only the host decides whether to resize. */
   public readonly onResizeRequest: IEvent<WindowResizeRequest> = this.resizeRequestEmitter.event;
   public readonly onScroll: IEvent<number> = this.scrollEmitter.event;
@@ -502,6 +524,7 @@ export class Terminal implements ITerminalCore {
       // Bells and titles come from the parser (host events), in output order.
       this.wasmTerm.enableHostEvents();
       if (this.programStatusEmitter.hasListeners) this.wasmTerm.setProgramStatusEnabled(true);
+      if (this.clipboardWriteEmitter.hasListeners) this.wasmTerm.setClipboardWriteEnabled(true);
       // Synchronized output (2026): the renderer presents the frame each hold
       // began with (see GhosttyTerminal.getPresentation); buffer reads stay live.
       this.wasmTerm.enableRenderHold();
@@ -517,6 +540,7 @@ export class Terminal implements ITerminalCore {
             this.titleChangeEmitter.fire(title, () => !this.isDisposed);
           }
         },
+        clipboardWrite: (text) => this.clipboardWriteEmitter.fire(text, () => !this.isDisposed),
         report: (report) => {
           const live = () => !this.isDisposed;
           switch (report.type) {
@@ -1319,6 +1343,7 @@ export class Terminal implements ITerminalCore {
     this.keyEmitter.dispose();
     this.titleChangeEmitter.dispose();
     this.programStatusEmitter.dispose();
+    this.clipboardWriteEmitter.dispose();
     this.progressEmitter.dispose();
     this.resizeRequestEmitter.dispose();
     this.scrollEmitter.dispose();
