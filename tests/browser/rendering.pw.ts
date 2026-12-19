@@ -4,7 +4,15 @@
  * expectation is a spec-derived colour or a metamorphic equality.
  */
 
-import { type Harness, THEME, expect, expectProbe, expectSameCells, test } from './support/fixture';
+import {
+  type BrowserTerminal,
+  type Harness,
+  THEME,
+  expect,
+  expectProbe,
+  expectSameCells,
+  test,
+} from './support/fixture';
 import type { ThemeSpec } from './support/harness-api';
 import { cellCore, cellInterior, diffCells, inkCount, uniformColor } from './support/pixels';
 
@@ -48,6 +56,47 @@ test('the default background reply matches the painted background, at constructi
       );
     }
   }
+});
+
+// Check alpha too: both transparent pixels and opaque black read as RGB 0,0,0.
+async function backgroundPixel(term: BrowserTerminal, col = 1) {
+  const { image, grid } = await term.capture();
+  const { x0, y0 } = cellInterior(grid, 0, col);
+  const start = 4 * (y0 * image.width + x0);
+  return [...image.data.subarray(start, start + 4)];
+}
+
+test('OSC 11 black paints over the theme until OSC 111 restores it', async ({ harness }) => {
+  const term = await harness.create({ cols: 12, rows: 3, theme: {} });
+  await term.writeAndSettle(PARK_CURSOR);
+  await term.writeAndSettle('\x1b]11;#000000\x07\x1b]11;?\x07');
+  expect((await term.events()).data.join('')).toBe('\x1b]11;rgb:0000/0000/0000\x07');
+  expect(await backgroundPixel(term)).toEqual([0, 0, 0, 255]);
+  await term.writeAndSettle('\x1b]111\x07');
+  expect(await backgroundPixel(term)).toEqual([30, 30, 30, 255]);
+});
+
+test('a restored black background paints without a matching browser theme', async ({ harness }) => {
+  const source = await harness.create({ cols: 12, rows: 3, theme: { background: '#000' } });
+  await source.writeAndSettle(PARK_CURSOR);
+  const restored = await harness.create({ cols: 12, rows: 3, snapshotFrom: source.id });
+  expect(await backgroundPixel(restored)).toEqual([0, 0, 0, 255]);
+});
+
+test('OSC 11 black overrides a transparent theme without losing its alpha on reset', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 12, rows: 3, theme: { background: 'transparent' } });
+  await term.writeAndSettle(`\x1b[48;2;0;0;0m \x1b[0m${PARK_CURSOR}`);
+  expect(await backgroundPixel(term, 0)).toEqual([0, 0, 0, 255]);
+  expect(await backgroundPixel(term)).toEqual([0, 0, 0, 0]);
+  await term.writeAndSettle('\x1b]11;#000000\x07');
+  expect(await backgroundPixel(term)).toEqual([0, 0, 0, 255]);
+  await term.setOptions({ theme: { background: 'rgba(255, 0, 0, 0.5)', foreground: '#123456' } });
+  await term.writeAndSettle('\x1b]111\x07');
+  expect(await backgroundPixel(term)).toEqual([255, 0, 0, 128]);
+  await term.writeAndSettle('\x1b[H\x1b[7m  ');
+  expect(await backgroundPixel(term)).toEqual([18, 52, 86, 255]);
 });
 
 test('cell colours paint exactly: truecolor, palette, 256-colour, explicit black, inverse', async ({

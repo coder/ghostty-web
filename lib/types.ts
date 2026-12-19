@@ -443,6 +443,8 @@ export interface GhosttyCell {
   /** Whether fg/bg are the default colors (absent: unknown; renderers treat black bg as default). */
   fg_default?: boolean;
   bg_default?: boolean;
+  /** No native RGB background: leave the canvas theme (including its alpha) visible. */
+  bg_use_theme?: boolean;
 }
 
 /**

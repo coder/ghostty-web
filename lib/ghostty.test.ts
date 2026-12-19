@@ -808,6 +808,19 @@ describe('dirty tracking', () => {
     });
   });
 
+  test('a color-only update stays dirty across reads and writes until painted', () => {
+    withTerm(10, 4, (t) => {
+      t.update();
+      t.markClean();
+      t.write('\x1b]11;#123456\x07');
+      expect(t.getColors().background).toEqual({ r: 18, g: 52, b: 86 });
+      t.write('x'); // Only the first row changed, but all rows need the new color.
+      expect(t.isRowDirty(3)).toBe(true);
+      t.markClean();
+      expect(t.isRowDirty(3)).toBe(false);
+    });
+  });
+
   test('the render view is one live object whose dirty rows follow the visible rows', () => {
     withTerm(
       10,

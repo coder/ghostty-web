@@ -381,6 +381,8 @@ function resolveLayout(r: Resolver) {
       'SCROLLBAR',
       'VIEWPORT_ACTIVE',
       'MODE',
+      'COLOR_BACKGROUND',
+      'COLOR_FOREGROUND',
       'COLOR_PALETTE_DEFAULT',
       'KITTY_KEYBOARD_FLAGS',
       'TITLE',
