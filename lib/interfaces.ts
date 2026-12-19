@@ -33,6 +33,11 @@ export interface ITerminalOptions {
   disableStdin?: boolean; // Disable keyboard input (default: false)
   /** Opt in to ConPTY key records when DEC mode 9001 is set. Kitty takes precedence. Default: false. */
   win32InputMode?: boolean;
+  /**
+   * Focus the terminal when open() runs. Set false to leave focus where it is;
+   * focus() and pointer input still focus the terminal. Default: true.
+   */
+  autoFocus?: boolean;
 
   // Scrolling options
   /** @deprecated Logical scrolling now follows Ghostty immediately. Retained for source compatibility; no easing is applied. */
