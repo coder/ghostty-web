@@ -140,6 +140,14 @@ export class Terminal implements ITerminalCore {
   /** CSI 8;rows;cols t requests are advisory. Only the host decides whether to resize. */
   public readonly onResizeRequest: IEvent<WindowResizeRequest> = this.resizeRequestEmitter.event;
   public readonly onScroll: IEvent<number> = this.scrollEmitter.event;
+  /**
+   * Fires after the canvas repaints rows, with the inclusive range of viewport
+   * rows repainted. Frames that repaint no rows do not fire it: idle wakeups,
+   * and a synchronized-output (mode 2026) frame already on screen while the
+   * application holds it. Paints in one task are coalesced into one event,
+   * delivered in a microtask of that task: after the terminal finishes the
+   * write, frame or resize that painted, and before the browser presents it.
+   */
   public readonly onRender: IEvent<{ start: number; end: number }> = this.renderEmitter.event;
   public readonly onCursorMove: IEvent<void> = this.cursorMoveEmitter.event;
 
@@ -147,6 +155,8 @@ export class Terminal implements ITerminalCore {
   private isOpen = false;
   private isDisposed = false;
   private awaitingEcho = false;
+  /** Rows painted since onRender was last delivered (see queueRenderEvent). */
+  private pendingRender?: { start: number; end: number };
 
   // Addons
   private addons: ITerminalAddon[] = [];
@@ -1356,7 +1366,7 @@ export class Terminal implements ITerminalCore {
     const full = force || this.redrawAll;
     // If a paint fails partway through, the retry must also repair clean rows.
     this.redrawAll = true;
-    this.renderer.render(
+    const painted = this.renderer.render(
       this.wasmTerm,
       full,
       this.viewportY,
@@ -1365,6 +1375,7 @@ export class Terminal implements ITerminalCore {
       timestamp
     );
     this.redrawAll = false;
+    if (painted) this.queueRenderEvent(painted);
     this.rendererThread?.wakeupAt(
       Math.min(
         this.renderer.nextCursorBlink,
@@ -1372,6 +1383,31 @@ export class Terminal implements ITerminalCore {
         this.scrollbar?.nextFrame(timestamp) ?? Number.POSITIVE_INFINITY
       )
     );
+  }
+
+  /**
+   * Paints happen inside writes, frames, resizes and resets, so listeners run
+   * in a microtask instead: they may write, resize or dispose without
+   * reentering half-updated state, and a paint they cause is a new event.
+   */
+  private queueRenderEvent(rows: { start: number; end: number }): void {
+    if (!this.renderEmitter.hasListeners) return;
+    const pending = this.pendingRender;
+    if (pending) {
+      pending.start = Math.min(pending.start, rows.start);
+      pending.end = Math.max(pending.end, rows.end);
+      return;
+    }
+    this.pendingRender = { ...rows };
+    queueMicrotask(() => {
+      const event = this.pendingRender;
+      this.pendingRender = undefined;
+      if (!event || this.isDisposed) return;
+      // A resize between paint and delivery may have removed rows.
+      event.end = Math.min(event.end, this.rows - 1);
+      if (event.start > event.end) return;
+      this.renderEmitter.fire(event, () => !this.isDisposed);
+    });
   }
 
   private startRenderLoop(): void {
