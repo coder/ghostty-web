@@ -109,6 +109,7 @@ export class Terminal implements ITerminalCore {
   private scrollEmitter = new EventEmitter<number>();
   private renderEmitter = new EventEmitter<{ start: number; end: number }>();
   private cursorMoveEmitter = new EventEmitter<void>();
+  private fontMetricsChangeEmitter = new EventEmitter<void>();
   // Public event accessors (xterm.js compatibility)
   public readonly onData: IEvent<string> = this.dataEmitter.event;
   /**
@@ -142,6 +143,12 @@ export class Terminal implements ITerminalCore {
   public readonly onScroll: IEvent<number> = this.scrollEmitter.event;
   public readonly onRender: IEvent<{ start: number; end: number }> = this.renderEmitter.event;
   public readonly onCursorMove: IEvent<void> = this.cursorMoveEmitter.event;
+  /**
+   * The cell size changed because `remeasureFont()` found new font metrics.
+   * `cols` and `rows` are unchanged; hosts that size the grid to a container
+   * refit here. FitAddon does this itself while its last fit is current.
+   */
+  public readonly onFontMetricsChange: IEvent<void> = this.fontMetricsChangeEmitter.event;
 
   // Lifecycle state
   private isOpen = false;
@@ -704,6 +711,10 @@ export class Terminal implements ITerminalCore {
       });
 
       this.browserSurface.observePixelRatio(this.canvas, requestRender);
+      // Web fonts load asynchronously: until then the canvas measures and
+      // draws a fallback face.
+      const fonts = parent.ownerDocument.fonts;
+      if (fonts) this.browserSurface.listen(fonts, 'loadingdone', () => this.remeasureFont());
       this.browserSurface.observeVisibility(this.canvas, (visible) => {
         this.visible = visible;
         if (visible) {
@@ -734,6 +745,28 @@ export class Terminal implements ITerminalCore {
   snapshot(): Uint8Array {
     this.assertOpen();
     return this.wasmTerm!.snapshot();
+  }
+
+  /**
+   * Measure the font again and repaint every row, keeping `cols` and `rows`.
+   * The terminal calls this when `document.fonts` finishes loading faces; call
+   * it when a font becomes usable without that event (for example a FontFace
+   * that was loaded before being added to `document.fonts`). When the cell size
+   * changes, the canvas and the reported cell pixel size follow and
+   * `onFontMetricsChange` fires. Does nothing before `open()` or after `dispose()`.
+   */
+  remeasureFont(): void {
+    if (!this.isOpen || !this.renderer) return;
+    const before = this.renderer.getMetrics();
+    this.renderer.remeasureFont();
+    const after = this.renderer.getMetrics();
+    if (after.width === before.width && after.height === before.height) {
+      // Same cell size: only the glyphs (or baseline) changed.
+      this.render(true);
+      return;
+    }
+    this.handleFontChange();
+    this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
   }
 
   /**
@@ -1291,6 +1324,7 @@ export class Terminal implements ITerminalCore {
     this.scrollEmitter.dispose();
     this.renderEmitter.dispose();
     this.cursorMoveEmitter.dispose();
+    this.fontMetricsChangeEmitter.dispose();
 
     if (addonErrors.length === 1) throw addonErrors[0];
     if (addonErrors.length > 1) {
