@@ -95,6 +95,8 @@ const RESPONSE_CHUNK = 256;
 const MOUSE_PX_LIMIT = 2 ** 24;
 /** The only representation a paste offers: plain text, read on demand. */
 const TEXT_PLAIN = new TextEncoder().encode('text/plain');
+/** Clipboard text must be valid UTF-8; a leading BOM is content, not a marker. */
+const CLIPBOARD_TEXT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const MOUSE_ACTIONS = {
   press: 'PRESS',
@@ -172,6 +174,7 @@ export class NativeInstance {
   private bellIndex = 0;
   private titleChangedIndex = 0;
   private renderHoldIndex = 0;
+  private clipboardWriteIndex = 0;
   private readonly reports = new Map<TerminalReport['type'], number>();
   private callbackError: unknown = undefined;
   /** True while a vt_write or paste is running on any terminal of this instance. */
@@ -304,6 +307,21 @@ export class NativeInstance {
     return this.renderHoldIndex;
   }
 
+  /**
+   * @internal Shared CLIPBOARD_WRITE trampoline:
+   * `void (terminal, userdata, const GhosttyClipboardWrite *write)`. Upstream
+   * requires the reply before returning, so the request is answered and its
+   * text copied in here; the host listener runs later, after parsing.
+   */
+  clipboardWriteCallback(): number {
+    this.clipboardWriteIndex ||= this.eventCallback(
+      'clipboard write',
+      (terminal, write) => terminal.onClipboardWrite(write),
+      3
+    );
+    return this.clipboardWriteIndex;
+  }
+
   /** One function-table entry per report kind, shared by every terminal. */
   reportCallback(type: TerminalReport['type']): number {
     let index = this.reports.get(type);
@@ -374,6 +392,7 @@ class Scratch {
   readonly selection: number;
   readonly scrollViewport: number;
   readonly scrollbar: number;
+  readonly clipboardReply: number;
 
   constructor(abi: NativeAbi) {
     const L = abi.layout;
@@ -405,6 +424,7 @@ class Scratch {
       selection: take(L.selection.size),
       scrollViewport: take(L.scrollViewport.size),
       scrollbar: take(L.scrollbar.size),
+      clipboardReply: take(L.clipboardWrite.reply.size),
     };
     this.size = offset;
     this.base = abi.alloc(offset);
@@ -429,6 +449,7 @@ class Scratch {
     this.selection = this.base + rel.selection;
     this.scrollViewport = this.base + rel.scrollViewport;
     this.scrollbar = this.base + rel.scrollbar;
+    this.clipboardReply = this.base + rel.clipboardReply;
   }
 }
 
@@ -2194,6 +2215,64 @@ export class NativeTerminal {
   /** Only advertise OSC 7501 support when the host consumes reports. */
   setProgramStatusEnabled(enabled: boolean): void {
     this.set('PROGRAM_STATUS', enabled ? this.instance.reportCallback('program-status') : 0);
+  }
+
+  /**
+   * Receive application clipboard writes as `clipboard-write` host events.
+   * Without it upstream drops OSC 52 writes. Clipboard reads are never
+   * installed, so OSC 52 queries stay unanswered.
+   */
+  setClipboardWriteEnabled(enabled: boolean): void {
+    this.set('CLIPBOARD_WRITE', enabled ? this.instance.clipboardWriteCallback() : 0);
+  }
+
+  /**
+   * @internal CLIPBOARD_WRITE effect. Upstream has already decoded the
+   * payload (OSC 52 base64, and OSC 1337 Copy / OSC 5522 writes, which it
+   * normalizes the same way) and drops malformed sequences itself. Only a
+   * `text/plain` write to the standard clipboard that is valid UTF-8 is
+   * queued; clears and other destinations or types are declined. The request
+   * is borrowed only until this returns, so the text is copied here.
+   */
+  onClipboardWrite(write: number): void {
+    const C = this.L.clipboardWrite;
+    const S = this.L.string;
+    const view = this.abi.view();
+    let text: string | undefined;
+    let result = C.results.UNSUPPORTED;
+    if (view.getInt32(write + C.request.location, true) === this.L.clipboardLocation.STANDARD) {
+      const contents = view.getUint32(write + C.request.contents, true);
+      const count = view.getUint32(write + C.request.contents_len, true);
+      for (let i = 0; i < count; i++) {
+        const at = contents + i * C.content.size;
+        const mime = this.abi.readStringAt(at + C.content.mime);
+        if (mime.split(';')[0].trim().toLowerCase() !== 'text/plain') continue;
+        const ptr = view.getUint32(at + C.content.data + S.ptr, true);
+        const len = view.getUint32(at + C.content.data + S.len, true);
+        try {
+          text = CLIPBOARD_TEXT.decode(this.abi.bytes().subarray(ptr, ptr + len));
+          result = C.results.SUCCESS;
+        } catch {
+          result = C.results.INVALID_DATA;
+        }
+        break;
+      }
+    }
+    if (text !== undefined) this.queueHostEvent({ type: 'clipboard-write', text });
+
+    const reply = this.scratch!.clipboardReply;
+    const out = this.abi.view();
+    this.abi.bytes().fill(0, reply, reply + C.reply.size);
+    out.setUint32(reply, C.reply.size, true); // sized struct: leading size_t (u32 on wasm32)
+    out.setInt32(reply + C.reply.result, result, true);
+    const replyIndex = out.getUint32(write + C.request.reply, true);
+    const replyFn = this.abi.exports.__indirect_function_table.get(replyIndex) as
+      | ((write: number, reply: number) => void)
+      | null;
+    if (typeof replyFn !== 'function') {
+      throw new Error(`libghostty-vt: clipboard write reply ${replyIndex} is not a function`);
+    }
+    replyFn(write, reply);
   }
 
   queueHostEvent(event: NativeHostEvent): void {

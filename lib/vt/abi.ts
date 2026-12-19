@@ -289,6 +289,7 @@ function resolveLayout(r: Resolver) {
     'GhosttyMouseEncoderSize',
     'GhosttyPaste',
     'GhosttyTerminalWriteStop',
+    'GhosttyClipboardWriteReply',
   ]) {
     r.sized(t);
   }
@@ -357,6 +358,7 @@ function resolveLayout(r: Resolver) {
       'DEFAULT_CURSOR_STYLE',
       'DEFAULT_CURSOR_BLINK',
       'SELECTION',
+      'CLIPBOARD_WRITE',
     ] as const),
     snapshotOption: r.enums('GhosttySnapshotDecoderOption', [
       'MAX_CONTINUATION_BYTES',
@@ -578,6 +580,27 @@ function resolveLayout(r: Resolver) {
     focusEvent: r.enums('GhosttyFocusEvent', ['GAINED', 'LOST'] as const),
     pasteSource: r.enums('GhosttyPasteSource', ['TEXT'] as const),
     clipboardLocation: r.enums('GhosttyClipboardLocation', ['STANDARD'] as const),
+    clipboardWrite: {
+      request: r.struct('GhosttyClipboardWrite', {
+        location: 4,
+        contents: 4,
+        contents_len: 4,
+        reply: 4,
+      }),
+      content: {
+        size: r.size('GhosttyClipboardContent'),
+        ...r.struct('GhosttyClipboardContent', { mime: 8, data: 8 }),
+      },
+      reply: {
+        size: r.size('GhosttyClipboardWriteReply'),
+        ...r.struct('GhosttyClipboardWriteReply', { result: 4 }),
+      },
+      results: r.enums('GhosttyClipboardWriteResult', [
+        'SUCCESS',
+        'UNSUPPORTED',
+        'INVALID_DATA',
+      ] as const),
+    },
     paste: {
       size: r.size('GhosttyPaste'),
       ...r.struct('GhosttyPaste', {

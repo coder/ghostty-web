@@ -31,6 +31,7 @@ function fixture(overrides: Partial<TermioHost> = {}) {
     },
     bell: () => out.push('bell'),
     title: (title) => out.push(title),
+    clipboardWrite: (text) => out.push(text),
     report: (event) => out.push(event.type),
     focusReport: () => out.push('focus'),
     ...overrides,

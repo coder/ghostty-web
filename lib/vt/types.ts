@@ -18,7 +18,9 @@ export type NativeHostEvent =
   /** One BEL (0x07) executed by the parser; never an OSC/DCS terminator. */
   | { readonly type: 'bell' }
   /** OSC 0/2 set the title (also an unchanged or empty one); copied when it happened. */
-  | { readonly type: 'title'; readonly title: string };
+  | { readonly type: 'title'; readonly title: string }
+  /** Decoded text an application wrote to the standard clipboard (OSC 52 and equivalents). */
+  | { readonly type: 'clipboard-write'; readonly text: string };
 
 /**
  * One host pointer event for the native mouse encoder. The encoder decides

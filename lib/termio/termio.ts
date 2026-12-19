@@ -17,6 +17,7 @@ export interface TermioHost {
   data(data: string): void;
   bell(): void;
   title(title: string): void;
+  clipboardWrite(text: string): void;
   report(event: TerminalReport): void;
   focusReport(): void;
 }
@@ -79,6 +80,9 @@ export class Termio {
             break;
           case 'title':
             this.host.title(event.title);
+            break;
+          case 'clipboard-write':
+            this.host.clipboardWrite(event.text);
             break;
           case 'program-status':
           case 'progress':
