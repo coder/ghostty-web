@@ -86,6 +86,8 @@ export interface ITerminalCore {
   rows: number;
   element?: HTMLElement;
   textarea?: HTMLTextAreaElement;
+  /** Fires when a font remeasurement changes the cell size (see Terminal.remeasureFont). */
+  onFontMetricsChange?: IEvent<void>;
 }
 
 /**

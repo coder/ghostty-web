@@ -13,7 +13,7 @@
  * ```
  */
 
-import type { ITerminalAddon, ITerminalCore } from '../interfaces';
+import type { IDisposable, ITerminalAddon, ITerminalCore } from '../interfaces';
 
 // ============================================================================
 // Constants
@@ -44,18 +44,24 @@ export class FitAddon implements ITerminalAddon {
   private _lastCols?: number;
   private _lastRows?: number;
   private _isResizing: boolean = false;
+  private _fontMetricsListener?: IDisposable;
 
   /**
    * Activate the addon (called by Terminal.loadAddon)
    */
   public activate(terminal: ITerminalCore): void {
+    this._fontMetricsListener?.dispose();
     this._terminal = terminal;
+    this._fontMetricsListener = terminal.onFontMetricsChange?.(this._handleFontMetricsChange);
   }
 
   /**
    * Dispose the addon and clean up resources
    */
   public dispose(): void {
+    this._fontMetricsListener?.dispose();
+    this._fontMetricsListener = undefined;
+
     // Disconnect ResizeObserver
     if (this._resizeObserver) {
       this._resizeObserver.disconnect();
@@ -86,7 +92,22 @@ export class FitAddon implements ITerminalAddon {
     if (this._isResizing) {
       return;
     }
+    this._fit();
+  }
 
+  // A late font load changes the cell size, not the container, so no resize
+  // event will refit. Refit only while the terminal still has the size this
+  // addon last gave it: a terminal sized by hand (or never fitted) keeps its
+  // grid. This is not resize feedback, so a fit that just ran must not drop it.
+  private _handleFontMetricsChange = (): void => {
+    const terminal = this._terminal;
+    if (!terminal || terminal.cols !== this._lastCols || terminal.rows !== this._lastRows) {
+      return;
+    }
+    this._fit();
+  };
+
+  private _fit(): void {
     const dims = this.proposeDimensions();
     if (!dims || !this._terminal) {
       return;
@@ -99,10 +120,13 @@ export class FitAddon implements ITerminalAddon {
 
     // Check if dimensions actually changed (prevent feedback loops)
     // Compare against BOTH proposed dimensions AND current terminal dimensions
-    if (
-      (dims.cols === this._lastCols && dims.rows === this._lastRows) ||
-      (dims.cols === currentCols && dims.rows === currentRows)
-    ) {
+    if (dims.cols === currentCols && dims.rows === currentRows) {
+      // Already fitted; remember it so a later font load can refit.
+      this._lastCols = dims.cols;
+      this._lastRows = dims.rows;
+      return;
+    }
+    if (dims.cols === this._lastCols && dims.rows === this._lastRows) {
       return;
     }
 

@@ -7,6 +7,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import type { Terminal } from '../terminal';
+import { createIsolatedTerminal, measureGlyphsAs } from '../test-helpers';
 import { FitAddon } from './fit';
 
 // ============================================================================
@@ -196,5 +198,60 @@ describe('Dimension Calculation', () => {
 
     // Expected: (720 - 15 scrollbar) / 8 = 88 cols, 384 / 16 = 24 rows
     expect(dims).toEqual({ cols: 88, rows: 24 });
+  });
+});
+
+// ==========================================================================
+// Late font loads
+// ==========================================================================
+
+describe('refit after a font remeasurement', () => {
+  const opened: Terminal[] = [];
+  let restoreGlyphs: (() => void) | undefined;
+  afterEach(() => {
+    restoreGlyphs?.();
+    restoreGlyphs = undefined;
+    for (const term of opened.splice(0)) term.dispose();
+  });
+
+  // The default mock measures 8x17 px cells; the new face measures 10x22.
+  async function fitted(width: number, height: number) {
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
+    opened.push(term);
+    const container = document.createElement('div');
+    Object.defineProperty(container, 'clientWidth', { value: width, configurable: true });
+    Object.defineProperty(container, 'clientHeight', { value: height, configurable: true });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(container);
+    fit.fit();
+    return term;
+  }
+
+  test.each([
+    ['fit resized the terminal', 815, 510, [100, 30], [80, 23]],
+    ['fit found the terminal already fitted', 655, 408, [80, 24], [64, 18]],
+  ])('refits when %s', async (_, width, height, before, after) => {
+    const term = await fitted(width, height);
+    expect([term.cols, term.rows]).toEqual(before);
+    const sizes: number[][] = [];
+    term.onResize(({ cols, rows }) => sizes.push([cols, rows]));
+
+    restoreGlyphs = measureGlyphsAs(10, 16, 4);
+    term.remeasureFont();
+
+    expect(sizes).toEqual([after]);
+  });
+
+  test('keeps a grid sized by hand after the last fit', async () => {
+    const term = await fitted(815, 510);
+    term.resize(40, 10);
+    const sizes: number[][] = [];
+    term.onResize(({ cols, rows }) => sizes.push([cols, rows]));
+
+    restoreGlyphs = measureGlyphsAs(10, 16, 4);
+    term.remeasureFont();
+
+    expect({ sizes, cols: term.cols, rows: term.rows }).toEqual({ sizes: [], cols: 40, rows: 10 });
   });
 });
