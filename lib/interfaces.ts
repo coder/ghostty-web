@@ -33,6 +33,15 @@ export interface ITerminalOptions {
   disableStdin?: boolean; // Disable keyboard input (default: false)
   /** Opt in to ConPTY key records when DEC mode 9001 is set. Kitty takes precedence. Default: false. */
   win32InputMode?: boolean;
+  /**
+   * Opens links that the built-in providers (plain text URLs and OSC 8
+   * hyperlinks) activate on Ctrl/Cmd+click, instead of the default
+   * window.open(url, '_blank', 'noopener,noreferrer'). Called only for URLs the
+   * default would open: OSC 8 URIs must pass the built-in protocol allowlist and
+   * arrive normalised. Links from registerLinkProvider() keep their own
+   * activate(). Read on each activation, so it can be changed at runtime.
+   */
+  onLinkActivate?: (url: string, event: MouseEvent) => void;
 
   // Scrolling options
   /** @deprecated Logical scrolling now follows Ghostty immediately. Retained for source compatibility; no easing is applied. */

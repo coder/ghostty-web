@@ -10,6 +10,7 @@
  * so we just need to scan for contiguous regions with the same ID.
  */
 
+import type { ITerminalOptions } from '../interfaces';
 import type { IBufferRange, ILink, ILinkProvider } from '../types';
 
 /**
@@ -21,12 +22,13 @@ import type { IBufferRange, ILink, ILinkProvider } from '../types';
  * https://, http://, mailto:, ftp://, ssh://, git://, tel:, magnet:, gemini://,
  * gopher://, news:), written in that exact form. Keep this list in sync with
  * URL_REGEX in ./url-regex-provider.ts; it is deliberately not configurable.
- * Everything else fails closed and is never passed to window.open, including
- * javascript:, data:, vbscript:, file:, blob:, relative and protocol-relative
- * references, unknown or custom schemes, unparsable URLs, and URIs containing
- * whitespace or control characters (which URL parsing would silently strip,
- * e.g. "java\tscript:" or a leading "\x01"). Custom providers registered with
- * registerLinkProvider() keep their own activation logic.
+ * Everything else fails closed and is never passed to window.open or the
+ * onLinkActivate option, including javascript:, data:, vbscript:, file:, blob:,
+ * relative and protocol-relative references, unknown or custom schemes,
+ * unparsable URLs, and URIs containing whitespace or control characters (which
+ * URL parsing would silently strip, e.g. "java\tscript:" or a leading "\x01").
+ * Custom providers registered with registerLinkProvider() keep their own
+ * activation logic.
  */
 const ALLOWED_URI_PREFIXES = [
   'https://',
@@ -158,9 +160,10 @@ export class OSC8LinkProvider implements ILinkProvider {
           range,
           activate: (event) => {
             // Open link if Ctrl/Cmd is pressed
-            if (openable !== null && (event.ctrlKey || event.metaKey)) {
-              window.open(openable, '_blank', 'noopener,noreferrer');
-            }
+            if (openable === null || (!event.ctrlKey && !event.metaKey)) return;
+            const onLinkActivate = this.terminal.options?.onLinkActivate;
+            if (onLinkActivate) onLinkActivate(openable, event);
+            else window.open(openable, '_blank', 'noopener,noreferrer');
           },
         });
       }
@@ -310,4 +313,5 @@ export interface ITerminalForOSC8Provider {
     getScrollbackHyperlinkUri(offset: number, col: number): string | null;
     getScrollbackLength(): number;
   };
+  options?: Pick<ITerminalOptions, 'onLinkActivate'>;
 }
