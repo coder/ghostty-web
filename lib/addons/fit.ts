@@ -88,26 +88,13 @@ export class FitAddon implements ITerminalAddon {
    * Does nothing if dimensions cannot be calculated or haven't changed.
    */
   public fit(): void {
-    // Prevent re-entrant calls during resize
+    // Only a fit started synchronously from inside this resize (an onResize
+    // listener) is dropped. Later calls always measure again, so the last of a
+    // burst of fits wins.
     if (this._isResizing) {
       return;
     }
-    this._fit();
-  }
 
-  // A late font load changes the cell size, not the container, so no resize
-  // event will refit. Refit only while the terminal still has the size this
-  // addon last gave it: a terminal sized by hand (or never fitted) keeps its
-  // grid. This is not resize feedback, so a fit that just ran must not drop it.
-  private _handleFontMetricsChange = (): void => {
-    const terminal = this._terminal;
-    if (!terminal || terminal.cols !== this._lastCols || terminal.rows !== this._lastRows) {
-      return;
-    }
-    this._fit();
-  };
-
-  private _fit(): void {
     const dims = this.proposeDimensions();
     if (!dims || !this._terminal) {
       return;
@@ -115,40 +102,37 @@ export class FitAddon implements ITerminalAddon {
 
     // Access terminal to check current dimensions
     const terminal = this._terminal as any;
-    const currentCols = terminal.cols;
-    const currentRows = terminal.rows;
 
-    // Check if dimensions actually changed (prevent feedback loops)
-    // Compare against BOTH proposed dimensions AND current terminal dimensions
-    if (dims.cols === currentCols && dims.rows === currentRows) {
-      // Already fitted; remember it so a later font load can refit.
-      this._lastCols = dims.cols;
-      this._lastRows = dims.rows;
-      return;
-    }
-    if (dims.cols === this._lastCols && dims.rows === this._lastRows) {
-      return;
-    }
-
-    // Store dimensions before resize
+    // Remember the fitted size, even when it is already current, so a later
+    // font load can tell whether this addon still owns the grid.
     this._lastCols = dims.cols;
     this._lastRows = dims.rows;
+    if (dims.cols === terminal.cols && dims.rows === terminal.rows) {
+      return;
+    }
 
-    // Set flag to prevent re-entrant calls
     this._isResizing = true;
-
     try {
       // Resize terminal
       if (terminal.resize && typeof terminal.resize === 'function') {
         terminal.resize(dims.cols, dims.rows);
       }
     } finally {
-      // Clear flag after a short delay to allow DOM to settle
-      setTimeout(() => {
-        this._isResizing = false;
-      }, 50);
+      this._isResizing = false;
     }
   }
+
+  // A late font load changes the cell size, not the container, so no resize
+  // event will refit. Refit only while the terminal still has the size this
+  // addon last gave it: a terminal sized by hand (or never fitted) keeps its
+  // grid.
+  private _handleFontMetricsChange = (): void => {
+    const terminal = this._terminal;
+    if (!terminal || terminal.cols !== this._lastCols || terminal.rows !== this._lastRows) {
+      return;
+    }
+    this.fit();
+  };
 
   /**
    * Propose dimensions to fit the terminal to its container
