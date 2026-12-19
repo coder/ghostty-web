@@ -189,7 +189,9 @@ const api: HarnessApi = {
       fontSize: options.fontSize ?? lock.sizePx,
       cursorBlink: options.cursorBlink ?? false,
       cursorStyle: options.cursorStyle ?? 'block',
-      theme: (options.theme ?? {}) as ITheme,
+      ...(options.snapshotFrom === undefined
+        ? { theme: (options.theme ?? {}) as ITheme }
+        : { snapshot: get(options.snapshotFrom).term.snapshot() }),
       ...(options.scrollback === undefined ? {} : { scrollback: options.scrollback }),
     });
     term.open(host);

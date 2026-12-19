@@ -494,6 +494,7 @@ function sameCell(a: GhosttyCell, b: GhosttyCell): boolean {
     a.bg_b === b.bg_b &&
     a.fg_default === b.fg_default &&
     a.bg_default === b.bg_default &&
+    a.bg_use_theme === b.bg_use_theme &&
     a.hyperlink_id === b.hyperlink_id &&
     a.grapheme_len === b.grapheme_len
   );
@@ -514,6 +515,7 @@ function blankCell(): GhosttyCell {
     grapheme_len: 0,
     fg_default: true,
     bg_default: true,
+    bg_use_theme: false,
   };
 }
 
@@ -569,7 +571,7 @@ export class NativeTerminal {
   private dirty: DirtyState = DirtyState.FULL;
   private rowDirty = new Uint8Array(0);
   private readonly palette = new Uint8Array(768);
-  private background = DEFAULT_BACKGROUND;
+  private background: number | null = DEFAULT_BACKGROUND;
   private foreground = DEFAULT_FOREGROUND;
   private cursorColor: number | null = null;
   /** Viewport-relative cursor of the pool (the render view's cursor). */
@@ -962,7 +964,7 @@ export class NativeTerminal {
   getColors(): RenderStateColors {
     this.ensureFresh();
     return {
-      background: rgbOf(this.background),
+      background: rgbOf(this.background ?? DEFAULT_BACKGROUND),
       foreground: rgbOf(this.foreground),
       cursor: this.cursorColor === null ? null : rgbOf(this.cursorColor),
     };
@@ -2226,8 +2228,8 @@ export class NativeTerminal {
    * Default colors and the 256-color palette, from the colour fields of
    * `config` (the rest is ignored). Used at construction and for runtime
    * theme changes, so both follow one policy: presence bits when given, else
-   * the documented 0 = default; an absent foreground/background uses
-   * DEFAULT_FOREGROUND/DEFAULT_BACKGROUND, an absent cursor color is unset,
+   * the documented 0 = default. The browser can explicitly leave the native
+   * background unset for CSS alpha. An absent cursor color is unset,
    * and palette entries not configured come from the built-in palette.
    * Upstream keeps the program's OSC 4/10/11/12 overrides; existing cells
    * keep their explicit RGB styles, while palette and default-colored cells
@@ -2253,9 +2255,11 @@ export class NativeTerminal {
       'COLOR_FOREGROUND',
       present(presence?.foreground, config?.fgColor) ? (config?.fgColor ?? 0) : DEFAULT_FOREGROUND
     );
+    // CSS alpha can't be represented in RGB. Leave the native default unset
+    // so even a black OSC 11 override is distinguishable from the canvas theme.
     setRgb(
       'COLOR_BACKGROUND',
-      present(presence?.background, config?.bgColor) ? (config?.bgColor ?? 0) : DEFAULT_BACKGROUND
+      presence?.background === false ? null : (config?.bgColor ?? DEFAULT_BACKGROUND)
     );
     setRgb(
       'COLOR_CURSOR',
@@ -2382,22 +2386,38 @@ export class NativeTerminal {
 
     abi.check(ex.ghostty_render_state_get(rs, L.renderData.DIRTY, s.out) as number, 'DIRTY');
     const nativeDirty = abi.view().getInt32(s.out, true);
+    // Reads can refresh the pool several times before a paint. Only markClean()
+    // acknowledges a pending full repaint, including one caused by OSC colors.
     if (nativeDirty === L.dirty.FULL) this.dirty = DirtyState.FULL;
-    else if (nativeDirty === L.dirty.PARTIAL) this.dirty = DirtyState.PARTIAL;
-    else if (nativeDirty === L.dirty.FALSE) this.dirty = DirtyState.NONE;
-    else throw new Error(`libghostty-vt: unknown render dirty state ${nativeDirty}`);
+    else if (nativeDirty === L.dirty.PARTIAL) this.dirty = Math.max(this.dirty, DirtyState.PARTIAL);
+    else if (nativeDirty !== L.dirty.FALSE)
+      throw new Error(`libghostty-vt: unknown render dirty state ${nativeDirty}`);
 
     // Colors (sized struct): defaults, cursor color and the 256-color palette.
     const C = L.colors;
     abi.view().setUint32(s.colors, C.size, true);
     abi.check(ex.ghostty_render_state_get(rs, L.renderData.COLORS, s.colors) as number, 'COLORS');
+    let background: number | null = this.readRgb(s.colors + C.background);
+    let foreground = this.readRgb(s.colors + C.foreground);
+    // When either color is unset, vt 1.1's RenderState leaves BOTH RGB values
+    // unchanged. Ask the terminal for the effective colors in that case.
+    const result = ex.ghostty_terminal_get(this.handle, L.terminalData.COLOR_BACKGROUND, s.out);
+    if (result === L.result.NO_VALUE) {
+      this.getData('COLOR_FOREGROUND', s.out);
+      const fg = this.readRgb(s.out);
+      const reverse = this.getMode(5, false);
+      background = reverse ? fg : null;
+      foreground = reverse ? DEFAULT_BACKGROUND : fg;
+    } else {
+      abi.check(result, 'terminal_get COLOR_BACKGROUND');
+    }
     const bytes = abi.bytes();
-    const background = this.readRgb(s.colors + C.background);
-    const foreground = this.readRgb(s.colors + C.foreground);
     const palette = bytes.subarray(s.colors + C.palette, s.colors + C.palette + 768);
     let colorsChanged = background !== this.background || foreground !== this.foreground;
     for (let i = 0; i < 768 && !colorsChanged; i++) colorsChanged = palette[i] !== this.palette[i];
     if (colorsChanged) {
+      // OSC 10/11 and their resets can change every row without dirtying cells.
+      this.dirty = DirtyState.FULL;
       this.background = background;
       this.foreground = foreground;
       this.palette.set(palette);
@@ -2456,7 +2476,7 @@ export class NativeTerminal {
     activeCursor.style = style;
 
     // Rows: decode only what the render state reports dirty.
-    const all = this.decodeAll || colorsChanged || this.dirty === DirtyState.FULL;
+    const all = this.decodeAll || colorsChanged || nativeDirty === L.dirty.FULL;
     abi.check(
       ex.ghostty_render_state_get(rs, L.renderData.ROW_ITERATOR, s.iterRef) as number,
       'ROW_ITERATOR'
@@ -2735,7 +2755,7 @@ export class NativeTerminal {
     const fgDefault = style.fg < 0;
     const bgDefault = bg < 0;
     const fg = fgDefault ? this.foreground : style.fg;
-    if (bgDefault) bg = this.background;
+    if (bgDefault) bg = this.background ?? DEFAULT_BACKGROUND;
     const wide = bitsOf(lo, hi, C.wide);
     cell.codepoint = codepoint;
     cell.fg_r = (fg >> 16) & 0xff;
@@ -2750,6 +2770,7 @@ export class NativeTerminal {
     cell.grapheme_len = graphemeLen;
     cell.fg_default = fgDefault;
     cell.bg_default = bgDefault;
+    cell.bg_use_theme = bgDefault && this.background === null;
   }
 
   /** Query a GhosttyStyle into scratch and resolve its colors and flags. */

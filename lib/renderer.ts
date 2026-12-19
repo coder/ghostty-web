@@ -849,30 +849,16 @@ export class CanvasRenderer {
       return; // Selection background replaces cell background
     }
 
-    // Extract background color and handle inverse
-    let bg_r = cell.bg_r,
-      bg_g = cell.bg_g,
-      bg_b = cell.bg_b;
-
-    if (cell.flags & CellFlags.INVERSE) {
-      // When inverted, background becomes foreground
-      bg_r = cell.fg_r;
-      bg_g = cell.fg_g;
-      bg_b = cell.fg_b;
-    }
-
-    // The native API distinguishes an explicit black cell from a default.
-    // Cells without this metadata (generic renderables) keep the historical
-    // black-means-default sentinel. Inverse foreground is always a real
-    // background color when the metadata is present.
-    const black = bg_r === 0 && bg_g === 0 && bg_b === 0;
     const inverse = (cell.flags & CellFlags.INVERSE) !== 0;
-    const isDefaultBg =
-      cell.bg_default === undefined ? black : !inverse && cell.bg_default && black;
-    if (!isDefaultBg) {
-      this.ctx.fillStyle = this.rgbToCSS(bg_r, bg_g, bg_b);
-      this.ctx.fillRect(left, top, width, bottom - top);
-    }
+    const r = inverse ? cell.fg_r : cell.bg_r;
+    const g = inverse ? cell.fg_g : cell.bg_g;
+    const b = inverse ? cell.fg_b : cell.bg_b;
+    // Only legacy renderables use black as a sentinel. A native default
+    // can itself be black (OSC 11 or a restored snapshot).
+    if (cell.bg_default === undefined && r === 0 && g === 0 && b === 0) return;
+    if (!inverse && cell.bg_use_theme) return;
+    this.ctx.fillStyle = this.rgbToCSS(r, g, b);
+    this.ctx.fillRect(left, top, width, bottom - top);
   }
 
   /**
