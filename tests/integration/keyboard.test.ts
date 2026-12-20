@@ -202,6 +202,20 @@ describe('keyboard: browser and host ownership', () => {
     }
   });
 
+  test('with stdin disabled, Tab and Shift+Tab keep their default so focus can leave', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      const tabs = [
+        { key: 'Tab', code: 'Tab' },
+        { key: 'Tab', code: 'Tab', shiftKey: true },
+      ];
+      term.options.disableStdin = true;
+      for (const init of tabs) expect(key(container, init).defaultPrevented).toBe(false);
+      expect(data).toEqual([]);
+      term.options.disableStdin = false;
+      for (const init of tabs) expect(key(container, init).defaultPrevented).toBe(true);
+      expect(data).toEqual(['\t', '\x1b[Z']);
+    }));
+
   test('lone modifier keys stay browser-owned outside report-all mode', () =>
     withTerminal({}, ({ container, data }) => {
       for (const init of [

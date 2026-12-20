@@ -42,6 +42,11 @@ export interface ITerminalOptions {
    * activate(). Read on each activation, so it can be changed at runtime.
    */
   onLinkActivate?: (url: string, event: MouseEvent) => void;
+  /**
+   * Focus the terminal when open() runs. Set false to leave focus where it is;
+   * focus() and pointer input still focus the terminal. Default: true.
+   */
+  autoFocus?: boolean;
 
   // Scrolling options
   /** @deprecated Logical scrolling now follows Ghostty immediately. Retained for source compatibility; no easing is applied. */

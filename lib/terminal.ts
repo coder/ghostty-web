@@ -233,6 +233,7 @@ export class Terminal implements ITerminalCore {
       disableStdin: options.disableStdin ?? false,
       win32InputMode: options.win32InputMode ?? false,
       onLinkActivate: options.onLinkActivate,
+      autoFocus: options.autoFocus ?? true,
       smoothScrollDuration: options.smoothScrollDuration ?? 0, // Deprecated: native-parity scrolling is immediate
     };
 
@@ -594,7 +595,9 @@ export class Terminal implements ITerminalCore {
       this.textarea.setAttribute('autocorrect', 'off');
       this.textarea.setAttribute('autocapitalize', 'off');
       this.textarea.setAttribute('spellcheck', 'false');
-      this.textarea.setAttribute('tabindex', '0'); // Allow focus for mobile keyboard
+      // Focusable for the mobile keyboard, but not a second tab stop: the
+      // parent is the terminal's only place in the tab order.
+      this.textarea.setAttribute('tabindex', '-1');
       this.textarea.setAttribute('aria-label', 'Terminal input');
       // Use clip-path to completely hide the textarea and its caret
       this.textarea.style.position = 'absolute';
@@ -766,7 +769,7 @@ export class Terminal implements ITerminalCore {
       // Focus belongs to the whole terminal, not its internal textarea alone.
       this.browserSurface.observeFocus(parent, (focused) => this.surface?.focusCallback(focused));
       // Focus input (auto-focus so user can start typing immediately)
-      this.focus();
+      if (this.options.autoFocus) this.focus();
     } catch (error) {
       // Clean up on error
       this.isOpen = false;
