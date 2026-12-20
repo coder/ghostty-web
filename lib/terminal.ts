@@ -67,7 +67,8 @@ export class Terminal implements ITerminalCore {
   };
 
   // Options (public for xterm.js compatibility)
-  public readonly options!: Required<Omit<ITerminalOptions, 'snapshot'>>;
+  public readonly options!: Required<Omit<ITerminalOptions, 'snapshot' | 'onLinkActivate'>> &
+    Pick<ITerminalOptions, 'onLinkActivate'>;
   // Preserve explicit overrides separately from defaults until open().
   private snapshotOptions?: ITerminalOptions;
 
@@ -231,6 +232,7 @@ export class Terminal implements ITerminalCore {
       convertEol: options.convertEol ?? false,
       disableStdin: options.disableStdin ?? false,
       win32InputMode: options.win32InputMode ?? false,
+      onLinkActivate: options.onLinkActivate,
       smoothScrollDuration: options.smoothScrollDuration ?? 0, // Deprecated: native-parity scrolling is immediate
     };
 
@@ -276,7 +278,8 @@ export class Terminal implements ITerminalCore {
     switch (key) {
       case 'disableStdin':
       case 'win32InputMode':
-        // Input handler checks these options dynamically
+      case 'onLinkActivate':
+        // Input handler and link providers check these options dynamically
         // No action needed
         break;
 
