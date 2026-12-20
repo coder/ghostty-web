@@ -56,6 +56,8 @@ export interface ThemeSpec {
 }
 
 export interface CreateOptions {
+  /** Restore this terminal's snapshot without overriding its saved colors. */
+  snapshotFrom?: number;
   cols: number;
   rows: number;
   theme?: ThemeSpec;

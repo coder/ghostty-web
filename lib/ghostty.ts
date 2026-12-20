@@ -571,6 +571,12 @@ export class GhosttyTerminal {
     this.impl.setProgramStatusEnabled(enabled);
   }
 
+  /** @internal Receive application clipboard writes only while a host listener is present. */
+  setClipboardWriteEnabled(enabled: boolean): void {
+    this.assertLive();
+    this.impl.setClipboardWriteEnabled(enabled);
+  }
+
   /**
    * @internal Remove and return all pending replies and host effects in
    * the order the parser produced them. Reply chunks are what `readResponse()`

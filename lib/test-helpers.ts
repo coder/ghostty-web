@@ -35,3 +35,30 @@ export async function createIsolatedTerminal(
   const ghostty = await Ghostty.load();
   return new Terminal({ ...options, ghostty });
 }
+
+/**
+ * Make canvas contexts created from now on measure every glyph with the given
+ * advance and ink box, as a newly loaded web font would. Returns a restore
+ * function.
+ */
+export function measureGlyphsAs(width: number, ascent: number, descent: number): () => void {
+  const original = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (
+    this: HTMLCanvasElement,
+    ...args: Parameters<HTMLCanvasElement['getContext']>
+  ) {
+    const ctx = original.apply(this, args) as CanvasRenderingContext2D | null;
+    if (ctx && args[0] === '2d') {
+      ctx.measureText = (text: string) =>
+        ({
+          width: text.length * width,
+          actualBoundingBoxAscent: ascent,
+          actualBoundingBoxDescent: descent,
+        }) as TextMetrics;
+    }
+    return ctx;
+  } as typeof original;
+  return () => {
+    HTMLCanvasElement.prototype.getContext = original;
+  };
+}

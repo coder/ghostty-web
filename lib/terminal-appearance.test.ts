@@ -4,11 +4,12 @@
  * test intended to set, and runtime changes are compared with a terminal
  * constructed directly with the same options.
  */
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Ghostty } from './ghostty';
 import type { ITheme } from './interfaces';
 import { type CanvasRenderer, DEFAULT_THEME } from './renderer';
 import { Terminal } from './terminal';
+import { measureGlyphsAs } from './test-helpers';
 import type { GhosttyCell } from './types';
 
 const THEME_A: ITheme = {
@@ -423,4 +424,75 @@ describe('runtime font change', () => {
         expect(replies).toEqual([`\x1b[6;${height};${width}t`]);
       }));
   }
+});
+
+describe('late web font load', () => {
+  // happy-dom has no FontFaceSet; an EventTarget stands in for document.fonts.
+  let fonts: EventTarget;
+  let restoreGlyphs: (() => void) | undefined;
+  beforeEach(() => {
+    fonts = new EventTarget();
+    Object.defineProperty(document, 'fonts', { configurable: true, value: fonts });
+  });
+  afterEach(() => {
+    restoreGlyphs?.();
+    restoreGlyphs = undefined;
+    Reflect.deleteProperty(document, 'fonts');
+  });
+
+  test('a face with a new cell size resizes the canvas and reported cell size, keeping the grid', async () => {
+    const term = await terminal(THEME_A);
+    const renderer = term.renderer as CanvasRenderer;
+    const canvas = renderer.getCanvas();
+    const before = renderer.getMetrics();
+    let changes = 0;
+    term.onFontMetricsChange(() => changes++);
+
+    restoreGlyphs = measureGlyphsAs(before.width + 2, 16, 4);
+    fonts.dispatchEvent(new Event('loadingdone'));
+
+    const { width, height } = renderer.getMetrics();
+    expect([width, height]).toEqual([before.width + 2, 22]);
+    expect({ changes, cols: term.cols, rows: term.rows }).toEqual({
+      changes: 1,
+      cols: 24,
+      rows: 4,
+    });
+    expect([canvas.style.width, canvas.style.height]).toEqual([
+      `${24 * width}px`,
+      `${4 * height}px`,
+    ]);
+    const replies: string[] = [];
+    term.onData((data) => replies.push(data));
+    term.write('\x1b[16t');
+    expect(replies).toEqual([`\x1b[6;${height};${width}t`]);
+  });
+
+  test('a face with the same cell size repaints the text and keeps the selection', async () => {
+    const term = await terminal(THEME_A);
+    const renderer = term.renderer as CanvasRenderer;
+    const ctx = (renderer as unknown as { ctx: CanvasRenderingContext2D }).ctx;
+    const drawn: string[] = [];
+    const fillText = ctx.fillText;
+    ctx.fillText = (text: string, x: number, y: number) => {
+      drawn.push(text);
+      fillText.call(ctx, text, x, y);
+    };
+    // Selected rows and the cursor row repaint every frame (with the band
+    // above); row 0 is far from both, so only a full repaint draws it.
+    term.write('font\r\n\r\n\r\nsel');
+    term.select(0, 3, 3);
+    renderer.render(term.wasmTerm!, false, term.getViewportY(), term, 0);
+    drawn.length = 0;
+    renderer.render(term.wasmTerm!, false, term.getViewportY(), term, 0);
+    expect(drawn.join('')).not.toContain('font'); // control: clean rows are not redrawn
+    drawn.length = 0;
+    let changes = 0;
+    term.onFontMetricsChange(() => changes++);
+
+    fonts.dispatchEvent(new Event('loadingdone'));
+
+    expect(drawn.join('')).toContain('font');
+    expect({ changes, selected: term.getSelection() }).toEqual({ changes: 0, selected: 'sel' });
+  });
 });

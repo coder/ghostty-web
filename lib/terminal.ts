@@ -67,7 +67,8 @@ export class Terminal implements ITerminalCore {
   };
 
   // Options (public for xterm.js compatibility)
-  public readonly options!: Required<Omit<ITerminalOptions, 'snapshot'>>;
+  public readonly options!: Required<Omit<ITerminalOptions, 'snapshot' | 'onLinkActivate'>> &
+    Pick<ITerminalOptions, 'onLinkActivate'>;
   // Preserve explicit overrides separately from defaults until open().
   private snapshotOptions?: ITerminalOptions;
 
@@ -103,12 +104,14 @@ export class Terminal implements ITerminalCore {
   private selectionChangeEmitter = new EventEmitter<void>();
   private keyEmitter = new EventEmitter<IKeyEvent>();
   private programStatusEmitter = new EventEmitter<ProgramStatus>();
+  private clipboardWriteEmitter = new EventEmitter<string>();
   private progressEmitter = new EventEmitter<ProgressReport>();
   private resizeRequestEmitter = new EventEmitter<WindowResizeRequest>();
   private titleChangeEmitter = new EventEmitter<string>();
   private scrollEmitter = new EventEmitter<number>();
   private renderEmitter = new EventEmitter<{ start: number; end: number }>();
   private cursorMoveEmitter = new EventEmitter<void>();
+  private fontMetricsChangeEmitter = new EventEmitter<void>();
   // Public event accessors (xterm.js compatibility)
   public readonly onData: IEvent<string> = this.dataEmitter.event;
   /**
@@ -137,16 +140,53 @@ export class Terminal implements ITerminalCore {
   };
   /** OSC 9;4 progress from the running application. */
   public readonly onProgress: IEvent<ProgressReport> = this.progressEmitter.event;
+  /**
+   * Decoded text the running application asked to place on the system
+   * clipboard with OSC 52 (`c`, an empty or a numbered selection; upstream
+   * Ghostty delivers iTerm2 OSC 1337 Copy and Kitty OSC 5522 text writes the
+   * same way). The text is untrusted output. Ghostty-web never touches the
+   * clipboard itself and accepts these writes only while subscribed.
+   * Clipboard queries, clears, the primary and selection clipboards, invalid
+   * base64 and invalid UTF-8 are ignored.
+   */
+  public readonly onClipboardWrite: IEvent<string> = (listener) => {
+    if (!this.clipboardWriteEmitter.hasListeners) this.wasmTerm?.setClipboardWriteEnabled(true);
+    const subscription = this.clipboardWriteEmitter.event(listener);
+    return {
+      dispose: () => {
+        subscription.dispose();
+        if (!this.clipboardWriteEmitter.hasListeners) {
+          this.wasmTerm?.setClipboardWriteEnabled(false);
+        }
+      },
+    };
+  };
   /** CSI 8;rows;cols t requests are advisory. Only the host decides whether to resize. */
   public readonly onResizeRequest: IEvent<WindowResizeRequest> = this.resizeRequestEmitter.event;
   public readonly onScroll: IEvent<number> = this.scrollEmitter.event;
+  /**
+   * Fires after the canvas repaints rows, with the inclusive range of viewport
+   * rows repainted. Frames that repaint no rows do not fire it: idle wakeups,
+   * and a synchronized-output (mode 2026) frame already on screen while the
+   * application holds it. Paints in one task are coalesced into one event,
+   * delivered in a microtask of that task: after the terminal finishes the
+   * write, frame or resize that painted, and before the browser presents it.
+   */
   public readonly onRender: IEvent<{ start: number; end: number }> = this.renderEmitter.event;
   public readonly onCursorMove: IEvent<void> = this.cursorMoveEmitter.event;
+  /**
+   * The cell size changed because `remeasureFont()` found new font metrics.
+   * `cols` and `rows` are unchanged; hosts that size the grid to a container
+   * refit here. FitAddon does this itself while its last fit is current.
+   */
+  public readonly onFontMetricsChange: IEvent<void> = this.fontMetricsChangeEmitter.event;
 
   // Lifecycle state
   private isOpen = false;
   private isDisposed = false;
   private awaitingEcho = false;
+  /** Rows painted since onRender was last delivered (see queueRenderEvent). */
+  private pendingRender?: { start: number; end: number };
 
   // Addons
   private addons: ITerminalAddon[] = [];
@@ -192,6 +232,7 @@ export class Terminal implements ITerminalCore {
       convertEol: options.convertEol ?? false,
       disableStdin: options.disableStdin ?? false,
       win32InputMode: options.win32InputMode ?? false,
+      onLinkActivate: options.onLinkActivate,
       autoFocus: options.autoFocus ?? true,
       smoothScrollDuration: options.smoothScrollDuration ?? 0, // Deprecated: native-parity scrolling is immediate
     };
@@ -238,7 +279,8 @@ export class Terminal implements ITerminalCore {
     switch (key) {
       case 'disableStdin':
       case 'win32InputMode':
-        // Input handler checks these options dynamically
+      case 'onLinkActivate':
+        // Input handler and link providers check these options dynamically
         // No action needed
         break;
 
@@ -496,6 +538,7 @@ export class Terminal implements ITerminalCore {
       // Bells and titles come from the parser (host events), in output order.
       this.wasmTerm.enableHostEvents();
       if (this.programStatusEmitter.hasListeners) this.wasmTerm.setProgramStatusEnabled(true);
+      if (this.clipboardWriteEmitter.hasListeners) this.wasmTerm.setClipboardWriteEnabled(true);
       // Synchronized output (2026): the renderer presents the frame each hold
       // began with (see GhosttyTerminal.getPresentation); buffer reads stay live.
       this.wasmTerm.enableRenderHold();
@@ -511,6 +554,7 @@ export class Terminal implements ITerminalCore {
             this.titleChangeEmitter.fire(title, () => !this.isDisposed);
           }
         },
+        clipboardWrite: (text) => this.clipboardWriteEmitter.fire(text, () => !this.isDisposed),
         report: (report) => {
           const live = () => !this.isDisposed;
           switch (report.type) {
@@ -707,6 +751,10 @@ export class Terminal implements ITerminalCore {
       });
 
       this.browserSurface.observePixelRatio(this.canvas, requestRender);
+      // Web fonts load asynchronously: until then the canvas measures and
+      // draws a fallback face.
+      const fonts = parent.ownerDocument.fonts;
+      if (fonts) this.browserSurface.listen(fonts, 'loadingdone', () => this.remeasureFont());
       this.browserSurface.observeVisibility(this.canvas, (visible) => {
         this.visible = visible;
         if (visible) {
@@ -737,6 +785,28 @@ export class Terminal implements ITerminalCore {
   snapshot(): Uint8Array {
     this.assertOpen();
     return this.wasmTerm!.snapshot();
+  }
+
+  /**
+   * Measure the font again and repaint every row, keeping `cols` and `rows`.
+   * The terminal calls this when `document.fonts` finishes loading faces; call
+   * it when a font becomes usable without that event (for example a FontFace
+   * that was loaded before being added to `document.fonts`). When the cell size
+   * changes, the canvas and the reported cell pixel size follow and
+   * `onFontMetricsChange` fires. Does nothing before `open()` or after `dispose()`.
+   */
+  remeasureFont(): void {
+    if (!this.isOpen || !this.renderer) return;
+    const before = this.renderer.getMetrics();
+    this.renderer.remeasureFont();
+    const after = this.renderer.getMetrics();
+    if (after.width === before.width && after.height === before.height) {
+      // Same cell size: only the glyphs (or baseline) changed.
+      this.render(true);
+      return;
+    }
+    this.handleFontChange();
+    this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
   }
 
   /**
@@ -1289,11 +1359,13 @@ export class Terminal implements ITerminalCore {
     this.keyEmitter.dispose();
     this.titleChangeEmitter.dispose();
     this.programStatusEmitter.dispose();
+    this.clipboardWriteEmitter.dispose();
     this.progressEmitter.dispose();
     this.resizeRequestEmitter.dispose();
     this.scrollEmitter.dispose();
     this.renderEmitter.dispose();
     this.cursorMoveEmitter.dispose();
+    this.fontMetricsChangeEmitter.dispose();
 
     if (addonErrors.length === 1) throw addonErrors[0];
     if (addonErrors.length > 1) {
@@ -1359,7 +1431,7 @@ export class Terminal implements ITerminalCore {
     const full = force || this.redrawAll;
     // If a paint fails partway through, the retry must also repair clean rows.
     this.redrawAll = true;
-    this.renderer.render(
+    const painted = this.renderer.render(
       this.wasmTerm,
       full,
       this.viewportY,
@@ -1368,6 +1440,7 @@ export class Terminal implements ITerminalCore {
       timestamp
     );
     this.redrawAll = false;
+    if (painted) this.queueRenderEvent(painted);
     this.rendererThread?.wakeupAt(
       Math.min(
         this.renderer.nextCursorBlink,
@@ -1375,6 +1448,31 @@ export class Terminal implements ITerminalCore {
         this.scrollbar?.nextFrame(timestamp) ?? Number.POSITIVE_INFINITY
       )
     );
+  }
+
+  /**
+   * Paints happen inside writes, frames, resizes and resets, so listeners run
+   * in a microtask instead: they may write, resize or dispose without
+   * reentering half-updated state, and a paint they cause is a new event.
+   */
+  private queueRenderEvent(rows: { start: number; end: number }): void {
+    if (!this.renderEmitter.hasListeners) return;
+    const pending = this.pendingRender;
+    if (pending) {
+      pending.start = Math.min(pending.start, rows.start);
+      pending.end = Math.max(pending.end, rows.end);
+      return;
+    }
+    this.pendingRender = { ...rows };
+    queueMicrotask(() => {
+      const event = this.pendingRender;
+      this.pendingRender = undefined;
+      if (!event || this.isDisposed) return;
+      // A resize between paint and delivery may have removed rows.
+      event.end = Math.min(event.end, this.rows - 1);
+      if (event.start > event.end) return;
+      this.renderEmitter.fire(event, () => !this.isDisposed);
+    });
   }
 
   private startRenderLoop(): void {

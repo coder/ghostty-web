@@ -149,6 +149,8 @@ export class CanvasRenderer {
   private lastCursorPosition: { x: number; y: number } = { x: 0, y: 0 };
   private lastCursorVisible = true;
   private lastCursorStyle: 'block' | 'bar' | 'underline' = 'block';
+  // Whether the last frame drew the cursor (visibility, viewport and blink phase).
+  private lastCursorShown = false;
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -340,7 +342,11 @@ export class CanvasRenderer {
   // ==========================================================================
 
   /**
-   * Render the terminal buffer to canvas
+   * Render the terminal buffer to canvas.
+   *
+   * @returns The inclusive range of viewport rows repainted, or undefined when
+   * the frame changed no rows. Redrawing an unmoved cursor over its own pixels
+   * does not count as a repaint.
    */
   public render(
     buffer: IRenderable,
@@ -349,7 +355,7 @@ export class CanvasRenderer {
     scrollbackProvider?: IScrollbackProvider,
     scrollbarOpacity: number = 1,
     timestamp: number = performance.now()
-  ): void {
+  ): { start: number; end: number } | undefined {
     // Synchronized output: draw the held frame (every read below, including
     // graphemes, cursor and dirty tracking, then comes from it).
     let heldHistory: number | undefined;
@@ -467,10 +473,13 @@ export class CanvasRenderer {
       cursor.x !== this.lastCursorPosition.x ||
       cursor.y !== this.lastCursorPosition.y ||
       cursorAppearanceChanged;
+    // The cursor is drawn over every frame (see renderCursor), so its row only
+    // needs repainting when it moves or is shown or hidden, e.g. by a blink.
+    const cursorShown = showCursor && this.cursorVisible;
     // Cursor rows are repainted in the row pass below rather than standalone,
     // so they get exactly the pixels of a full redraw (see renderLine).
     const cursorRows: number[] = [];
-    if (cursorMoved || this.cursorBlink) {
+    if (cursorMoved || cursorShown !== this.lastCursorShown) {
       cursorRows.push(cursor.y);
       if (cursorMoved && this.lastCursorPosition.y !== cursor.y) {
         // Also erase the cursor from its previous row
@@ -589,6 +598,7 @@ export class CanvasRenderer {
     };
 
     // Render each line
+    let painted: { start: number; end: number } | undefined;
     for (let y = 0; y < dims.rows; y++) {
       if (!repaint[y]) {
         continue;
@@ -596,6 +606,8 @@ export class CanvasRenderer {
       const line = this.frameLine(y);
       if (line) {
         this.renderLine(line, y, dims.cols);
+        if (painted) painted.end = y;
+        else painted = { start: y, end: y };
       }
     }
     this.frameLine = undefined;
@@ -606,7 +618,7 @@ export class CanvasRenderer {
     // Link underlines are drawn during cell rendering (see renderCell)
 
     // Render cursor (only if we're at the bottom, not scrolled)
-    if (showCursor && this.cursorVisible) {
+    if (cursorShown) {
       this.renderCursor(cursor.x, cursor.y, effectiveCursorStyle);
     }
 
@@ -619,11 +631,13 @@ export class CanvasRenderer {
     this.lastCursorPosition = { x: cursor.x, y: cursor.y };
     this.lastCursorVisible = cursor.visible;
     this.lastCursorStyle = effectiveCursorStyle;
+    this.lastCursorShown = cursorShown;
 
     // ALWAYS clear dirty flags after rendering, regardless of forceAll.
     // This is critical - if we don't clear after a full redraw, the dirty
     // state persists and the next frame might not detect new changes properly.
     buffer.clearDirty();
+    return painted;
   }
 
   /** Fetch a viewport row from scrollback or the visible screen. */
@@ -849,30 +863,16 @@ export class CanvasRenderer {
       return; // Selection background replaces cell background
     }
 
-    // Extract background color and handle inverse
-    let bg_r = cell.bg_r,
-      bg_g = cell.bg_g,
-      bg_b = cell.bg_b;
-
-    if (cell.flags & CellFlags.INVERSE) {
-      // When inverted, background becomes foreground
-      bg_r = cell.fg_r;
-      bg_g = cell.fg_g;
-      bg_b = cell.fg_b;
-    }
-
-    // The native API distinguishes an explicit black cell from a default.
-    // Cells without this metadata (generic renderables) keep the historical
-    // black-means-default sentinel. Inverse foreground is always a real
-    // background color when the metadata is present.
-    const black = bg_r === 0 && bg_g === 0 && bg_b === 0;
     const inverse = (cell.flags & CellFlags.INVERSE) !== 0;
-    const isDefaultBg =
-      cell.bg_default === undefined ? black : !inverse && cell.bg_default && black;
-    if (!isDefaultBg) {
-      this.ctx.fillStyle = this.rgbToCSS(bg_r, bg_g, bg_b);
-      this.ctx.fillRect(left, top, width, bottom - top);
-    }
+    const r = inverse ? cell.fg_r : cell.bg_r;
+    const g = inverse ? cell.fg_g : cell.bg_g;
+    const b = inverse ? cell.fg_b : cell.bg_b;
+    // Only legacy renderables use black as a sentinel. A native default
+    // can itself be black (OSC 11 or a restored snapshot).
+    if (cell.bg_default === undefined && r === 0 && g === 0 && b === 0) return;
+    if (!inverse && cell.bg_use_theme) return;
+    this.ctx.fillStyle = this.rgbToCSS(r, g, b);
+    this.ctx.fillRect(left, top, width, bottom - top);
   }
 
   /**

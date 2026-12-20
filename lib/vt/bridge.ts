@@ -95,6 +95,8 @@ const RESPONSE_CHUNK = 256;
 const MOUSE_PX_LIMIT = 2 ** 24;
 /** The only representation a paste offers: plain text, read on demand. */
 const TEXT_PLAIN = new TextEncoder().encode('text/plain');
+/** Clipboard text must be valid UTF-8; a leading BOM is content, not a marker. */
+const CLIPBOARD_TEXT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const MOUSE_ACTIONS = {
   press: 'PRESS',
@@ -172,6 +174,7 @@ export class NativeInstance {
   private bellIndex = 0;
   private titleChangedIndex = 0;
   private renderHoldIndex = 0;
+  private clipboardWriteIndex = 0;
   private readonly reports = new Map<TerminalReport['type'], number>();
   private callbackError: unknown = undefined;
   /** True while a vt_write or paste is running on any terminal of this instance. */
@@ -304,6 +307,21 @@ export class NativeInstance {
     return this.renderHoldIndex;
   }
 
+  /**
+   * @internal Shared CLIPBOARD_WRITE trampoline:
+   * `void (terminal, userdata, const GhosttyClipboardWrite *write)`. Upstream
+   * requires the reply before returning, so the request is answered and its
+   * text copied in here; the host listener runs later, after parsing.
+   */
+  clipboardWriteCallback(): number {
+    this.clipboardWriteIndex ||= this.eventCallback(
+      'clipboard write',
+      (terminal, write) => terminal.onClipboardWrite(write),
+      3
+    );
+    return this.clipboardWriteIndex;
+  }
+
   /** One function-table entry per report kind, shared by every terminal. */
   reportCallback(type: TerminalReport['type']): number {
     let index = this.reports.get(type);
@@ -374,6 +392,7 @@ class Scratch {
   readonly selection: number;
   readonly scrollViewport: number;
   readonly scrollbar: number;
+  readonly clipboardReply: number;
 
   constructor(abi: NativeAbi) {
     const L = abi.layout;
@@ -405,6 +424,7 @@ class Scratch {
       selection: take(L.selection.size),
       scrollViewport: take(L.scrollViewport.size),
       scrollbar: take(L.scrollbar.size),
+      clipboardReply: take(L.clipboardWrite.reply.size),
     };
     this.size = offset;
     this.base = abi.alloc(offset);
@@ -429,6 +449,7 @@ class Scratch {
     this.selection = this.base + rel.selection;
     this.scrollViewport = this.base + rel.scrollViewport;
     this.scrollbar = this.base + rel.scrollbar;
+    this.clipboardReply = this.base + rel.clipboardReply;
   }
 }
 
@@ -494,6 +515,7 @@ function sameCell(a: GhosttyCell, b: GhosttyCell): boolean {
     a.bg_b === b.bg_b &&
     a.fg_default === b.fg_default &&
     a.bg_default === b.bg_default &&
+    a.bg_use_theme === b.bg_use_theme &&
     a.hyperlink_id === b.hyperlink_id &&
     a.grapheme_len === b.grapheme_len
   );
@@ -514,6 +536,7 @@ function blankCell(): GhosttyCell {
     grapheme_len: 0,
     fg_default: true,
     bg_default: true,
+    bg_use_theme: false,
   };
 }
 
@@ -569,7 +592,7 @@ export class NativeTerminal {
   private dirty: DirtyState = DirtyState.FULL;
   private rowDirty = new Uint8Array(0);
   private readonly palette = new Uint8Array(768);
-  private background = DEFAULT_BACKGROUND;
+  private background: number | null = DEFAULT_BACKGROUND;
   private foreground = DEFAULT_FOREGROUND;
   private cursorColor: number | null = null;
   /** Viewport-relative cursor of the pool (the render view's cursor). */
@@ -962,7 +985,7 @@ export class NativeTerminal {
   getColors(): RenderStateColors {
     this.ensureFresh();
     return {
-      background: rgbOf(this.background),
+      background: rgbOf(this.background ?? DEFAULT_BACKGROUND),
       foreground: rgbOf(this.foreground),
       cursor: this.cursorColor === null ? null : rgbOf(this.cursorColor),
     };
@@ -2196,6 +2219,64 @@ export class NativeTerminal {
     this.set('PROGRAM_STATUS', enabled ? this.instance.reportCallback('program-status') : 0);
   }
 
+  /**
+   * Receive application clipboard writes as `clipboard-write` host events.
+   * Without it upstream drops OSC 52 writes. Clipboard reads are never
+   * installed, so OSC 52 queries stay unanswered.
+   */
+  setClipboardWriteEnabled(enabled: boolean): void {
+    this.set('CLIPBOARD_WRITE', enabled ? this.instance.clipboardWriteCallback() : 0);
+  }
+
+  /**
+   * @internal CLIPBOARD_WRITE effect. Upstream has already decoded the
+   * payload (OSC 52 base64, and OSC 1337 Copy / OSC 5522 writes, which it
+   * normalizes the same way) and drops malformed sequences itself. Only a
+   * `text/plain` write to the standard clipboard that is valid UTF-8 is
+   * queued; clears and other destinations or types are declined. The request
+   * is borrowed only until this returns, so the text is copied here.
+   */
+  onClipboardWrite(write: number): void {
+    const C = this.L.clipboardWrite;
+    const S = this.L.string;
+    const view = this.abi.view();
+    let text: string | undefined;
+    let result = C.results.UNSUPPORTED;
+    if (view.getInt32(write + C.request.location, true) === this.L.clipboardLocation.STANDARD) {
+      const contents = view.getUint32(write + C.request.contents, true);
+      const count = view.getUint32(write + C.request.contents_len, true);
+      for (let i = 0; i < count; i++) {
+        const at = contents + i * C.content.size;
+        const mime = this.abi.readStringAt(at + C.content.mime);
+        if (mime.split(';')[0].trim().toLowerCase() !== 'text/plain') continue;
+        const ptr = view.getUint32(at + C.content.data + S.ptr, true);
+        const len = view.getUint32(at + C.content.data + S.len, true);
+        try {
+          text = CLIPBOARD_TEXT.decode(this.abi.bytes().subarray(ptr, ptr + len));
+          result = C.results.SUCCESS;
+        } catch {
+          result = C.results.INVALID_DATA;
+        }
+        break;
+      }
+    }
+    if (text !== undefined) this.queueHostEvent({ type: 'clipboard-write', text });
+
+    const reply = this.scratch!.clipboardReply;
+    const out = this.abi.view();
+    this.abi.bytes().fill(0, reply, reply + C.reply.size);
+    out.setUint32(reply, C.reply.size, true); // sized struct: leading size_t (u32 on wasm32)
+    out.setInt32(reply + C.reply.result, result, true);
+    const replyIndex = out.getUint32(write + C.request.reply, true);
+    const replyFn = this.abi.exports.__indirect_function_table.get(replyIndex) as
+      | ((write: number, reply: number) => void)
+      | null;
+    if (typeof replyFn !== 'function') {
+      throw new Error(`libghostty-vt: clipboard write reply ${replyIndex} is not a function`);
+    }
+    replyFn(write, reply);
+  }
+
   queueHostEvent(event: NativeHostEvent): void {
     this.hostEvents.push(event);
     this.hostEventAt.push(this.replyBytesQueued);
@@ -2226,8 +2307,8 @@ export class NativeTerminal {
    * Default colors and the 256-color palette, from the colour fields of
    * `config` (the rest is ignored). Used at construction and for runtime
    * theme changes, so both follow one policy: presence bits when given, else
-   * the documented 0 = default; an absent foreground/background uses
-   * DEFAULT_FOREGROUND/DEFAULT_BACKGROUND, an absent cursor color is unset,
+   * the documented 0 = default. The browser can explicitly leave the native
+   * background unset for CSS alpha. An absent cursor color is unset,
    * and palette entries not configured come from the built-in palette.
    * Upstream keeps the program's OSC 4/10/11/12 overrides; existing cells
    * keep their explicit RGB styles, while palette and default-colored cells
@@ -2253,9 +2334,11 @@ export class NativeTerminal {
       'COLOR_FOREGROUND',
       present(presence?.foreground, config?.fgColor) ? (config?.fgColor ?? 0) : DEFAULT_FOREGROUND
     );
+    // CSS alpha can't be represented in RGB. Leave the native default unset
+    // so even a black OSC 11 override is distinguishable from the canvas theme.
     setRgb(
       'COLOR_BACKGROUND',
-      present(presence?.background, config?.bgColor) ? (config?.bgColor ?? 0) : DEFAULT_BACKGROUND
+      presence?.background === false ? null : (config?.bgColor ?? DEFAULT_BACKGROUND)
     );
     setRgb(
       'COLOR_CURSOR',
@@ -2382,22 +2465,38 @@ export class NativeTerminal {
 
     abi.check(ex.ghostty_render_state_get(rs, L.renderData.DIRTY, s.out) as number, 'DIRTY');
     const nativeDirty = abi.view().getInt32(s.out, true);
+    // Reads can refresh the pool several times before a paint. Only markClean()
+    // acknowledges a pending full repaint, including one caused by OSC colors.
     if (nativeDirty === L.dirty.FULL) this.dirty = DirtyState.FULL;
-    else if (nativeDirty === L.dirty.PARTIAL) this.dirty = DirtyState.PARTIAL;
-    else if (nativeDirty === L.dirty.FALSE) this.dirty = DirtyState.NONE;
-    else throw new Error(`libghostty-vt: unknown render dirty state ${nativeDirty}`);
+    else if (nativeDirty === L.dirty.PARTIAL) this.dirty = Math.max(this.dirty, DirtyState.PARTIAL);
+    else if (nativeDirty !== L.dirty.FALSE)
+      throw new Error(`libghostty-vt: unknown render dirty state ${nativeDirty}`);
 
     // Colors (sized struct): defaults, cursor color and the 256-color palette.
     const C = L.colors;
     abi.view().setUint32(s.colors, C.size, true);
     abi.check(ex.ghostty_render_state_get(rs, L.renderData.COLORS, s.colors) as number, 'COLORS');
+    let background: number | null = this.readRgb(s.colors + C.background);
+    let foreground = this.readRgb(s.colors + C.foreground);
+    // When either color is unset, vt 1.1's RenderState leaves BOTH RGB values
+    // unchanged. Ask the terminal for the effective colors in that case.
+    const result = ex.ghostty_terminal_get(this.handle, L.terminalData.COLOR_BACKGROUND, s.out);
+    if (result === L.result.NO_VALUE) {
+      this.getData('COLOR_FOREGROUND', s.out);
+      const fg = this.readRgb(s.out);
+      const reverse = this.getMode(5, false);
+      background = reverse ? fg : null;
+      foreground = reverse ? DEFAULT_BACKGROUND : fg;
+    } else {
+      abi.check(result, 'terminal_get COLOR_BACKGROUND');
+    }
     const bytes = abi.bytes();
-    const background = this.readRgb(s.colors + C.background);
-    const foreground = this.readRgb(s.colors + C.foreground);
     const palette = bytes.subarray(s.colors + C.palette, s.colors + C.palette + 768);
     let colorsChanged = background !== this.background || foreground !== this.foreground;
     for (let i = 0; i < 768 && !colorsChanged; i++) colorsChanged = palette[i] !== this.palette[i];
     if (colorsChanged) {
+      // OSC 10/11 and their resets can change every row without dirtying cells.
+      this.dirty = DirtyState.FULL;
       this.background = background;
       this.foreground = foreground;
       this.palette.set(palette);
@@ -2456,7 +2555,7 @@ export class NativeTerminal {
     activeCursor.style = style;
 
     // Rows: decode only what the render state reports dirty.
-    const all = this.decodeAll || colorsChanged || this.dirty === DirtyState.FULL;
+    const all = this.decodeAll || colorsChanged || nativeDirty === L.dirty.FULL;
     abi.check(
       ex.ghostty_render_state_get(rs, L.renderData.ROW_ITERATOR, s.iterRef) as number,
       'ROW_ITERATOR'
@@ -2735,7 +2834,7 @@ export class NativeTerminal {
     const fgDefault = style.fg < 0;
     const bgDefault = bg < 0;
     const fg = fgDefault ? this.foreground : style.fg;
-    if (bgDefault) bg = this.background;
+    if (bgDefault) bg = this.background ?? DEFAULT_BACKGROUND;
     const wide = bitsOf(lo, hi, C.wide);
     cell.codepoint = codepoint;
     cell.fg_r = (fg >> 16) & 0xff;
@@ -2750,6 +2849,7 @@ export class NativeTerminal {
     cell.grapheme_len = graphemeLen;
     cell.fg_default = fgDefault;
     cell.bg_default = bgDefault;
+    cell.bg_use_theme = bgDefault && this.background === null;
   }
 
   /** Query a GhosttyStyle into scratch and resolve its colors and flags. */

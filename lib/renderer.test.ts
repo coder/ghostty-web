@@ -569,7 +569,7 @@ interface Style {
 
 function makeCell(char: string, style: Style = {}): GhosttyCell {
   const fg = style.fg ?? [0xd0, 0xd0, 0xd0];
-  const bg = style.bg ?? [0, 0, 0];
+  const bg = style.bg ?? BACKGROUND;
   return {
     codepoint: char === ' ' ? 0 : char.codePointAt(0)!,
     fg_r: fg[0],
@@ -656,6 +656,21 @@ function incrementalVsFull(renderer: CanvasRenderer, model: PixelModel, screen: 
 }
 
 const edge = (cells: number, size: number, dpr: number) => Math.round(cells * size * dpr);
+
+test('only cells without native metadata use black as the theme sentinel', () => {
+  const { renderer, model, screen } = setup(1, 2, 1);
+  try {
+    screen.cursor.visible = false;
+    screen.put(0, 0, '  ', { bg: [0, 0, 0] });
+    screen.cells[0][0].bg_default = undefined;
+    screen.cells[0][1].bg_default = true;
+    renderer.render(screen, true);
+    expect(model.colorAt(0, 0)).toEqual(BACKGROUND);
+    expect(model.colorAt(METRICS.width, 0)).toEqual([0, 0, 0]);
+  } finally {
+    renderer.dispose();
+  }
+});
 
 describe('device-pixel geometry', () => {
   test('backgrounds tile the device grid exactly at fractional DPRs', () => {

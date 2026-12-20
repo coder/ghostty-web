@@ -49,7 +49,7 @@ async function open(options: ITerminalOptions = {}) {
   const draws: Array<{ full: boolean; opacity: number }> = [];
   renderer.render = (...args) => {
     draws.push({ full: !!args[1], opacity: args[4]! });
-    render(...args);
+    return render(...args);
   };
   const frame = (timestamp = now) => {
     now = timestamp;
@@ -117,6 +117,58 @@ test('idle frames and input alone do not draw; output, selection and search wake
     frame();
   }
   expect(frames.size).toBe(0);
+});
+
+test('onRender reports painted rows once per paint, never for idle or held frames', async () => {
+  const { term, frame } = await open({ cursorBlink: true });
+  const events: Array<{ start: number; end: number }> = [];
+  term.onRender((rows) => events.push(rows));
+  const delivered = async () => {
+    await Promise.resolve();
+    return events.splice(0);
+  };
+
+  term.write('a');
+  term.write('\r\nb');
+  expect(await delivered()).toEqual([]);
+  frame(16);
+  expect(await delivered()).toEqual([{ start: 0, end: 1 }]);
+
+  // Starting a hold changes nothing visible; output inside it stays unpainted.
+  term.write('\x1b[?2026h');
+  frame(32);
+  term.write('\x1b[Hc');
+  frame(48);
+  expect(await delivered()).toEqual([]);
+  term.write('\x1b[?2026l');
+  frame(64);
+  expect(await delivered()).toEqual([{ start: 0, end: 1 }]);
+
+  frame(532); // blink hides the cursor
+  expect(await delivered()).toEqual([{ start: 0, end: 0 }]);
+});
+
+test('onRender runs after the painting call returns; listeners may write and dispose', async () => {
+  const { term, host, frame, frames } = await open();
+  const seen: string[] = [];
+  let later = 0;
+  term.onRender(({ start, end }) => {
+    seen.push(`${start}-${end}`);
+    if (seen.length === 1) term.write('\r\nnext');
+    else term.dispose();
+  });
+  term.onRender(() => later++);
+
+  host.dispatchEvent(new KeyboardEvent('keydown', { key: 'x', code: 'KeyX', bubbles: true }));
+  term.write('x'); // painted synchronously as the echo
+  expect(seen).toEqual([]);
+  await Promise.resolve();
+  expect(seen).toEqual(['0-0']);
+  expect(frames.size).toBe(1);
+  frame();
+  await Promise.resolve();
+  expect(seen).toEqual(['0-0', '0-1']);
+  expect(later).toBe(1);
 });
 
 test('a visible cursor sleeps between blink boundaries; native hide and steady style stop it', async () => {
