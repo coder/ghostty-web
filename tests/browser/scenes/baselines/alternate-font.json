@@ -11,12 +11,12 @@
   },
   "dpr": 1,
   "width": 384,
-  "height": 126,
+  "height": 144,
   "grid": {
     "cols": 32,
     "rows": 6,
     "cellW": 12,
-    "cellH": 21
+    "cellH": 24
   },
-  "observedWasmSha256": "0789394612a79e22abc37ecf952e360aecfa7ec737d416ef3d664d1b9277fdbd"
+  "observedWasmSha256": "88a0576be140e0e2202b8308973f72dc4a218a0802f3223593fadcb816a2101b"
 }

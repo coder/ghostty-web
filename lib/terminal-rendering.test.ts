@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from 'bun:test';
+import { FitAddon } from './addons/fit';
 import { SearchAddon } from './addons/search';
 import { Ghostty } from './ghostty';
 import type { ITerminalOptions } from './interfaces';
 import { Terminal } from './terminal';
+import { measureFontAs, setWindowDpr } from './test-helpers';
 
 // Drive a real Terminal and WASM parser. Only the browser's clocks and frame delivery are fake.
 const cleanup: Array<() => void> = [];
@@ -331,6 +333,47 @@ test('DPR media changes re-arm at the new scale without an intersection observer
     expect(canvas.width).toBe(Math.floor(renderer.charWidth * term.cols * scale));
     expect(queries.at(-1)).not.toBe(query);
   }
+});
+
+test('a DPR change remeasures device-pixel cells; native sizes and a fit follow once, after the paint', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, host, frame, frames, renderer } = await open({ cols: 80, rows: 24 });
+  // 735 - 15 px scrollbar reserve = 80 cells of 9 px; 360 px = 24 rows of 15 px.
+  Object.defineProperty(host, 'clientWidth', { configurable: true, value: 735 });
+  Object.defineProperty(host, 'clientHeight', { configurable: true, value: 360 });
+  const fit = new FitAddon();
+  term.loadAddon(fit);
+  fit.fit();
+  expect([term.cols, term.rows]).toEqual([80, 24]); // control
+  const sizes: number[][] = [];
+  let changes = 0;
+  term.onResize(({ cols, rows }) => sizes.push([cols, rows]));
+  term.onFontMetricsChange(() => changes++);
+
+  cleanup.push(setWindowDpr(1.5));
+  window.dispatchEvent(new Event('resize'));
+  expect(frames.size).toBe(1);
+  frame();
+  // The paint used the remeasured 14 x 23 device-pixel cell (9.33 x 15.33 CSS)...
+  const cell = renderer.getCellMetrics();
+  expect([cell.width, cell.height]).toEqual([14, 23]);
+  expect([renderer.getCanvas().width, renderer.getCanvas().height]).toEqual([80 * 14, 24 * 23]);
+  // ...the native size and listeners follow outside it.
+  expect({ sizes, changes }).toEqual({ sizes: [], changes: 0 });
+  await Promise.resolve();
+  // 720 CSS px = 1080 device px = 77 cells; 360 CSS px = 540 device px = 23 rows.
+  expect({ sizes, changes }).toEqual({ sizes: [[77, 23]], changes: 1 });
+  const replies: string[] = [];
+  term.onData((data) => replies.push(data));
+  term.write('\x1b[16t');
+  expect(replies).toEqual(['\x1b[6;23;14t']); // device pixels, like Ghostty
+
+  // The refit changed no cell: later frames neither refit nor notify again.
+  term.write('more output');
+  frame();
+  await Promise.resolve();
+  expect({ sizes, changes }).toEqual({ sizes: [[77, 23]], changes: 1 });
 });
 
 test('link clicks wait for a live paint and never cross a held-frame boundary', async () => {

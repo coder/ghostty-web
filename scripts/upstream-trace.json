@@ -204,6 +204,62 @@
       "symbol": "const ranges: []const Range",
       "target": "lib/renderer/glyph-constraint-tables.ts",
       "targetSymbol": "export const SPRITE_RANGES"
+    },
+    {
+      "kind": "port",
+      "upstream": "src/font/Metrics.zig",
+      "symbol": "pub fn calc(face: FaceMetrics) Metrics",
+      "target": "lib/font/metrics.ts",
+      "targetSymbol": "export function calcMetrics("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/font/Metrics.zig",
+      "symbol": "pub inline fn underlineThickness",
+      "target": "lib/font/metrics.ts",
+      "targetSymbol": "export function deriveMetrics("
+    },
+    {
+      "kind": "browser-adapter",
+      "upstream": "src/font/Metrics.zig",
+      "symbol": "pub fn apply(self: *Metrics, mods: ModifierSet) void",
+      "target": "lib/font/metrics.ts",
+      "targetSymbol": "export function fitInk("
+    },
+    {
+      "kind": "browser-adapter",
+      "upstream": "src/font/face/freetype.zig",
+      "symbol": "const cell_width: f64, const ascii_height: ?f64 = measurements",
+      "target": "lib/font/metrics.ts",
+      "targetSymbol": "export function measureCellMetrics("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/renderer/size.zig",
+      "symbol": "pub fn convert(self: Coordinate, to: Tag, size: Size) Coordinate",
+      "target": "lib/renderer/geometry.ts",
+      "targetSymbol": "export function cellAt("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/renderer/size.zig",
+      "symbol": "pub fn update(self: *GridSize, screen: ScreenSize, cell: CellSize) void",
+      "target": "lib/renderer/geometry.ts",
+      "targetSymbol": "export function gridSize("
+    },
+    {
+      "kind": "browser-adapter",
+      "upstream": "src/apprt/embedded.zig",
+      "symbol": "fn cursorPosToPixels",
+      "target": "lib/renderer/geometry.ts",
+      "targetSymbol": "export function toSurface("
+    },
+    {
+      "kind": "browser-adapter",
+      "upstream": "src/Surface.zig",
+      "symbol": "pub fn contentScaleCallback",
+      "target": "lib/terminal.ts",
+      "targetSymbol": "private queueCellSync()"
     }
   ]
 }

@@ -37,6 +37,57 @@ export async function createIsolatedTerminal(
 }
 
 /**
+ * Set window.devicePixelRatio (Happy DOM reports 1) until the returned
+ * restore function runs.
+ */
+export function setWindowDpr(ratio: number): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+  Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: ratio });
+  return () => {
+    if (descriptor) Object.defineProperty(window, 'devicePixelRatio', descriptor);
+    else Reflect.deleteProperty(window, 'devicePixelRatio');
+  };
+}
+
+/**
+ * Make canvas contexts created from now on measure like a real face at any
+ * size: advance, font-box ascent and descent per pixel of the context's font
+ * size (em units), plus `noise` added to every advance like Chromium's float
+ * noise. Glyph ink stays inside the font box (three quarters of it). Returns
+ * a restore function.
+ */
+export function measureFontAs(
+  advance: number,
+  ascent: number,
+  descent: number,
+  noise = 0
+): () => void {
+  const original = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (
+    this: HTMLCanvasElement,
+    ...args: Parameters<HTMLCanvasElement['getContext']>
+  ) {
+    const ctx = original.apply(this, args) as CanvasRenderingContext2D | null;
+    if (ctx && args[0] === '2d') {
+      ctx.measureText = (text: string) => {
+        const size = Number(/([\d.]+)px/.exec(ctx.font)?.[1] ?? 0);
+        return {
+          width: text.length * (advance * size + noise),
+          actualBoundingBoxAscent: 0.75 * ascent * size,
+          actualBoundingBoxDescent: 0.75 * descent * size,
+          fontBoundingBoxAscent: ascent * size,
+          fontBoundingBoxDescent: descent * size,
+        } as TextMetrics;
+      };
+    }
+    return ctx;
+  } as typeof original;
+  return () => {
+    HTMLCanvasElement.prototype.getContext = original;
+  };
+}
+
+/**
  * Make canvas contexts created from now on measure every glyph with the given
  * advance and ink box, as a newly loaded web font would. Returns a restore
  * function.

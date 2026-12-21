@@ -37,6 +37,7 @@ import { LinkDetector } from './link-detector';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
 import { CanvasRenderer, DEFAULT_THEME } from './renderer';
+import { cellAt } from './renderer/geometry';
 import { RendererThread } from './renderer/thread';
 import { SelectionManager } from './selection-manager';
 import { Surface } from './surface';
@@ -175,7 +176,9 @@ export class Terminal implements ITerminalCore {
   public readonly onRender: IEvent<{ start: number; end: number }> = this.renderEmitter.event;
   public readonly onCursorMove: IEvent<void> = this.cursorMoveEmitter.event;
   /**
-   * The cell size changed because `remeasureFont()` found new font metrics.
+   * The cell size changed because `remeasureFont()` found new font metrics, or
+   * because a devicePixelRatio change (zoom, another display) remeasured the
+   * whole-device-pixel cell to a different CSS size.
    * `cols` and `rows` are unchanged; hosts that size the grid to a container
    * refit here. FitAddon does this itself while its last fit is current.
    */
@@ -187,6 +190,9 @@ export class Terminal implements ITerminalCore {
   private awaitingEcho = false;
   /** Rows painted since onRender was last delivered (see queueRenderEvent). */
   private pendingRender?: { start: number; end: number };
+  /** Device-pixel cell and ratio last reported to the native terminal. */
+  private syncedCell?: { width: number; height: number; dpr: number };
+  private cellSyncQueued = false;
 
   // Addons
   private addons: ITerminalAddon[] = [];
@@ -362,10 +368,15 @@ export class Terminal implements ITerminalCore {
     this.render();
   }
 
-  /** Browser reports use CSS pixels, matching layout and mouse coordinates. */
+  /**
+   * Native pixel reports (XTWINOPS 14/16 t, mode 2048, SGR-pixel mouse) use
+   * device pixels, like Ghostty's physical pixels: the same units the native
+   * mouse and selection encoders receive (see InputHandler, SelectionManager).
+   */
   private syncNativeCellSize(drainResponses = true): void {
     if (!this.wasmTerm || !this.renderer) return;
-    const { width, height } = this.renderer.getMetrics();
+    const { width, height } = this.renderer.getCellMetrics();
+    this.syncedCell = { width, height, dpr: this.renderer.getDevicePixelRatio() };
     this.wasmTerm.setCellPixelSize(width, height);
     // Resize reports (mode 2048) must wait until the host's onResize listeners
     // have updated the PTY size; font-only changes can drain immediately.
@@ -645,14 +656,15 @@ export class Terminal implements ITerminalCore {
         isReportingEnabled: () => !this.options.disableStdin && !this.isDraggingScrollbar,
         hasMouseTracking: () => this.wasmTerm?.hasMouseTracking() ?? false,
         hasSgrMouseMode: () => this.wasmTerm?.getMode(1006, false) ?? true, // SGR extended mode
-        getCellDimensions: () => ({
-          width: renderer.charWidth,
-          height: renderer.charHeight,
-        }),
+        getCellDimensions: () => {
+          const { width, height } = renderer.getCellMetrics();
+          return { width, height };
+        },
         getCanvasOffset: () => {
           const rect = canvas.getBoundingClientRect();
           return { left: rect.left, top: rect.top };
         },
+        getPixelRatio: () => renderer.getDevicePixelRatio(),
       };
 
       // Create input handler
@@ -1441,6 +1453,7 @@ export class Terminal implements ITerminalCore {
     );
     this.redrawAll = false;
     if (painted) this.queueRenderEvent(painted);
+    this.queueCellSync();
     this.rendererThread?.wakeupAt(
       Math.min(
         this.renderer.nextCursorBlink,
@@ -1448,6 +1461,36 @@ export class Terminal implements ITerminalCore {
         this.scrollbar?.nextFrame(timestamp) ?? Number.POSITIVE_INFINITY
       )
     );
+  }
+
+  /**
+   * The renderer remeasures its device-pixel cell when the devicePixelRatio
+   * changes, while painting. The native cell size and onFontMetricsChange
+   * follow in a microtask, outside the paint: listeners may refit (resize)
+   * without reentering it, and a refit at the new size changes no cell, so
+   * it cannot queue another sync.
+   */
+  private queueCellSync(): void {
+    if (this.cellSyncQueued || !this.renderer || !this.syncedCell) return;
+    const { width, height } = this.renderer.getCellMetrics();
+    const dpr = this.renderer.getDevicePixelRatio();
+    const synced = this.syncedCell;
+    if (width === synced.width && height === synced.height && dpr === synced.dpr) return;
+    this.cellSyncQueued = true;
+    queueMicrotask(() => {
+      this.cellSyncQueued = false;
+      if (this.isDisposed || !this.renderer || !this.syncedCell) return;
+      const before = this.syncedCell;
+      this.syncNativeCellSize();
+      const after = this.syncedCell;
+      if (
+        before.width / before.dpr === after.width / after.dpr &&
+        before.height / before.dpr === after.height / after.dpr
+      ) {
+        return;
+      }
+      this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
+    });
   }
 
   /**
@@ -1635,9 +1678,12 @@ export class Terminal implements ITerminalCore {
       this.wasmTerm.isPresentationHeld()
     )
       return;
-    const rect = this.canvas.getBoundingClientRect();
-    const x = Math.floor((e.clientX - rect.left) / this.renderer.charWidth);
-    const y = Math.floor((e.clientY - rect.top) / this.renderer.charHeight);
+    const cell = cellAt(
+      this.renderer.surfacePoint(e.clientX, e.clientY),
+      this.renderer.getCellMetrics()
+    );
+    const x = cell.col;
+    const y = cell.row;
     if (x < 0 || y < 0 || x >= this.cols || y >= this.rows) return;
     return {
       x,

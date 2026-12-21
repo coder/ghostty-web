@@ -10,16 +10,16 @@
  * - Dirty line optimization for 60 FPS
  */
 
+import { type CellMetrics, type DecorationMetrics, measureCellMetrics } from './font/metrics';
 import { type SpriteOp, drawSprite, hasSprite, renderSprite } from './font/sprite/face';
 import type { ITheme } from './interfaces';
 import {
   type DecorationBox,
-  type DecorationMetrics,
-  deriveDecorationMetrics,
   drawOverline,
   drawStrikethrough,
   drawUnderline,
 } from './renderer/decorations';
+import { type SurfacePoint, toSurface } from './renderer/geometry';
 import {
   type ConstraintMetrics,
   type GlyphPlacement,
@@ -107,21 +107,15 @@ export interface RendererOptions {
   devicePixelRatio?: number; // Default: window.devicePixelRatio
 }
 
+/**
+ * Cell size in CSS pixels. The grid is laid out in whole device pixels, so at
+ * a fractional devicePixelRatio (or an odd device size at DPR 2) these values
+ * are fractions: device pixels divided by the ratio.
+ */
 export interface FontMetrics {
   width: number; // Character cell width in CSS pixels
   height: number; // Character cell height in CSS pixels
   baseline: number; // Distance from top to text baseline
-  /**
-   * Primary face metrics that size symbols and Nerd Font icons (Ghostty
-   * Metrics.zig face_width, face_height, face_y, icon_height and
-   * icon_height_single), in CSS pixels. When absent the cell box stands in
-   * for the face and icon heights follow Ghostty's defaults.
-   */
-  faceWidth?: number;
-  faceHeight?: number;
-  faceY?: number;
-  iconHeight?: number;
-  iconHeightSingle?: number;
 }
 
 // ============================================================================
@@ -176,11 +170,11 @@ export class CanvasRenderer {
   // Buffer last passed to render(), before any held presentation replaced it
   // (currentBuffer may be a held view); setTheme asks it for the active capture
   private sourceBuffer?: IRenderable;
+  // Ratio the cell was measured for; render() follows the window's unless fixed
   private devicePixelRatio: number;
   private readonly followsWindowDevicePixelRatio: boolean;
-  private metrics: FontMetrics;
-  private decoration?: DecorationMetrics;
-  private decorationKey = '';
+  // The cell in whole device pixels: every grid edge is a multiple of it
+  private cell: CellMetrics;
   private palette: string[];
 
   // Cursor blinking state
@@ -213,7 +207,7 @@ export class CanvasRenderer {
   private glyphPlacements = new Map<string, GlyphPlacement | null>();
   // Constraint metrics derived from `metrics`; a new metrics object (font,
   // size or remeasure) also drops glyphPlacements (see constraintMetrics)
-  private glyphMetrics?: { source: FontMetrics; value: ConstraintMetrics };
+  private glyphMetrics?: { source: CellMetrics; value: ConstraintMetrics };
 
   // Sprite drawing operations per codepoint and device-pixel cell size
   private sprites = new Map<string, readonly SpriteOp[]>();
@@ -281,7 +275,7 @@ export class CanvasRenderer {
     ];
 
     // Measure font metrics
-    this.metrics = this.measureFont();
+    this.cell = this.measureFont();
 
     // Setup cursor blinking if enabled
     if (this.cursorBlink) {
@@ -293,56 +287,45 @@ export class CanvasRenderer {
   // Font Metrics Measurement
   // ==========================================================================
 
-  private measureFont(): FontMetrics {
+  /**
+   * Measure the cell at the device pixel size the glyphs are rasterized at,
+   * like Ghostty sizes faces in physical pixels.
+   */
+  private measureFont(): CellMetrics {
     // Use an offscreen canvas for measurement
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d')!;
+    const dpr = this.devicePixelRatio;
+    return measureCellMetrics(ctx, this.fontSize * dpr, this.fontFamily, dpr);
+  }
 
-    // Set font (use actual pixel size for accurate measurement)
-    ctx.font = `${this.fontSize}px ${this.fontFamily}`;
+  /** Cell size in CSS pixels (device pixels over the ratio). */
+  private get metrics(): FontMetrics {
+    const { width, height, baseline } = this.cell;
+    const dpr = this.devicePixelRatio;
+    return { width: width / dpr, height: height / dpr, baseline: baseline / dpr };
+  }
 
-    // Measure width using 'M' (typically widest character)
-    const widthMetrics = ctx.measureText('M');
-    const width = Math.ceil(widthMetrics.width);
-
-    // Measure height using ascent + descent with padding for glyph overflow
-    const ascent = widthMetrics.actualBoundingBoxAscent || this.fontSize * 0.8;
-    const descent = widthMetrics.actualBoundingBoxDescent || this.fontSize * 0.2;
-
-    // Add 2px padding to height to account for glyphs that overflow (like 'f', 'd', 'g', 'p')
-    // and anti-aliasing pixels
-    let height = Math.ceil(ascent + descent) + 2;
-    let baseline = Math.ceil(ascent) + 1; // Offset baseline by half the padding
-
-    // 'M' alone does not bound the font: at some sizes ascenders, brackets,
-    // '|', '$' or descenders reach past the box above. Grow the cell only by
-    // the ink of printable ASCII that does not fit, so sizes where everything
-    // already fits keep exactly the metrics above.
-    let inkAscent = 0;
-    let inkDescent = 0;
-    for (let code = 0x21; code <= 0x7e; code++) {
-      const glyph = ctx.measureText(String.fromCharCode(code));
-      // Without ink metrics (e.g. a DOM shim), keep the box above.
-      if (Number.isFinite(glyph.actualBoundingBoxAscent)) {
-        inkAscent = Math.max(inkAscent, glyph.actualBoundingBoxAscent);
-      }
-      if (Number.isFinite(glyph.actualBoundingBoxDescent)) {
-        inkDescent = Math.max(inkDescent, glyph.actualBoundingBoxDescent);
-      }
-    }
-    const extraAbove = Math.max(0, Math.ceil(inkAscent - baseline));
-    const extraBelow = Math.max(0, Math.ceil(inkDescent - (height - baseline)));
-    baseline += extraAbove;
-    height += extraAbove + extraBelow;
-
-    return { width, height, baseline };
+  /**
+   * Follow the window's devicePixelRatio (unless the option fixed it),
+   * remeasuring the cell for the new ratio. Returns whether it changed.
+   * @internal
+   */
+  public syncDevicePixelRatio(): boolean {
+    if (!this.followsWindowDevicePixelRatio) return false;
+    const dpr = window.devicePixelRatio ?? 1;
+    if (dpr === this.devicePixelRatio) return false;
+    this.devicePixelRatio = dpr;
+    this.cell = this.measureFont();
+    this.inkAscents.clear();
+    return true;
   }
 
   /**
    * Remeasure font metrics (call after font loads or changes)
    */
   public remeasureFont(): void {
-    this.metrics = this.measureFont();
+    this.cell = this.measureFont();
     this.inkAscents.clear();
   }
 
@@ -362,18 +345,16 @@ export class CanvasRenderer {
    * Resize canvas to fit terminal dimensions
    */
   public resize(cols: number, rows: number): void {
-    const cssWidth = cols * this.metrics.width;
-    const cssHeight = rows * this.metrics.height;
+    // The backing store is exactly the grid of whole device-pixel cells; the
+    // CSS size is that over the ratio, so every cell edge is a device pixel.
+    this.canvas.width = cols * this.cell.width;
+    this.canvas.height = rows * this.cell.height;
+    const cssWidth = this.canvas.width / this.devicePixelRatio;
+    const cssHeight = this.canvas.height / this.devicePixelRatio;
 
     // Set CSS size (what user sees)
     this.canvas.style.width = `${cssWidth}px`;
     this.canvas.style.height = `${cssHeight}px`;
-
-    // Set actual canvas size (scaled for DPI)
-    // Canvas backing dimensions are integers. Use the same rounding in render()
-    // or a fractional DPR causes a resize (and erases the canvas) on every frame.
-    this.canvas.width = Math.floor(cssWidth * this.devicePixelRatio);
-    this.canvas.height = Math.floor(cssHeight * this.devicePixelRatio);
 
     // Scale context to match DPI (setting canvas.width/height resets the context)
     this.ctx.scale(this.devicePixelRatio, this.devicePixelRatio);
@@ -464,17 +445,14 @@ export class CanvasRenderer {
     }
 
     // Follow zoom/display changes unless the caller explicitly fixed the DPR.
-    const dpr = this.followsWindowDevicePixelRatio
-      ? (window.devicePixelRatio ?? 1)
-      : this.devicePixelRatio;
-    const dprChanged = dpr !== this.devicePixelRatio;
-    this.devicePixelRatio = dpr;
+    // A new ratio remeasures the cell in device pixels (see syncDevicePixelRatio).
+    const dprChanged = this.syncDevicePixelRatio();
 
-    // Match the integer backing size assigned by resize(), including odd grids.
+    // The backing store is exactly cols x rows device-pixel cells (see resize).
     const needsResize =
       dprChanged ||
-      this.canvas.width !== Math.floor(dims.cols * this.metrics.width * dpr) ||
-      this.canvas.height !== Math.floor(dims.rows * this.metrics.height * dpr);
+      this.canvas.width !== dims.cols * this.cell.width ||
+      this.canvas.height !== dims.rows * this.cell.height;
 
     if (needsResize) {
       this.resize(dims.cols, dims.rows);
@@ -818,16 +796,16 @@ export class CanvasRenderer {
   }
 
   /**
-   * Device-pixel position of a column boundary. Adjacent fills share the same
-   * rounded edge, so they meet without a gap or overlap at fractional DPRs.
+   * Device-pixel position of a column boundary: a whole multiple of the cell,
+   * so adjacent fills meet without a gap or overlap at any DPR.
    */
   private deviceX(col: number): number {
-    return Math.round(col * this.metrics.width * this.devicePixelRatio);
+    return col * this.cell.width;
   }
 
   /** Device-pixel position of a row boundary (see deviceX). */
   private deviceY(row: number): number {
-    return Math.round(row * this.metrics.height * this.devicePixelRatio);
+    return row * this.cell.height;
   }
 
   /** CSS font for a cell's style. */
@@ -895,31 +873,19 @@ export class CanvasRenderer {
     return ascent + margin > this.metrics.baseline;
   }
 
-  /**
-   * Constraint metrics for the current font. Fields missing from `metrics`
-   * use the cell box as the face, `icon_height = face_height` and
-   * `icon_height_single = (2 * cap_height + face_height) / 3` (Metrics.zig).
-   */
+  /** Match the CSS pixels returned by Canvas measureText for individual glyphs. */
   private constraintMetrics(): ConstraintMetrics {
-    const m = this.metrics;
+    const m = this.cell;
     if (this.glyphMetrics?.source === m) return this.glyphMetrics.value;
-    const faceHeight = m.faceHeight ?? m.height;
-    let iconHeightSingle = m.iconHeightSingle;
-    if (iconHeightSingle === undefined) {
-      const font = this.ctx.font;
-      this.ctx.font = `${this.fontSize}px ${this.fontFamily}`;
-      const cap = this.ctx.measureText('H').actualBoundingBoxAscent;
-      this.ctx.font = font;
-      iconHeightSingle = Number.isFinite(cap) && cap > 0 ? (2 * cap + faceHeight) / 3 : faceHeight;
-    }
+    const dpr = this.devicePixelRatio;
     const value: ConstraintMetrics = {
-      cellWidth: m.width,
-      cellHeight: m.height,
-      faceWidth: m.faceWidth ?? m.width,
-      faceHeight,
-      faceY: m.faceY ?? 0,
-      iconHeight: m.iconHeight ?? faceHeight,
-      iconHeightSingle,
+      cellWidth: m.width / dpr,
+      cellHeight: m.height / dpr,
+      faceWidth: m.faceWidth / dpr,
+      faceHeight: m.faceHeight / dpr,
+      faceY: (m.height - m.faceHeight) / (2 * dpr),
+      iconHeight: m.iconHeight / dpr,
+      iconHeightSingle: m.iconHeightSingle / dpr,
     };
     this.glyphMetrics = { source: m, value };
     this.glyphPlacements.clear();
@@ -1017,8 +983,9 @@ export class CanvasRenderer {
     colorOverride?: string,
     line?: readonly GhosttyCell[]
   ): void {
-    const cellX = x * this.metrics.width;
-    const cellY = y * this.metrics.height;
+    const metrics = this.metrics;
+    const cellX = this.deviceX(x) / this.devicePixelRatio;
+    const cellY = this.deviceY(y) / this.devicePixelRatio;
 
     // Skip rendering if invisible
     if (cell.flags & CellFlags.INVISIBLE) {
@@ -1094,7 +1061,7 @@ export class CanvasRenderer {
 
     // Draw text
     const textX = cellX;
-    const textY = cellY + this.metrics.baseline;
+    const textY = cellY + metrics.baseline;
 
     this.ctx.fillStyle = textColor;
     if (this.isSpriteCell(cell)) {
@@ -1145,20 +1112,6 @@ export class CanvasRenderer {
     );
   }
 
-  /** Decoration geometry for the current font and devicePixelRatio. */
-  private decorationMetrics(): DecorationMetrics {
-    const key = `${this.metrics.baseline}|${this.fontSize}|${this.devicePixelRatio}`;
-    if (this.decorationKey !== key) {
-      this.decorationKey = key;
-      this.decoration = deriveDecorationMetrics(
-        this.metrics.baseline,
-        this.fontSize,
-        this.devicePixelRatio
-      );
-    }
-    return this.decoration!;
-  }
-
   /**
    * Run `draw` once per column of a cell, in device pixels on the shared
    * rounded cell edges, like Ghostty's one-cell decoration sprites.
@@ -1169,7 +1122,7 @@ export class CanvasRenderer {
     y: number,
     draw: (ctx: CanvasRenderingContext2D, box: DecorationBox, metrics: DecorationMetrics) => void
   ): void {
-    const metrics = this.decorationMetrics();
+    const metrics = this.cell;
     const top = this.deviceY(y);
     const height = this.deviceY(y + 1) - top;
     this.ctx.save();
@@ -1193,15 +1146,6 @@ export class CanvasRenderer {
   }
 
   /**
-   * Box-drawing stroke width in device pixels. Temporary: derived from the cell
-   * height until shared font metrics provide Ghostty's value (the font's
-   * underline thickness, rounded up).
-   */
-  private spriteBoxThickness(): number {
-    return Math.max(1, Math.floor((this.metrics.height * this.devicePixelRatio) / 16));
-  }
-
-  /**
    * Draw a sprite cell in the current fill style and alpha, on the device-pixel
    * edges its background uses, so neighbouring sprites tile without seams.
    */
@@ -1211,7 +1155,7 @@ export class CanvasRenderer {
     const metrics = {
       width: this.deviceX(x + 1) - left,
       height: this.deviceY(y + 1) - top,
-      boxThickness: this.spriteBoxThickness(),
+      boxThickness: this.cell.boxThickness,
     };
     const width = this.deviceX(x + cell.width) - left;
     const key = `${cell.codepoint}:${metrics.width}:${width}:${metrics.height}:${metrics.boxThickness}`;
@@ -1365,7 +1309,7 @@ export class CanvasRenderer {
    */
   public setFontSize(size: number): void {
     this.fontSize = size;
-    this.metrics = this.measureFont();
+    this.cell = this.measureFont();
     this.inkAscents.clear();
   }
 
@@ -1374,7 +1318,7 @@ export class CanvasRenderer {
    */
   public setFontFamily(family: string): void {
     this.fontFamily = family;
-    this.metrics = this.measureFont();
+    this.cell = this.measureFont();
     this.inkAscents.clear();
   }
 
@@ -1450,7 +1394,31 @@ export class CanvasRenderer {
     ctx.fillRect(scrollbarX, thumbY, scrollbarWidth, thumbHeight);
   }
   public getMetrics(): FontMetrics {
-    return { ...this.metrics };
+    return this.metrics;
+  }
+
+  /**
+   * The cell in whole device pixels, with Ghostty's decoration geometry
+   * (positions from the cell top). Pointer and native APIs use these units.
+   * @internal
+   */
+  public getCellMetrics(): CellMetrics {
+    return { ...this.cell };
+  }
+
+  /** @internal Device pixels per CSS pixel the cell was measured for. */
+  public getDevicePixelRatio(): number {
+    return this.devicePixelRatio;
+  }
+
+  /**
+   * Device-pixel position on the canvas of a client (CSS pixel) point, in the
+   * units of getCellMetrics().
+   * @internal
+   */
+  public surfacePoint(clientX: number, clientY: number): SurfacePoint {
+    const rect = this.canvas.getBoundingClientRect();
+    return toSurface(clientX, clientY, rect, this.devicePixelRatio);
   }
 
   /**
