@@ -378,8 +378,10 @@ export class SelectionManager {
       if (this.gesture('RELEASE', e) === 'cancelled') return;
       // Copy once, on release, including after a word or line drag.
       if (this.hasSelection()) {
-        const text = this.getSelection();
-        if (text) this.copyToClipboard(text);
+        if (this.terminal.options.copyOnSelect) {
+          const text = this.getSelection();
+          if (text) this.copyToClipboard(text);
+        }
         this.selectionChangedEmitter.fire();
       }
     });

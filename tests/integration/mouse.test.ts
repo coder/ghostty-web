@@ -7,7 +7,7 @@
  * de-duplicated per cell, Shift reserved for local selection by default, and a single
  * tracking mode where any reset turns reporting off.
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { SearchAddon, type Terminal } from '../../lib/index';
 import { trackTimers, withTerminal } from './support/terminal';
 
@@ -371,6 +371,44 @@ describe('mouse: drag ownership', () => {
       mouse('mousedown', 4, 2, { button: 0, buttons: 1 });
       mouse('mouseup', 4, 2, { button: 0, shiftKey: true });
       expect(data).toEqual(['\x1b[<0;4;2M', '\x1b[<4;4;2m']);
+    }));
+});
+
+describe('mouse: copy on select', () => {
+  test('copyOnSelect gates only the copy on release, not events, explicit copy or OSC 52', () =>
+    session(async ({ term, mouse }) => {
+      const copied: Promise<string>[] = [];
+      const write = spyOn(navigator.clipboard, 'write').mockImplementation(async (items) => {
+        copied.push(items[0].getType('text/plain').then((blob) => blob.text()));
+      });
+      try {
+        const selections: string[] = [];
+        const osc52: string[] = [];
+        term.onSelectionChange(() => selections.push(term.getSelection()));
+        term.onClipboardWrite((text) => osc52.push(text));
+        term.write('alpha\r\nbravo\r\ncharlie');
+        // Separate rows keep consecutive presses from counting as a multi-click.
+        const drag = (row: number) => {
+          mouse('mousedown', 1, row, { buttons: 1 });
+          mouse('mousemove', 4, row, { buttons: 1 });
+          mouse('mouseup', 4, row);
+        };
+
+        expect(term.options.copyOnSelect).toBe(true);
+        drag(1);
+        term.options.copyOnSelect = false;
+        drag(2);
+        expect(term.copySelection()).toBe(true);
+        term.write(`\x1b]52;c;${btoa('osc')}\x07`);
+        term.options.copyOnSelect = true;
+        drag(3);
+
+        expect(selections).toEqual(['alp', 'bra', 'cha']);
+        expect(await Promise.all(copied)).toEqual(['alp', 'bra', 'cha']);
+        expect(osc52).toEqual(['osc']);
+      } finally {
+        write.mockRestore();
+      }
     }));
 });
 

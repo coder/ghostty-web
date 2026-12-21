@@ -43,6 +43,13 @@ export interface ITerminalOptions {
    */
   onLinkActivate?: (url: string, event: MouseEvent) => void;
   /**
+   * Copy a mouse selection to the system clipboard when the button is
+   * released. Set false to leave the clipboard alone; onSelectionChange still
+   * fires, and copySelection(), the copy shortcut and onClipboardWrite (OSC 52)
+   * are unaffected. Can be changed at runtime. Default: true.
+   */
+  copyOnSelect?: boolean;
+  /**
    * Focus the terminal when open() runs. Set false to leave focus where it is;
    * focus() and pointer input still focus the terminal. Default: true.
    */
