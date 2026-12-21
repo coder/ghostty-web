@@ -1,6 +1,5 @@
 {
   "pin": "58deb5fb92503433c9da25047f9e7932b0ef1a2c",
-  "version": "1.1.0",
   "mappings": [
     {
       "kind": "native",
@@ -49,7 +48,7 @@
       "upstream": "src/termio/Termio.zig",
       "symbol": "pub fn processOutput",
       "target": "lib/termio/termio.ts",
-      "targetSymbol": "processOutput("
+      "targetSymbol": "processOutput(data"
     },
     {
       "kind": "adapter",
