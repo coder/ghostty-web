@@ -2,7 +2,7 @@
  * Text decoration geometry and painting: underline variants, overline and
  * strikethrough, drawn in device pixels like Ghostty's sprite glyphs.
  *
- * Upstream provenance (ghostty-org/ghostty @ 58deb5fb92503433c9da25047f9e7932b0ef1a2c, MIT):
+ * Ported from ghostty-org/ghostty at 58deb5f:
  * - `src/font/sprite/draw/special.zig`: `underline` (13), `underline_double` (39),
  *   `underline_dotted` (74), `underline_dashed` (135), `underline_curly` (167),
  *   `strikethrough` (237), `overline` (255). Shapes, dot/dash counts and curl
