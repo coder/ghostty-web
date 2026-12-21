@@ -157,8 +157,12 @@ test('a combining mark renders as one cluster, like the precomposed form', async
   await plain.writeAndSettle(`e${PARK_CURSOR}`);
   const precomposed = await harness.create({ cols: 12, rows: 3 });
   await precomposed.writeAndSettle(`\u00e9${PARK_CURSOR}`);
+  // Each is captured focused, so all draw the same cursor.
+  await combined.focus();
   const c = await combined.capture();
+  await plain.focus();
   const p = await plain.capture();
+  await precomposed.focus();
   const pre = await precomposed.capture();
   // The accent must be drawn (differs from a bare "e") ...
   expect(
@@ -222,7 +226,9 @@ test('a wide character wrapped at the margin renders the same whether or not row
     ),
     'cleared-spacer-width'
   ).toStrictEqual(1);
+  await term.focus();
   const actual = await term.capture();
+  await oracle.focus();
   const expected = await oracle.capture();
   await expectSameCells('read-timing-independent-frame', actual.image, expected.image, actual.grid);
 });

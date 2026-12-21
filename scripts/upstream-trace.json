@@ -4,6 +4,20 @@
   "mappings": [
     {
       "kind": "port",
+      "upstream": "src/renderer/cursor.zig",
+      "symbol": "pub fn style(",
+      "target": "lib/renderer/cursor.ts",
+      "targetSymbol": "export function cursorStyle("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/font/sprite/draw/special.zig",
+      "symbol": "pub fn cursor_bar(",
+      "target": "lib/renderer/cursor.ts",
+      "targetSymbol": "export function cursorRects("
+    },
+    {
+      "kind": "port",
       "upstream": "src/font/sprite/draw/block.zig",
       "symbol": "pub fn draw2580_259F(",
       "target": "lib/font/sprite/block.ts",

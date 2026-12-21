@@ -4,7 +4,7 @@
  */
 
 import { type Harness, THEME, expectProbe, expectSameCells, test } from './support/fixture';
-import { cursorShape } from './support/pixels';
+import { cellInterior, cursorShape, uniformColor } from './support/pixels';
 
 async function shapeAt(
   harness: Harness,
@@ -82,4 +82,36 @@ test('a hidden cursor stays hidden while output moves it', async ({ harness }) =
     'none',
     image
   );
+});
+
+test('an unfocused terminal draws a hollow cursor; OSC 12 recolors it', async ({ harness }) => {
+  const term = await harness.create({ cols: 6, rows: 2 });
+  await harness.create({ cols: 6, rows: 2 }); // takes focus
+  await term.settle();
+  const interior = async (color: string) => {
+    const { image, grid } = await term.capture();
+    return {
+      shape: cursorShape(image, grid, 0, 0, color),
+      interior: uniformColor(image, cellInterior(grid, 0, 0, 2)),
+      image,
+    };
+  };
+  const hollow = await interior(THEME.cursor);
+  await expectProbe(
+    'unfocused-hollow',
+    [hollow.shape, hollow.interior],
+    ['block', THEME.background],
+    hollow.image
+  );
+  await term.focus();
+  const solid = await interior(THEME.cursor);
+  await expectProbe(
+    'focused-solid',
+    [solid.shape, solid.interior],
+    ['block', THEME.cursor],
+    solid.image
+  );
+  await term.writeAndSettle('\x1b]12;#ff00ff\x07');
+  const osc = await interior('#ff00ff');
+  await expectProbe('osc12-color', [osc.shape, osc.interior], ['block', '#ff00ff'], osc.image);
 });

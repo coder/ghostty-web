@@ -60,7 +60,12 @@ export interface ITerminalOptions {
 export interface ITheme {
   foreground?: string;
   background?: string;
+  /**
+   * Cursor color. A program's OSC 12 overrides it. Unset, the cursor takes the
+   * terminal's foreground color.
+   */
   cursor?: string;
+  /** Color of the text under a block cursor. Unset, the terminal's background color. */
   cursorAccent?: string;
   selectionBackground?: string;
   selectionForeground?: string;

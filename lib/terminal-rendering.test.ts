@@ -187,7 +187,8 @@ test('a visible cursor sleeps between blink boundaries; native hide and steady s
   expect(deadlines()).toEqual([]);
   term.write('\x1b[?25h');
   frame(600);
-  expect(deadlines()).toEqual([1060]);
+  // The first output (the hide at 532) restarted the blink period.
+  expect(deadlines()).toEqual([1062]);
   term.write('\x1b[2 q');
   frame(650);
   expect(deadlines()).toEqual([]);
@@ -196,6 +197,29 @@ test('a visible cursor sleeps between blink boundaries; native hide and steady s
   expect(deadlines()).toEqual([1230]);
   term.dispose();
   expect(deadlines()).toEqual([]);
+});
+
+test('output restarts the blink at most every 500ms; blur stops blinking and focus restarts it', async () => {
+  const { term, frame, deadlines } = await open({ cursorBlink: true });
+  expect(deadlines()).toEqual([530]);
+  frame(400);
+  term.write('a');
+  frame(410);
+  expect(deadlines()).toEqual([930]);
+  frame(800);
+  term.write('b'); // within 500ms of the last restart
+  frame(810);
+  expect(deadlines()).toEqual([930]);
+  frame(901);
+  term.write('c');
+  frame(910);
+  expect(deadlines()).toEqual([1431]);
+  term.blur();
+  frame(950);
+  expect(deadlines()).toEqual([]); // a steady hollow block
+  term.focus();
+  frame(1000);
+  expect(deadlines()).toEqual([1480]);
 });
 
 test('a restored hold expires without another write, even while viewing a selection', async () => {

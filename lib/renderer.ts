@@ -13,6 +13,7 @@
 import { type CellMetrics, type DecorationMetrics, measureCellMetrics } from './font/metrics';
 import { type SpriteOp, drawSprite, hasSprite, renderSprite } from './font/sprite/face';
 import type { ITheme } from './interfaces';
+import { type CursorStyle, cursorRects, cursorStyle as cursorStyleFor } from './renderer/cursor';
 import {
   type DecorationBox,
   drawOverline,
@@ -29,9 +30,9 @@ import {
 } from './renderer/glyph-constraint';
 import { readState } from './renderer/state';
 import type { SelectionManager } from './selection-manager';
-import type { GhosttyCell, ILink } from './types';
+import type { GhosttyCell, ILink, RGB } from './types';
 import { CellFlags, UnderlineStyle } from './types';
-import type { NativeScrollState } from './vt/types';
+import type { NativeScrollState, RenderViewColors } from './vt/types';
 
 const BLINK_MS = 530;
 
@@ -57,14 +58,26 @@ export interface IRenderable {
   getRenderView?(): IRenderable;
   getScrollState?(): NativeScrollState;
   getLine(y: number): GhosttyCell[] | null;
-  /** `style`/`blinking`, when reported, override the renderer's cursor options. */
+  /**
+   * `style`/`blinking`, when reported, override the renderer's cursor options.
+   * `wideTail` reports a cursor on a wide character's spacer tail; when absent
+   * the renderer derives it from the row.
+   */
   getCursor(): {
     x: number;
     y: number;
     visible: boolean;
     style?: 'block' | 'bar' | 'underline';
     blinking?: boolean;
+    wideTail?: boolean;
   };
+  /**
+   * Terminal colors (RenderState colors). When present, the cursor uses the
+   * terminal's cursor color (configured or OSC 12), else its foreground, and a
+   * block cursor's text uses its background, unless the theme sets
+   * `cursorAccent`. Without it the cursor uses the theme's colors.
+   */
+  getColors?(): RenderViewColors;
   getDimensions(): { cols: number; rows: number };
   isRowDirty(y: number): boolean;
   /** Returns true if a full redraw is needed (e.g., screen change) */
@@ -118,6 +131,18 @@ export interface FontMetrics {
   baseline: number; // Distance from top to text baseline
 }
 
+/** The cursor drawn by a frame: its first cell, cell count, style and colors. */
+interface FrameCursor {
+  x: number;
+  y: number;
+  cols: number;
+  style: CursorStyle;
+  /** CSS color of the cursor sprite. */
+  fill: string;
+  /** CSS color of the text under a block cursor. */
+  text: string;
+}
+
 // ============================================================================
 // Default Theme
 // ============================================================================
@@ -153,6 +178,23 @@ export const DEFAULT_THEME: Required<ITheme> = {
 // CanvasRenderer Class
 // ============================================================================
 
+/** Whether two frames draw the same cursor pixels. */
+function sameCursor(a: FrameCursor | null, b: FrameCursor | null): boolean {
+  if (!a || !b) return a === b;
+  return (
+    a.x === b.x &&
+    a.y === b.y &&
+    a.cols === b.cols &&
+    a.style === b.style &&
+    a.fill === b.fill &&
+    a.text === b.text
+  );
+}
+
+function cssColor(rgb: RGB): string {
+  return `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`;
+}
+
 export class CanvasRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -164,6 +206,9 @@ export class CanvasRenderer {
   private theme: Required<ITheme>;
   // Latest theme from setTheme(): live frames use it
   private liveTheme: Required<ITheme>;
+  // The entries each resolved theme was given, before defaults: only an
+  // explicit cursor/cursorAccent overrides the terminal's colors.
+  private themeInputs = new WeakMap<Required<ITheme>, ITheme>();
   // Theme each synchronized-output frame was captured with, pinned when the
   // theme changes while it is the active presentation (see setTheme)
   private heldThemes = new WeakMap<IRenderable, Required<ITheme>>();
@@ -178,14 +223,15 @@ export class CanvasRenderer {
   private palette: string[];
 
   // Cursor blinking state
-  private cursorVisible: boolean = true;
   private cursorBlinkSince?: number;
   private blinkDeadline = Number.POSITIVE_INFINITY;
-  private lastCursorPosition: { x: number; y: number } = { x: 0, y: 0 };
-  private lastCursorVisible = true;
-  private lastCursorStyle: 'block' | 'bar' | 'underline' = 'block';
-  // Whether the last frame drew the cursor (visibility, viewport and blink phase).
-  private lastCursorShown = false;
+  // Host state of the cursor policy (renderer/cursor.ts). A renderer starts
+  // focused, like upstream's.
+  private focused = true;
+  private preedit = false;
+  // Cursor drawn by the frame being rendered, and by the last frame.
+  private frameCursor: FrameCursor | null = null;
+  private lastCursor: FrameCursor | null = null;
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -250,6 +296,7 @@ export class CanvasRenderer {
     this.cursorStyle = options.cursorStyle ?? 'block';
     this.cursorBlink = options.cursorBlink ?? false;
     this.theme = { ...DEFAULT_THEME, ...options.theme };
+    this.themeInputs.set(this.theme, { ...options.theme });
     this.liveTheme = this.theme;
     this.followsWindowDevicePixelRatio = options.devicePixelRatio === undefined;
     this.devicePixelRatio = options.devicePixelRatio ?? window.devicePixelRatio ?? 1;
@@ -376,8 +423,7 @@ export class CanvasRenderer {
    * Render the terminal buffer to canvas.
    *
    * @returns The inclusive range of viewport rows repainted, or undefined when
-   * the frame changed no rows. Redrawing an unmoved cursor over its own pixels
-   * does not count as a repaint.
+   * the frame changed no rows.
    */
   public render(
     buffer: IRenderable,
@@ -480,38 +526,57 @@ export class CanvasRenderer {
       this.lastScrollbarState = scrollbarState;
     }
 
-    // Check if cursor position changed or if blinking (need to redraw cursor line).
-    // A reported style/blink (the terminal's DECSCUSR state) wins over the options.
-    const effectiveCursorStyle = cursor.style ?? this.cursorStyle;
+    // Lines for this frame, each fetched at most once (a band also reads the row below).
+    const lines: Array<GhosttyCell[] | null | undefined> = new Array(dims.rows);
+    this.frameLine = (y: number): GhosttyCell[] | null => {
+      if (y < 0 || y >= dims.rows) return null;
+      if (lines[y] === undefined) {
+        lines[y] = this.fetchLine(buffer, y, rowOffset, scrollbackProvider, scrollbackLength);
+      }
+      return lines[y] ?? null;
+    };
+
+    // The cursor this frame draws (renderer/cursor.ts). A reported style/blink
+    // (the terminal's DECSCUSR state) wins over the options.
     if (cursor.blinking !== undefined && cursor.blinking !== this.cursorBlink) {
       this.setCursorBlink(cursor.blinking);
     }
+    const inViewport = nativeViewport || viewportY === 0;
     // RendererThread is the only frame/clock owner. Keep the existing 530ms
     // compatibility period without an independent interval that survives stops.
-    const showCursor = (nativeViewport || viewportY === 0) && cursor.visible;
+    // Only a focused, visible cursor blinks (unfocused it is a steady hollow block).
+    let blinkVisible = true;
     this.blinkDeadline = Number.POSITIVE_INFINITY;
-    if (showCursor && this.cursorBlinkSince !== undefined) {
+    if (
+      inViewport &&
+      cursor.visible &&
+      this.focused &&
+      !this.preedit &&
+      this.cursorBlinkSince !== undefined
+    ) {
       const phase = Math.floor(Math.max(0, timestamp - this.cursorBlinkSince) / BLINK_MS);
-      this.cursorVisible = phase % 2 === 0;
+      blinkVisible = phase % 2 === 0;
       this.blinkDeadline = this.cursorBlinkSince + (phase + 1) * BLINK_MS;
     }
-    const cursorAppearanceChanged =
-      cursor.visible !== this.lastCursorVisible || effectiveCursorStyle !== this.lastCursorStyle;
-    const cursorMoved =
-      cursor.x !== this.lastCursorPosition.x ||
-      cursor.y !== this.lastCursorPosition.y ||
-      cursorAppearanceChanged;
-    // The cursor is drawn over every frame (see renderCursor), so its row only
-    // needs repainting when it moves or is shown or hidden, e.g. by a blink.
-    const cursorShown = showCursor && this.cursorVisible;
-    // Cursor rows are repainted in the row pass below rather than standalone,
-    // so they get exactly the pixels of a full redraw (see renderLine).
+    const style = cursorStyleFor(
+      {
+        inViewport,
+        visible: cursor.visible,
+        blinking: this.cursorBlink,
+        style: cursor.style ?? this.cursorStyle,
+      },
+      { preedit: this.preedit, focused: this.focused, blinkVisible }
+    );
+    // Preedit text replaces the cursor (vt-1.1.0 generic.zig 2782-2783).
+    const drawn = style && !this.preedit ? this.frameCursorFor(buffer, cursor, style) : null;
+    this.frameCursor = drawn;
+    // The cursor is painted with its row band (see renderLine), so the bands of
+    // its old and new rows repaint whenever it changes, with the bands above
+    // them (a tall glyph under a block cursor reaches up in the cursor text color).
     const cursorRows: number[] = [];
-    if (cursorMoved || cursorShown !== this.lastCursorShown) {
-      cursorRows.push(cursor.y);
-      if (cursorMoved && this.lastCursorPosition.y !== cursor.y) {
-        // Also erase the cursor from its previous row
-        cursorRows.push(this.lastCursorPosition.y);
+    if (!sameCursor(drawn, this.lastCursor)) {
+      for (const changed of [drawn, this.lastCursor]) {
+        if (changed) cursorRows.push(changed.y, changed.y - 1);
       }
     }
 
@@ -615,16 +680,6 @@ export class CanvasRenderer {
       if (y >= 0 && y < dims.rows) repaint[y] = true;
     }
 
-    // Lines for this frame, each fetched at most once (a band also reads the row below).
-    const lines: Array<GhosttyCell[] | null | undefined> = new Array(dims.rows);
-    this.frameLine = (y: number): GhosttyCell[] | null => {
-      if (y < 0 || y >= dims.rows) return null;
-      if (lines[y] === undefined) {
-        lines[y] = this.fetchLine(buffer, y, rowOffset, scrollbackProvider, scrollbackLength);
-      }
-      return lines[y] ?? null;
-    };
-
     // Render each line
     let painted: { start: number; end: number } | undefined;
     for (let y = 0; y < dims.rows; y++) {
@@ -639,27 +694,18 @@ export class CanvasRenderer {
       }
     }
     this.frameLine = undefined;
+    this.frameCursor = null;
+    this.lastCursor = drawn;
 
     // Selection highlighting is now integrated into renderCellBackground/renderCellText
     // No separate overlay pass needed - this fixes z-order issues with complex glyphs
 
     // Link underlines are drawn during cell rendering (see renderCell)
 
-    // Render cursor (only if we're at the bottom, not scrolled)
-    if (cursorShown) {
-      this.renderCursor(cursor.x, cursor.y, effectiveCursorStyle);
-    }
-
     // Render scrollbar if scrolled or scrollback exists (with opacity for fade effect)
     if (scrollbackProvider && scrollbarOpacity > 0) {
       this.renderScrollbar(viewportY, scrollbackLength, dims.rows, scrollbarOpacity);
     }
-
-    // Update last cursor position
-    this.lastCursorPosition = { x: cursor.x, y: cursor.y };
-    this.lastCursorVisible = cursor.visible;
-    this.lastCursorStyle = effectiveCursorStyle;
-    this.lastCursorShown = cursorShown;
 
     // ALWAYS clear dirty flags after rendering, regardless of forceAll.
     // This is critical - if we don't clear after a full redraw, the dirty
@@ -759,6 +805,12 @@ export class CanvasRenderer {
       this.renderCellBackground(cell, x, y, top, bottom);
     }
 
+    // A block cursor goes over the backgrounds and under the text
+    // (vt-1.1.0 renderer/cell.zig Contents.setCursor 149-152); other styles go
+    // over the text.
+    const cursor = this.frameCursor?.y === y ? this.frameCursor : null;
+    if (cursor?.style === 'block') this.renderCursor(cursor, top, bottom);
+
     // Text is clipped to the band (device pixels, edges shared with the
     // neighbouring bands). Ink reaching into another band is drawn when that
     // band is painted, so anti-aliased ink is never composited twice. The same
@@ -781,8 +833,13 @@ export class CanvasRenderer {
       for (let x = 0; x < below.length; x++) {
         const cell = below[x];
         if (cell.width === 0 || !this.mayReachRowAbove(cell, x, y + 1, below)) continue;
-        this.renderCellText(cell, x, y + 1, undefined, below);
+        this.renderCellText(cell, x, y + 1, this.cursorTextColor(x, y + 1), below);
       }
+    }
+
+    if (cursor && cursor.style !== 'block') {
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      this.renderCursor(cursor, top, bottom);
     }
   }
 
@@ -791,7 +848,7 @@ export class CanvasRenderer {
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
-      this.renderCellText(cell, x, y, undefined, line);
+      this.renderCellText(cell, x, y, this.cursorTextColor(x, y), line);
     }
   }
 
@@ -1038,8 +1095,9 @@ export class CanvasRenderer {
             )
           : textColor;
 
-    // Faint applies to the glyph and every decoration (faint-opacity).
-    if (cell.flags & CellFlags.FAINT) {
+    // The block cursor recolors the glyph and its decorations at full opacity.
+    const faint = (cell.flags & CellFlags.FAINT) !== 0 && colorOverride === undefined;
+    if (faint) {
       this.ctx.globalAlpha = FAINT_OPACITY;
     }
 
@@ -1095,7 +1153,7 @@ export class CanvasRenderer {
     }
 
     // Reset alpha
-    if (cell.flags & CellFlags.FAINT) {
+    if (faint) {
       this.ctx.globalAlpha = 1.0;
     }
   }
@@ -1175,74 +1233,61 @@ export class CanvasRenderer {
   }
 
   /**
-   * Render cursor
+   * The cursor a frame draws in `style`. Ported from libghostty-vt 1.1.0
+   * (vt-1.1.0 @ 58deb5fb) `src/renderer/generic.zig`: `rebuildCells` cursor
+   * color (2789-2826) and block cursor text color (2854-2884), and `addCursor`
+   * (3539-3626): on a wide character, or on its spacer tail, it covers both cells.
+   * Only the theme's own cursor/cursorAccent stand for the `cursor-color` and
+   * `cursor-text` configuration; its defaults do not.
    */
-  private renderCursor(
-    x: number,
-    y: number,
-    style: 'block' | 'bar' | 'underline' = this.cursorStyle
-  ): void {
-    // The cursor is drawn over the frame every render, so its edges are snapped
-    // to device pixels like the backgrounds: repeated draws stay identical and
-    // never blend into a neighbouring cell or row band.
-    const dpr = this.devicePixelRatio;
-    const left = this.deviceX(x);
-    const right = this.deviceX(x + 1);
-    const top = this.deviceY(y);
-    const bottom = this.deviceY(y + 1);
-
-    this.ctx.save();
-    try {
-      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
-      this.ctx.fillStyle = this.theme.cursor;
-      this.drawCursorShape(style, x, y, left, right, top, bottom, dpr);
-    } finally {
-      this.ctx.restore();
+  private frameCursorFor(
+    buffer: IRenderable,
+    cursor: ReturnType<IRenderable['getCursor']>,
+    style: CursorStyle
+  ): FrameCursor {
+    const line = this.frameLine?.(cursor.y) ?? null;
+    const wideTail = cursor.x > 0 && (cursor.wideTail ?? line?.[cursor.x - 1]?.width === 2);
+    const x = wideTail ? cursor.x - 1 : cursor.x;
+    const cols = wideTail || line?.[x]?.width === 2 ? 2 : 1;
+    const input = this.themeInputs.get(this.theme) ?? {};
+    const colors = buffer.getColors?.();
+    let fill = this.theme.cursor;
+    let text = this.theme.cursorAccent;
+    if (colors) {
+      // The terminal's cursor color (an opaque theme cursor or OSC 12), then a
+      // theme cursor the terminal could not take (e.g. translucent), then the
+      // foreground. The text under a block cursor is the theme's cursorAccent
+      // (cursor-text) or the background.
+      fill = colors.cursor
+        ? cssColor(colors.cursor)
+        : (input.cursor ?? cssColor(colors.foreground));
+      text =
+        input.cursorAccent ??
+        (colors.background ? cssColor(colors.background) : this.theme.background);
     }
+    return { x, y: cursor.y, cols, style, fill, text };
   }
 
-  private drawCursorShape(
-    style: 'block' | 'underline' | 'bar',
-    x: number,
-    y: number,
-    left: number,
-    right: number,
-    top: number,
-    bottom: number,
-    dpr: number
-  ): void {
-    switch (style) {
-      case 'block':
-        // Full cell block
-        this.ctx.fillRect(left, top, right - left, bottom - top);
-        // Re-draw character under cursor with cursorAccent color
-        {
-          const line = this.currentBuffer?.getLine(y);
-          if (line?.[x]) {
-            this.ctx.beginPath();
-            this.ctx.rect(left, top, right - left, bottom - top);
-            this.ctx.clip();
-            this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-            this.renderCellText(line[x], x, y, this.theme.cursorAccent, line);
-          }
-        }
-        break;
+  /** Text color of the cell at (x, y) under a block cursor, if it is under one. */
+  private cursorTextColor(x: number, y: number): string | undefined {
+    const cursor = this.frameCursor;
+    if (!cursor || cursor.style !== 'block' || cursor.y !== y) return undefined;
+    return x >= cursor.x && x < cursor.x + cursor.cols ? cursor.text : undefined;
+  }
 
-      case 'underline': {
-        // Underline at bottom of cell
-        const underlineHeight = Math.max(2, Math.floor(this.metrics.height * 0.15));
-        const underlineTop = Math.round(((y + 1) * this.metrics.height - underlineHeight) * dpr);
-        this.ctx.fillRect(left, underlineTop, right - left, bottom - underlineTop);
-        break;
-      }
-
-      case 'bar': {
-        // Vertical bar at left of cell
-        const barWidth = Math.max(2, Math.floor(this.metrics.width * 0.15));
-        const barRight = Math.round((x * this.metrics.width + barWidth) * dpr);
-        this.ctx.fillRect(left, top, barRight - left, bottom - top);
-        break;
-      }
+  /**
+   * Fill the cursor sprite in its row band. The caller has set an identity
+   * transform; `top`/`bottom` are the band's device-pixel edges, and cell edges
+   * are rounded like the backgrounds, so every frame draws the same pixels.
+   * The canvas has no padding for a bar centered on the grid's left edge, so
+   * such a bar starts at that edge instead.
+   */
+  private renderCursor(cursor: FrameCursor, top: number, bottom: number): void {
+    const left = this.deviceX(cursor.x);
+    const right = this.deviceX(cursor.x + cursor.cols);
+    this.ctx.fillStyle = cursor.fill;
+    for (const rect of cursorRects(cursor.style, right - left, bottom - top, this.cell)) {
+      this.ctx.fillRect(Math.max(0, left + rect.x), top + rect.y, rect.width, rect.height);
     }
   }
 
@@ -1257,12 +1302,36 @@ export class CanvasRenderer {
 
   private startCursorBlink(): void {
     this.cursorBlinkSince = performance.now();
-    this.cursorVisible = true;
   }
 
   private stopCursorBlink(): void {
     this.cursorBlinkSince = undefined;
-    this.cursorVisible = true;
+  }
+
+  /**
+   * @internal Show a blinking cursor now and restart its period, as upstream's
+   * renderer thread does for `reset_cursor_blink` (vt-1.1.0 Thread.zig 382-395), which
+   * Termio sends on output. No-op while the cursor does not blink.
+   */
+  resetCursorBlink(now: number = performance.now()): void {
+    if (this.cursorBlinkSince !== undefined) this.cursorBlinkSince = now;
+  }
+
+  /**
+   * @internal Host focus (vt-1.1.0 generic.zig setFocus). An unfocused cursor is a
+   * steady hollow block; regaining focus shows a blinking cursor at once and
+   * restarts its period (Thread.zig 351-379). Returns whether focus changed.
+   */
+  setFocus(focused: boolean, now: number = performance.now()): boolean {
+    if (focused === this.focused) return false;
+    this.focused = focused;
+    if (focused) this.resetCursorBlink(now);
+    return true;
+  }
+
+  /** @internal Whether preedit (IME composition) text replaces the cursor. */
+  setPreedit(active: boolean): void {
+    this.preedit = active;
   }
 
   // ==========================================================================
@@ -1282,6 +1351,7 @@ export class CanvasRenderer {
       this.heldThemes.set(presentation, this.liveTheme);
     }
     this.liveTheme = { ...DEFAULT_THEME, ...(theme ?? {}) };
+    this.themeInputs.set(this.liveTheme, { ...theme });
 
     // Rebuild palette
     this.palette = [

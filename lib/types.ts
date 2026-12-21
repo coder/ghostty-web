@@ -386,6 +386,12 @@ export interface RenderStateCursor {
   visible: boolean;
   blinking: boolean;
   style: 'block' | 'underline' | 'bar';
+  /**
+   * The cursor is on the spacer tail of a wide character (RenderState
+   * `cursor.viewport.wide_tail`). Reported by render views only; when absent,
+   * the renderer derives it from the row.
+   */
+  wideTail?: boolean;
 }
 
 /**
