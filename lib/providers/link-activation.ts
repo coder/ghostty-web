@@ -1,10 +1,11 @@
 /**
  * Activation policy shared by the built-in link providers (OSC 8 hyperlinks and
- * plain text URLs). Links from registerLinkProvider() never pass through here.
+ * plain text URLs), including instances an embedder registers itself. Links
+ * from other registerLinkProvider() providers never pass through here.
  */
 
 import type { ITerminalOptions } from '../interfaces';
-import type { ILink, ILinkProvider } from '../types';
+import type { ILink } from '../types';
 
 /** Options the built-in providers read on each activation. */
 export type BuiltInLinkOptions = Pick<ITerminalOptions, 'onLinkActivate' | 'linkActivation'>;
@@ -31,21 +32,18 @@ export function activateBuiltInLink(
 
 const builtInLinks = new WeakSet<ILink>();
 
-/** Mark every link `provider` returns as built-in. */
-export function builtInProvider(provider: ILinkProvider): ILinkProvider {
-  return {
-    provideLinks: (y, callback) =>
-      provider.provideLinks(y, (links) => {
-        for (const link of links ?? []) builtInLinks.add(link);
-        callback(links);
-      }),
-    dispose: () => provider.dispose?.(),
-  };
+/**
+ * Mark `link` as created by a built-in provider class, so the terminal applies
+ * its plain-click gesture checks to it wherever the provider is registered.
+ */
+export function builtInLink(link: ILink): ILink {
+  builtInLinks.add(link);
+  return link;
 }
 
 /**
- * Whether `link` came from a provider wrapped by builtInProvider(). The terminal
- * applies its plain-click gesture checks to these links only.
+ * Whether `link` came from OSC8LinkProvider or UrlRegexProvider. Links from
+ * other providers keep their own activate() without gesture checks.
  */
 export function isBuiltInLink(link: ILink): boolean {
   return builtInLinks.has(link);

@@ -9,7 +9,7 @@
  */
 
 import type { IBufferCellPosition, ILink, ILinkProvider } from '../types';
-import { type BuiltInLinkOptions, activateBuiltInLink } from './link-activation';
+import { type BuiltInLinkOptions, activateBuiltInLink, builtInLink } from './link-activation';
 
 /** A non-spacer cell that contributes text to a scanned line. */
 interface TextCell {
@@ -90,11 +90,13 @@ export class UrlRegexProvider implements ILinkProvider {
         // Inclusive end: the last column the final glyph covers (a wide glyph's spacer).
         const end: IBufferCellPosition = { x: last.x + last.width - 1, y: last.y };
         if (start.y <= y && end.y >= y) {
-          links.push({
-            text: url,
-            range: { start, end },
-            activate: (event) => activateBuiltInLink(this.terminal.options, url, event),
-          });
+          links.push(
+            builtInLink({
+              text: url,
+              range: { start, end },
+              activate: (event) => activateBuiltInLink(this.terminal.options, url, event),
+            })
+          );
         }
       }
 

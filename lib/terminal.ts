@@ -34,7 +34,7 @@ import type {
   IUnicodeVersionProvider,
 } from './interfaces';
 import { LinkDetector } from './link-detector';
-import { builtInProvider, isBuiltInLink } from './providers/link-activation';
+import { isBuiltInLink } from './providers/link-activation';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
 import { CanvasRenderer, DEFAULT_THEME } from './renderer';
@@ -730,9 +730,9 @@ export class Terminal implements ITerminalCore {
 
       // Register link providers
       // OSC8 first (explicit hyperlinks take precedence)
-      this.linkDetector.registerProvider(builtInProvider(new OSC8LinkProvider(this)));
+      this.linkDetector.registerProvider(new OSC8LinkProvider(this));
       // URL regex second (fallback for plain text URLs)
-      this.linkDetector.registerProvider(builtInProvider(new UrlRegexProvider(this)));
+      this.linkDetector.registerProvider(new UrlRegexProvider(this));
 
       // Browser apprt owns DOM subscriptions and the toolkit scrollbar.
       this.scrollbar = new SurfaceScrollbar({

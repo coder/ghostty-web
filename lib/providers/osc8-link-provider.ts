@@ -11,7 +11,7 @@
  */
 
 import type { IBufferRange, ILink, ILinkProvider } from '../types';
-import { type BuiltInLinkOptions, activateBuiltInLink } from './link-activation';
+import { type BuiltInLinkOptions, activateBuiltInLink, builtInLink } from './link-activation';
 
 /**
  * Built-in activation policy for OSC 8 URIs.
@@ -155,11 +155,13 @@ export class OSC8LinkProvider implements ILinkProvider {
         // A refused URI still yields its link (so the explicit OSC 8 hyperlink keeps
         // precedence over regex detection of the visible text), but never opens.
         const openable = openableOsc8Url(uri);
-        links.push({
-          text: uri,
-          range,
-          activate: (event) => activateBuiltInLink(this.terminal.options, openable, event),
-        });
+        links.push(
+          builtInLink({
+            text: uri,
+            range,
+            activate: (event) => activateBuiltInLink(this.terminal.options, openable, event),
+          })
+        );
       }
     }
 

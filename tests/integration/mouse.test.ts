@@ -8,7 +8,7 @@
  * tracking mode where any reset turns reporting off.
  */
 import { describe, expect, test } from 'bun:test';
-import { SearchAddon, type Terminal } from '../../lib/index';
+import { SearchAddon, type Terminal, UrlRegexProvider } from '../../lib/index';
 import { trackTimers, withTerminal } from './support/terminal';
 
 type Session = {
@@ -668,6 +668,32 @@ describe('mouse: link activation', () => {
       await click(10, 1, { shiftKey: true });
       expect(data).toEqual(['\x1b[<0;10;1M', '\x1b[<0;10;1m']);
       expect(activated).toEqual([]);
+    }));
+
+  test("linkActivation 'click' applies gesture checks to a manually registered UrlRegexProvider", () =>
+    withLinks(async ({ term, activated, click, mouse }) => {
+      term.options.linkActivation = 'click';
+      // Row 3 of the real buffer is blank, so only the extra provider finds this URL.
+      const text = 'https://example.com/c';
+      const line = {
+        length: term.cols,
+        getCell: (x: number) => ({ getCodepoint: () => text.codePointAt(x) ?? 32 }),
+      };
+      term.registerLinkProvider(
+        new UrlRegexProvider({
+          buffer: { active: { getLine: (y) => (y === 3 ? line : undefined) } },
+          options: term.options,
+        })
+      );
+      mouse('mousedown', 2, 4, { button: 0, buttons: 1 });
+      mouse('mousemove', 8, 4, { buttons: 1 });
+      mouse('mouseup', 8, 4, { button: 0 });
+      mouse('click', 8, 4, { button: 0 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(activated).toEqual([]);
+
+      await click(15, 4);
+      expect(activated).toEqual([['https://example.com/c', 'none']]);
     }));
 
   test("linkActivation 'click' leaves custom provider activation unchanged", () =>
