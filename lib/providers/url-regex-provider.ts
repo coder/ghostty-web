@@ -57,6 +57,9 @@ export class UrlRegexProvider implements ILinkProvider {
    */
   private static readonly MAX_WRAPPED_CELLS = 2048;
 
+  /** Text a URL may continue through: every URL_REGEX continuation character. */
+  private static readonly URL_RUN = /^[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%[\]]*$/u;
+
   constructor(private terminal: ITerminalForUrlProvider) {}
 
   /**
@@ -71,7 +74,7 @@ export class UrlRegexProvider implements ILinkProvider {
       return;
     }
 
-    const { text, cells, owners } = this.wrappedText(y, line);
+    const { text, cells, owners, clippedStart, clippedEnd } = this.wrappedText(y, line);
 
     // Reset regex state (global flag maintains state)
     UrlRegexProvider.URL_REGEX.lastIndex = 0;
@@ -81,9 +84,14 @@ export class UrlRegexProvider implements ILinkProvider {
     while (match !== null) {
       // Strip trailing punctuation
       const url = match[0].replace(UrlRegexProvider.TRAILING_PUNCTUATION, '');
+      // A match that may continue past a scan limit is only part of a URL
+      // (or nested in a longer one): never offer it.
+      const clipped =
+        (clippedEnd && match.index + match[0].length === text.length) ||
+        (clippedStart && UrlRegexProvider.URL_RUN.test(text.slice(0, match.index)));
 
       // Skip if URL is too short (e.g., just "http://")
-      if (url.length > 8) {
+      if (url.length > 8 && !clipped) {
         const first = cells[owners[match.index]];
         const last = cells[owners[match.index + url.length - 1]];
         const start: IBufferCellPosition = { x: first.x, y: first.y };
@@ -110,18 +118,30 @@ export class UrlRegexProvider implements ILinkProvider {
   /**
    * Text of the soft-wrapped rows around `y`, with the index of the cell that
    * owns each UTF-16 code unit. A cell's text is its whole grapheme cluster;
-   * wide-glyph spacers contribute none.
+   * wide-glyph spacers contribute none. `clippedStart` / `clippedEnd` report
+   * that MAX_WRAPPED_CELLS stopped the scan inside an unbroken wrapped run.
    */
   private wrappedText(
     y: number,
     line: IBufferLineForUrlProvider
-  ): { text: string; cells: TextCell[]; owners: number[] } {
+  ): {
+    text: string;
+    cells: TextCell[];
+    owners: number[];
+    clippedStart: boolean;
+    clippedEnd: boolean;
+  } {
     const buffer = this.terminal.buffer.active;
     const rows = [{ y, line }];
 
     // A URL cannot cross whitespace, so a row containing some ends the scan.
     let budget = UrlRegexProvider.MAX_WRAPPED_CELLS;
-    while (rows[0].line.isWrapped && budget > 0) {
+    let clippedStart = false;
+    while (rows[0].line.isWrapped) {
+      if (budget <= 0) {
+        clippedStart = true;
+        break;
+      }
       const prev = buffer.getLine(rows[0].y - 1);
       if (!prev) break;
       rows.unshift({ y: rows[0].y - 1, line: prev });
@@ -129,10 +149,15 @@ export class UrlRegexProvider implements ILinkProvider {
       if (this.hasBlank(prev)) break;
     }
     budget = UrlRegexProvider.MAX_WRAPPED_CELLS;
-    while (budget > 0) {
+    let clippedEnd = false;
+    for (;;) {
       const last = rows[rows.length - 1];
       const next = buffer.getLine(last.y + 1);
       if (!next?.isWrapped) break;
+      if (budget <= 0) {
+        clippedEnd = true;
+        break;
+      }
       rows.push({ y: last.y + 1, line: next });
       budget -= next.length;
       if (this.hasBlank(next)) break;
@@ -152,7 +177,7 @@ export class UrlRegexProvider implements ILinkProvider {
         text += chars;
       }
     }
-    return { text, cells, owners };
+    return { text, cells, owners, clippedStart, clippedEnd };
   }
 
   private hasBlank(line: IBufferLineForUrlProvider): boolean {
