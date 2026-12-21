@@ -148,9 +148,9 @@ export class UrlRegexProvider implements ILinkProvider {
     for (const row of rows) {
       for (let x = 0; x < row.line.length; x++) {
         const cell = row.line.getCell(x);
-        const width = cell ? cell.getWidth() : 1;
+        const width = cellWidth(cell);
         if (width === 0) continue;
-        const chars = cell?.getChars() || ' ';
+        const chars = cellText(cell);
         for (let i = 0; i < chars.length; i++) owners.push(cells.length);
         cells.push({ x, y: row.y, width });
         text += chars;
@@ -162,9 +162,8 @@ export class UrlRegexProvider implements ILinkProvider {
   private hasBlank(line: IBufferLineForUrlProvider): boolean {
     for (let x = 0; x < line.length; x++) {
       const cell = line.getCell(x);
-      if (cell?.getWidth() === 0) continue;
-      const chars = cell?.getChars();
-      if (!chars || /\s/.test(chars)) return true;
+      if (cellWidth(cell) === 0) continue;
+      if (/\s/.test(cellText(cell))) return true;
     }
     return false;
   }
@@ -187,16 +186,38 @@ export interface ITerminalForUrlProvider {
 }
 
 /**
- * Minimal buffer line interface for URL detection
+ * Minimal buffer line interface for URL detection. `isWrapped`, `getChars`
+ * and `getWidth` are optional: without them a line never continues the
+ * previous one and each cell is one column holding its base codepoint.
  */
 interface IBufferLineForUrlProvider {
   length: number;
   /** Whether this line continues the previous line (soft wrap). */
-  isWrapped: boolean;
-  getCell(x: number):
-    | {
-        getChars(): string;
-        getWidth(): number;
-      }
-    | undefined;
+  isWrapped?: boolean;
+  getCell(x: number): ICellForUrlProvider | undefined;
+}
+
+interface ICellForUrlProvider {
+  getCodepoint(): number;
+  /** The cell's whole grapheme cluster ('' when empty). */
+  getChars?(): string;
+  /** Columns the cell covers (0 for a wide glyph's spacer). */
+  getWidth?(): number;
+}
+
+function cellWidth(cell: ICellForUrlProvider | undefined): number {
+  return cell?.getWidth?.() ?? 1;
+}
+
+/** A cell's text, ' ' for empty, control or invalid cells. */
+function cellText(cell: ICellForUrlProvider | undefined): string {
+  if (!cell) return ' ';
+  if (cell.getChars) return cell.getChars() || ' ';
+  const codepoint = cell.getCodepoint();
+  const valid =
+    Number.isInteger(codepoint) &&
+    codepoint >= 32 &&
+    codepoint <= 0x10ffff &&
+    (codepoint < 0xd800 || codepoint > 0xdfff);
+  return valid ? String.fromCodePoint(codepoint) : ' ';
 }
