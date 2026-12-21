@@ -171,6 +171,60 @@ test('onRender runs after the painting call returns; listeners may write and dis
   expect(later).toBe(1);
 });
 
+test('a failed immediate paint is repaired by a bounded number of frames', async () => {
+  const { term, host, renderer, draws, frame, frames } = await open();
+  const paint = renderer.render.bind(renderer);
+  let failures = 0;
+  renderer.render = (...args) => {
+    if (failures > 0) {
+      failures--;
+      draws.push({ full: !!args[1], opacity: args[4]! });
+      throw new Error('paint failed');
+    }
+    return paint(...args);
+  };
+  const echo = (data: string) => {
+    host.dispatchEvent(
+      new KeyboardEvent('keydown', { key: data, code: `Key${data.toUpperCase()}`, bubbles: true })
+    );
+    expect(() => term.write(data)).toThrow('paint failed'); // synchronous echo paint
+  };
+  const frameThrows = () => {
+    try {
+      frame();
+    } catch {
+      return true;
+    }
+    return false;
+  };
+
+  // Transient: the immediate failure arms one frame, which repaints every row.
+  failures = 1;
+  echo('x');
+  expect(frames.size).toBe(1);
+  expect(frameThrows()).toBe(false);
+  expect(draws.map((d) => d.full)).toEqual([false, true]);
+  expect(frames.size).toBe(0);
+
+  // Persistent: the frame and its single retry fail, then the loop sleeps.
+  draws.length = 0;
+  failures = Number.POSITIVE_INFINITY;
+  echo('y');
+  expect(frameThrows()).toBe(true);
+  expect(frameThrows()).toBe(true);
+  expect(frames.size).toBe(0);
+  for (let i = 0; i < 10; i++) frame();
+  expect(draws).toHaveLength(3);
+
+  // The next change still wakes the loop once the error clears.
+  failures = 0;
+  term.write('z');
+  expect(frames.size).toBe(1);
+  frame();
+  expect(draws).toHaveLength(4);
+  expect(draws.at(-1)?.full).toBe(true);
+});
+
 test('a visible cursor sleeps between blink boundaries; native hide and steady style stop it', async () => {
   const { term, frame, frames, deadlines, draws } = await open({ cursorBlink: true });
   expect(deadlines()).toEqual([530]);
