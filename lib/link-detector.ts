@@ -21,8 +21,8 @@ export class LinkDetector {
     return this.generation;
   }
 
-  // Cache links by position range: `r${row}:${startX}-${endX}`
-  private linkCache = new Map<string, ILink>();
+  // Cache links by range, with the index of the provider that found them.
+  private linkCache = new Map<string, { link: ILink; provider: number }>();
 
   // Track which rows have been scanned to avoid redundant provider calls
   private scannedRows = new Set<number>();
@@ -55,26 +55,23 @@ export class LinkDetector {
       return undefined;
     }
 
-    // Check if any cached link contains this position (fast path)
-    for (const link of this.linkCache.values()) {
-      if (this.isPositionInLink(col, row, link)) {
-        return link;
-      }
-    }
-
-    // Slow path: scan this row if not already scanned
+    // A multi-row link cached while scanning another row must not answer for
+    // this one before every provider has been asked about this row.
     if (!this.scannedRows.has(row)) {
       await this.scanRow(row);
     }
 
-    // Check cache again after scanning
-    for (const link of this.linkCache.values()) {
-      if (this.isPositionInLink(col, row, link)) {
-        return link;
+    // Earlier providers (OSC8) take precedence over later ones (regex).
+    let best: { link: ILink; provider: number } | undefined;
+    for (const entry of this.linkCache.values()) {
+      if (
+        (!best || entry.provider < best.provider) &&
+        this.isPositionInLink(col, row, entry.link)
+      ) {
+        best = entry;
       }
     }
-
-    return undefined;
+    return best?.link;
   }
 
   /**
@@ -82,24 +79,22 @@ export class LinkDetector {
    */
   private async scanRow(row: number): Promise<void> {
     const generation = this.generation;
-    const allLinks: ILink[] = [];
+    const allLinks: { link: ILink; provider: number }[] = [];
 
     // Query all providers
-    for (const provider of this.providers) {
+    for (const [index, provider] of this.providers.entries()) {
       const links = await new Promise<ILink[] | undefined>((resolve) => {
         provider.provideLinks(row, resolve);
       });
 
       if (generation !== this.generation) return;
-      if (links) {
-        allLinks.push(...links);
-      }
+      for (const link of links ?? []) allLinks.push({ link, provider: index });
     }
 
     this.scannedRows.add(row);
     // Cache all discovered links
-    for (const link of allLinks) {
-      this.cacheLink(link);
+    for (const entry of allLinks) {
+      this.cacheLink(entry);
     }
   }
 
@@ -110,15 +105,16 @@ export class LinkDetector {
    * returns hyperlink_id as a boolean (0 or 1), not a unique identifier.
    * The actual unique identifier is the URI which is retrieved separately.
    */
-  private cacheLink(link: ILink): void {
+  private cacheLink(entry: { link: ILink; provider: number }): void {
     // Cache by position range - this uniquely identifies links even when
     // multiple OSC 8 links exist on the same line
-    const { start: s, end: e } = link.range;
-    const cacheKey = `r${s.y}:${s.x}-${e.x}`;
-    // Don't overwrite existing entries - earlier providers (OSC8) take
-    // precedence over later ones (regex) for the same range
-    if (!this.linkCache.has(cacheKey)) {
-      this.linkCache.set(cacheKey, link);
+    const { start: s, end: e } = entry.link.range;
+    const cacheKey = `${s.y}:${s.x}-${e.y}:${e.x}`;
+    // Earlier providers (OSC8) take precedence over later ones (regex) for
+    // the same range, whichever row's scan found it first.
+    const cached = this.linkCache.get(cacheKey);
+    if (!cached || entry.provider < cached.provider) {
+      this.linkCache.set(cacheKey, entry);
     }
   }
 
@@ -172,7 +168,7 @@ export class LinkDetector {
     // Remove cached links in this range
     // This is conservative - we remove any link that touches these rows
     const toDelete: string[] = [];
-    for (const [key, link] of this.linkCache.entries()) {
+    for (const [key, { link }] of this.linkCache.entries()) {
       const { start, end } = link.range;
       if (
         (start.y >= startRow && start.y <= endRow) ||

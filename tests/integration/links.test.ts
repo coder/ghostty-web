@@ -88,26 +88,95 @@ describe('links: plain-text URLs', () => {
       expect(await hover(1, 3)).toBe('text');
     }));
 
-  test('a wrapped URL in scrollback keeps its native wrap flag and whole-row clipped underline', () =>
+  test('a wrapped URL in scrollback keeps its native wrap flag; a clipped edge row underlines whole', () =>
     withLinks(
       { cols: 24, rows: 3, scrollback: 100 },
       async ({ term, activated, underlined, click, hover }) => {
         const url = 'https://[2001:db8::1]:8443/very/long/path';
-        term.write(`${url}\r\n1\r\n2\r\n3\r\n4`);
+        term.write(`a\r\nb\r\n${url}\r\n1\r\n2\r\n3\r\n4`);
         const buffer = term.buffer.active;
-        expect(buffer.baseY).toBeGreaterThan(1);
-        expect([0, 1, 2].map((y) => buffer.getLine(y)?.isWrapped)).toEqual([false, true, false]);
+        expect(buffer.baseY).toBe(5);
+        expect([2, 3, 4].map((y) => buffer.getLine(y)?.isWrapped)).toEqual([false, true, false]);
 
-        // Show the URL's second row at the top of the viewport.
-        term.scrollLines(1 - buffer.baseY);
-        expect(buffer.viewportY).toBe(1);
+        // Clipped at the top: the URL's second row is the viewport's first.
+        term.scrollLines(3 - buffer.baseY);
+        expect(buffer.viewportY).toBe(3);
         expect(await hover(2, 0)).toBe('pointer');
         expect(underlined.at(-1)).toEqual({ startX: 0, startY: 0, endX: 16, endY: 0 });
         await click(16, 0);
         await click(17, 0);
         expect(activated).toEqual([url]);
+
+        // Clipped at the bottom: the URL's first row is the viewport's last.
+        term.scrollLines(-3);
+        expect(buffer.viewportY).toBe(0);
+        expect(await hover(0, 0)).toBe('text');
+        expect(await hover(2, 2)).toBe('pointer');
+        expect(underlined.at(-1)).toEqual({ startX: 0, startY: 2, endX: 23, endY: 2 });
+        await click(20, 2);
+        expect(activated).toEqual([url, url]);
       }
     ));
+
+  for (const order of ['head row first', 'continuation row first'] as const) {
+    test(`OSC 8 on a continuation row outranks the wrapped plain URL, even refused (${order})`, () =>
+      withLinks({ cols: 24, rows: 6 }, async ({ term, activated, underlined, click, hover }) => {
+        const osc8 = (uri: string, text: string) => `\x1b]8;;${uri}\x07${text}\x1b]8;;\x07`;
+        // Each 24-column URL head soft-wraps into OSC 8 text on the next row.
+        term.write(
+          `http://localhost:8080/ab${osc8('https://osc.example/docs', 'docs')}\r\n` +
+            `http://localhost:8080/cd${osc8('javascript:alert(1)', 'evil')}`
+        );
+        const heads: [number, number][] = [
+          [5, 0],
+          [5, 2],
+        ];
+        const continuations: [number, number][] = [
+          [1, 1],
+          [1, 3],
+        ];
+        const cells = heads.flatMap((head, i) =>
+          order === 'head row first' ? [head, continuations[i]] : [continuations[i], head]
+        );
+        const results: Record<string, unknown> = {};
+        for (const [x, y] of cells) {
+          await hover(x, y);
+          activated.length = 0;
+          await click(x, y);
+          results[`${x},${y}`] = [underlined.at(-1), [...activated]];
+        }
+        expect(results).toEqual({
+          '5,0': [{ startX: 0, startY: 0, endX: 3, endY: 1 }, ['http://localhost:8080/abdocs']],
+          '1,1': [{ startX: 0, startY: 1, endX: 3, endY: 1 }, ['https://osc.example/docs']],
+          '5,2': [{ startX: 0, startY: 2, endX: 3, endY: 3 }, ['http://localhost:8080/cdevil']],
+          // The refused OSC 8 link still wins its cells, and opens nothing.
+          '1,3': [{ startX: 0, startY: 3, endX: 3, endY: 3 }, []],
+        });
+      }));
+  }
+
+  test('a URL that runs past the wrapped scan limit is never offered truncated', () =>
+    withLinks({ cols: 80, rows: 40 }, async ({ term, activated, click, hover }) => {
+      // 2644 cells on rows 0-33; the scan reads at most 2048 cells beyond the
+      // hovered row in each direction, so only a row near the middle sees it all.
+      const url = `https://example.com/${'a'.repeat(2500)}?next=https://b.example/${'b'.repeat(100)}`;
+      term.write(url);
+      expect(term.buffer.active.getLine(33)?.isWrapped).toBe(true);
+      expect(term.buffer.active.getLine(34)?.isWrapped).toBe(false);
+
+      // Row 0 sees only the URL's start; row 33 sees the nested URL but not the
+      // start. (Checked first: the full link found from row 16 is cached.)
+      expect(await hover(5, 0)).not.toBe('pointer');
+      expect(await hover(5, 33)).not.toBe('pointer');
+      await click(5, 0);
+      await click(5, 33);
+      expect(activated).toEqual([]);
+
+      expect(await hover(5, 16)).toBe('pointer');
+      await click(5, 16);
+      await click(3, 33);
+      expect(activated).toEqual([url, url]);
+    }));
 
   test('wide and combining glyphs map to the cells they cover', () =>
     withLinks({ cols: 30, rows: 4 }, async ({ term, activated, click, hover }) => {
