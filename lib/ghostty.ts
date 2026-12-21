@@ -163,7 +163,7 @@ export class Ghostty {
       try {
         module = await Ghostty.compileFromPath(path);
       } catch (e) {
-        failures.push(`${describePath(path)}: ${e instanceof Error ? e.message : String(e)}`);
+        failures.push(`${abbreviate(path)}: ${e instanceof Error ? e.message : String(e)}`);
         continue;
       }
       return Ghostty.fromModule(module);
@@ -178,9 +178,10 @@ export class Ghostty {
     if (embedded) return WebAssembly.compile(embedded);
 
     // Messages name the path; an embedded URL would otherwise fill them.
-    const label = describePath(path);
-    const reason = (e: unknown) =>
-      (e instanceof Error ? e.message : String(e)).split(path).join(label);
+    const label = abbreviate(path);
+    // File APIs can include only a prefix of the path, so matching the
+    // original path in their messages is not enough to bound diagnostics.
+    const reason = (e: unknown) => abbreviate(e instanceof Error ? e.message : String(e));
     let wasmBytes: ArrayBuffer | undefined;
     const attempts: string[] = [];
 
@@ -235,9 +236,9 @@ export class Ghostty {
   }
 }
 
-/** A path short enough for an error message; embedded data: URLs are megabytes. */
-function describePath(path: string): string {
-  return path.length <= 120 ? path : `${path.slice(0, 60)}... (${path.length} characters)`;
+/** Limit diagnostics even when a path or loader error contains the embedded module. */
+function abbreviate(value: string): string {
+  return value.length <= 120 ? value : `${value.slice(0, 60)}... (${value.length} characters)`;
 }
 
 /** The bytes of a base64 `data:` URL, or undefined for any other URL. */
@@ -248,8 +249,8 @@ function decodeBase64DataUrl(url: string): Uint8Array<ArrayBuffer> | undefined {
   try {
     binary = atob(url.slice(comma + 1));
   } catch (e) {
-    const message = e instanceof Error ? e.message : String(e);
-    throw new Error(`Invalid base64 WASM URL ${describePath(url)}: ${message}`);
+    const message = abbreviate(e instanceof Error ? e.message : String(e));
+    throw new Error(`Invalid base64 WASM URL ${abbreviate(url)}: ${message}`);
   }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
