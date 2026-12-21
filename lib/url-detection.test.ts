@@ -14,8 +14,7 @@ import type { ILink } from './types';
  */
 function createMockTerminal(lineText: string) {
   const cells = Array.from(lineText).map((char) => ({
-    getChars: () => char,
-    getWidth: () => 1,
+    getCodepoint: () => char.codePointAt(0) || 0,
   }));
 
   return {
@@ -25,7 +24,6 @@ function createMockTerminal(lineText: string) {
           if (y !== 0) return undefined;
           return {
             length: cells.length,
-            isWrapped: false,
             getCell: (x: number) => cells[x],
           };
         },
