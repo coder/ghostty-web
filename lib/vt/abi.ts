@@ -546,7 +546,14 @@ function resolveLayout(r: Resolver) {
     ] as const),
     wide: r.enums('GhosttyCellWide', ['NARROW', 'WIDE', 'SPACER_TAIL', 'SPACER_HEAD'] as const),
     styleColorTag: r.enums('GhosttyStyleColorTag', ['NONE', 'PALETTE', 'RGB'] as const),
-    underline: r.enums('GhosttySgrUnderline', ['NONE'] as const),
+    underline: r.enums('GhosttySgrUnderline', [
+      'NONE',
+      'SINGLE',
+      'DOUBLE',
+      'CURLY',
+      'DOTTED',
+      'DASHED',
+    ] as const),
     mouseAction: r.enums('GhosttyMouseAction', ['PRESS', 'RELEASE', 'MOTION'] as const),
     mouseButton: r.enums('GhosttyMouseButton', [
       'LEFT',
@@ -667,6 +674,7 @@ function resolveLayout(r: Resolver) {
       ...r.struct('GhosttyStyle', {
         fg_color: 0,
         bg_color: 0,
+        underline_color: 0,
         flags: 2,
       }),
       bold: r.bit('GhosttyStyleFlags', ['bold'], 1),
@@ -676,6 +684,7 @@ function resolveLayout(r: Resolver) {
       inverse: r.bit('GhosttyStyleFlags', ['inverse'], 1),
       invisible: r.bit('GhosttyStyleFlags', ['invisible'], 1),
       strikethrough: r.bit('GhosttyStyleFlags', ['strikethrough'], 1),
+      overline: r.bit('GhosttyStyleFlags', ['overline'], 1),
       underline: r.bit('GhosttyStyleFlags', ['underline'], 3),
       colorTag: styleColor.tag,
       colorPalette: styleColor.value + styleColorValue.palette,

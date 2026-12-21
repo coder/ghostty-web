@@ -3,6 +3,27 @@
   "version": "1.1.0",
   "mappings": [
     {
+      "kind": "port",
+      "upstream": "src/font/sprite/draw/special.zig",
+      "symbol": "pub fn underline_curly(",
+      "target": "lib/renderer/decorations.ts",
+      "targetSymbol": "export function drawUnderline("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/renderer/generic.zig",
+      "symbol": "fn rebuildRow(",
+      "target": "lib/renderer.ts",
+      "targetSymbol": "private renderCellText("
+    },
+    {
+      "kind": "native",
+      "upstream": "include/ghostty/vt/style.h",
+      "symbol": "GHOSTTY_STYLE_FLAG_OVERLINE",
+      "target": "lib/vt/bridge.ts",
+      "targetSymbol": "CellFlags.OVERLINE"
+    },
+    {
       "kind": "native",
       "upstream": "include/ghostty/vt/unicode.h",
       "symbol": "size_t ghostty_unicode_grapheme_width(",
