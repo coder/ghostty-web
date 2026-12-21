@@ -14,7 +14,8 @@ import type { ILink } from './types';
  */
 function createMockTerminal(lineText: string) {
   const cells = Array.from(lineText).map((char) => ({
-    getCodepoint: () => char.codePointAt(0) || 0,
+    getChars: () => char,
+    getWidth: () => 1,
   }));
 
   return {
@@ -24,6 +25,7 @@ function createMockTerminal(lineText: string) {
           if (y !== 0) return undefined;
           return {
             length: cells.length,
+            isWrapped: false,
             getCell: (x: number) => cells[x],
           };
         },
@@ -169,6 +171,17 @@ describe('URL Detection', () => {
     expect(links).toBeDefined();
     expect(links?.length).toBe(1);
     expect(links?.[0].text).toBe('tel:+1234567890');
+  });
+
+  test('detects bracketed IPv6 hosts with ports, paths and trailing punctuation', async () => {
+    const links = await getLinks(
+      'Serving (http://[::]:8000/) at https://[2001:db8::1]/api?q=1. or http://[::1]'
+    );
+    expect(links?.map((link) => [link.text, link.range.start.x, link.range.end.x])).toEqual([
+      ['http://[::]:8000/', 9, 25],
+      ['https://[2001:db8::1]/api?q=1', 31, 59],
+      ['http://[::1]', 65, 76],
+    ]);
   });
 
   test('detects magnet: URLs', async () => {

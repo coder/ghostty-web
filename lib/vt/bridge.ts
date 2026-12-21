@@ -1858,9 +1858,20 @@ export class NativeTerminal {
 
   isRowWrapped(row: number): boolean {
     if (!Number.isInteger(row) || row < 0 || row >= this.rows) return false;
+    return this.rowContinuesPrevious(this.L.pointTag.ACTIVE, row);
+  }
+
+  /** Whether a history row continues the previous row (soft wrap); offset 0 = oldest. */
+  isScrollbackRowWrapped(offset: number): boolean {
+    if (!this.validHistory(offset)) return false;
+    return this.rowContinuesPrevious(this.L.pointTag.HISTORY, offset);
+  }
+
+  /** The native WRAP_CONTINUATION flag of row `y` in `tag` row space (pre-validated). */
+  private rowContinuesPrevious(tag: number, y: number): boolean {
     const ex = this.abi.exports;
     const s = this.scratch!;
-    this.gridRef(this.L.pointTag.ACTIVE, 0, row);
+    this.gridRef(tag, 0, y);
     this.abi.check(ex.ghostty_grid_ref_row(s.gridRef, s.out) as number, 'grid_ref_row');
     const raw = this.abi.view().getBigUint64(s.out, true);
     this.abi.check(

@@ -1,0 +1,142 @@
+/**
+ * Plain-text URL detection through a whole Terminal: soft-wrapped URLs use the
+ * native wrap-continuation flag (in history too), hard breaks never join, and
+ * link ranges cover the cells that wide and combining glyphs occupy, for both
+ * hover (pointer cursor and underline range) and Ctrl+click activation.
+ */
+import { describe, expect, test } from 'bun:test';
+import type { Terminal } from '../../lib/index';
+import { withTerminal } from './support/terminal';
+
+type Range = { startX: number; startY: number; endX: number; endY: number } | null;
+
+type Links = {
+  term: Terminal;
+  /** URLs passed to onLinkActivate. */
+  activated: string[];
+  /** Every range the terminal asked the renderer to underline. */
+  underlined: Range[];
+  /** Ctrl+click the 0-based viewport cell. */
+  click: (x: number, y: number) => Promise<void>;
+  /** Move the pointer over the 0-based viewport cell; returns the canvas cursor. */
+  hover: (x: number, y: number) => Promise<string>;
+};
+
+function withLinks(
+  options: { cols: number; rows: number; scrollback?: number },
+  body: (s: Links) => Promise<void>
+): Promise<void> {
+  return withTerminal(options, async ({ term, container }) => {
+    const canvas = container.querySelector('canvas')!;
+    const renderer = term.renderer!;
+    const { width, height } = renderer.getMetrics();
+    canvas.getBoundingClientRect = () => new DOMRect(0, 0, term.cols * width, term.rows * height);
+    const activated: string[] = [];
+    term.options.onLinkActivate = (url) => activated.push(url);
+    const underlined: Range[] = [];
+    const setHoveredLinkRange = renderer.setHoveredLinkRange.bind(renderer);
+    renderer.setHoveredLinkRange = (range) => {
+      underlined.push(range && { ...range });
+      setHoveredLinkRange(range);
+    };
+    const dispatch = (type: string, x: number, y: number, init: MouseEventInit = {}) =>
+      canvas.dispatchEvent(
+        new MouseEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          clientX: (x + 0.5) * width,
+          clientY: (y + 0.5) * height,
+          ...init,
+        })
+      );
+    const click = async (x: number, y: number) => {
+      const init = { button: 0, ctrlKey: true };
+      dispatch('mousedown', x, y, { ...init, buttons: 1 });
+      dispatch('mouseup', x, y, init);
+      dispatch('click', x, y, init);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    };
+    const hover = async (x: number, y: number) => {
+      dispatch('mousemove', x, y);
+      // Outlast the 16 ms hover throttle so the next move is handled at once.
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      return canvas.style.cursor;
+    };
+    await body({ term, activated, underlined, click, hover });
+  });
+}
+
+describe('links: plain-text URLs', () => {
+  test('a soft-wrapped URL is one link on every row, and a full-width hard break ends one', () =>
+    withLinks({ cols: 24, rows: 6 }, async ({ term, activated, underlined, click, hover }) => {
+      const wrapped = 'http://localhost:8080/api/v1/items?id=42';
+      term.write(`go ${wrapped} ok\r\n`);
+      term.write('http://localhost:8080/ab\r\ncdef');
+
+      expect(await hover(5, 1)).toBe('pointer');
+      expect(underlined.at(-1)).toEqual({ startX: 3, startY: 0, endX: 18, endY: 1 });
+      await click(18, 1);
+      await click(3, 0);
+      await click(19, 1);
+      expect(activated).toEqual([wrapped, wrapped]);
+
+      // The 24-column URL fills its row exactly; the next row is not a continuation.
+      activated.length = 0;
+      await click(23, 2);
+      await click(1, 3);
+      expect(activated).toEqual(['http://localhost:8080/ab']);
+      expect(await hover(1, 3)).toBe('text');
+    }));
+
+  test('a wrapped URL in scrollback keeps its native wrap flag and whole-row clipped underline', () =>
+    withLinks(
+      { cols: 24, rows: 3, scrollback: 100 },
+      async ({ term, activated, underlined, click, hover }) => {
+        const url = 'https://[2001:db8::1]:8443/very/long/path';
+        term.write(`${url}\r\n1\r\n2\r\n3\r\n4`);
+        const buffer = term.buffer.active;
+        expect(buffer.baseY).toBeGreaterThan(1);
+        expect([0, 1, 2].map((y) => buffer.getLine(y)?.isWrapped)).toEqual([false, true, false]);
+
+        // Show the URL's second row at the top of the viewport.
+        term.scrollLines(1 - buffer.baseY);
+        expect(buffer.viewportY).toBe(1);
+        expect(await hover(2, 0)).toBe('pointer');
+        expect(underlined.at(-1)).toEqual({ startX: 0, startY: 0, endX: 16, endY: 0 });
+        await click(16, 0);
+        await click(17, 0);
+        expect(activated).toEqual([url]);
+      }
+    ));
+
+  test('wide and combining glyphs map to the cells they cover', () =>
+    withLinks({ cols: 30, rows: 4 }, async ({ term, activated, click, hover }) => {
+      // 🚀 and 日 take two columns each, so the URL starts at column 5.
+      term.write('🚀日 https://例え.jp/cafe\u0301 x\r\n');
+      // 日 does not fit in the last column: a spacer head wraps it to the next row.
+      term.write('https://example.com/abcdefghi日/x');
+
+      await click(5, 0);
+      await click(14, 0); // spacer of 例
+      await click(24, 0); // é (e + U+0301)
+      await click(25, 0);
+      expect(activated).toEqual([
+        'https://例え.jp/cafe\u0301',
+        'https://例え.jp/cafe\u0301',
+        'https://例え.jp/cafe\u0301',
+      ]);
+      expect(await hover(14, 0)).toBe('pointer');
+      expect(await hover(25, 0)).toBe('text');
+
+      activated.length = 0;
+      await click(29, 1); // spacer head
+      await click(1, 2); // spacer of the wrapped 日
+      await click(3, 2);
+      await click(4, 2);
+      expect(activated).toEqual([
+        'https://example.com/abcdefghi日/x',
+        'https://example.com/abcdefghi日/x',
+        'https://example.com/abcdefghi日/x',
+      ]);
+    }));
+});

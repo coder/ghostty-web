@@ -1701,12 +1701,13 @@ export class Terminal implements ITerminalCore {
               const startViewportY = link.range.start.y - top;
               const endViewportY = link.range.end.y - top;
 
-              // Only show underline if link is visible in viewport
+              // Only show underline if link is visible in viewport. A wrapped
+              // link clipped by the viewport covers whole rows at the clipped edge.
               if (startViewportY < this.rows && endViewportY >= 0) {
                 this.renderer.setHoveredLinkRange({
-                  startX: link.range.start.x,
+                  startX: startViewportY < 0 ? 0 : link.range.start.x,
                   startY: Math.max(0, startViewportY),
-                  endX: link.range.end.x,
+                  endX: endViewportY >= this.rows ? this.cols - 1 : link.range.end.x,
                   endY: Math.min(this.rows - 1, endViewportY),
                 });
               } else {

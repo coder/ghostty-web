@@ -856,6 +856,15 @@ export class GhosttyTerminal {
   }
 
   /**
+   * Whether a scrollback line continues the previous line (soft wrap).
+   * @param offset 0 = oldest line, (length-1) = most recent scrollback line
+   */
+  isScrollbackRowWrapped(offset: number): boolean {
+    this.assertLive();
+    return this.impl.isScrollbackRowWrapped(offset);
+  }
+
+  /**
    * Get the hyperlink URI for a cell at the given position.
    * @param row Row index (0-based, in active viewport)
    * @param col Column index (0-based)
