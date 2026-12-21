@@ -1441,6 +1441,7 @@ export class Terminal implements ITerminalCore {
     );
     this.redrawAll = false;
     if (painted) this.queueRenderEvent(painted);
+    this.syncInputPosition();
     this.rendererThread?.wakeupAt(
       Math.min(
         this.renderer.nextCursorBlink,
@@ -1448,6 +1449,26 @@ export class Terminal implements ITerminalCore {
         this.scrollbar?.nextFrame(timestamp) ?? Number.POSITIVE_INFINITY
       )
     );
+  }
+
+  /**
+   * Keep the hidden textarea on the cursor cell: the browser anchors IME
+   * composition and candidate windows to the focused editable element.
+   */
+  private syncInputPosition(): void {
+    const textarea = this.textarea;
+    if (!textarea || !this.canvas || !this.renderer || !this.wasmTerm) return;
+    // The selection manager temporarily places it for the context menu.
+    if (textarea.style.position !== 'absolute') return;
+    const cursor = this.wasmTerm.getCursor();
+    const col = Math.min(Math.max(cursor.x, 0), this.cols - 1);
+    const row = Math.min(Math.max(cursor.y, 0), this.rows - 1);
+    const { charWidth, charHeight } = this.renderer;
+    // Canvas and textarea are siblings, so they share a containing block.
+    const left = `${this.canvas.offsetLeft + col * charWidth}px`;
+    const top = `${this.canvas.offsetTop + row * charHeight}px`;
+    if (textarea.style.left !== left) textarea.style.left = left;
+    if (textarea.style.top !== top) textarea.style.top = top;
   }
 
   /**

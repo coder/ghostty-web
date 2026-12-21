@@ -119,3 +119,99 @@ test('focus reports ignore internal focus moves and disabled stdin, then follow 
   await harness.frame();
   expect((await term.events()).data, 'reenabled-focus-changes').toStrictEqual(['\x1b[I', '\x1b[O']);
 });
+
+test('soft-keyboard commits and IME compositions reach the application once from either focus target', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 20, rows: 3 });
+  const page = harness.page;
+  const cdp = await page.context().newCDPSession(page);
+  // Chromium's IME pipeline: keyCode 229 keydowns, then composition or commitText.
+  const imeKey = () =>
+    cdp.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'Unidentified',
+      windowsVirtualKeyCode: 229,
+    });
+  const compose = (text: string) =>
+    cdp.send('Input.imeSetComposition', {
+      text,
+      selectionStart: text.length,
+      selectionEnd: text.length,
+    });
+  const commit = (text: string) => cdp.send('Input.insertText', { text });
+  for (const target of ['container', 'textarea']) {
+    if (target === 'textarea') await term.clickCell(1, 1);
+    else await page.locator('.host').evaluate((node) => (node as HTMLElement).focus());
+    await term.clearEvents();
+    // Gboard: a digit and a space as commitText with no composition.
+    for (const text of ['1', ' ']) {
+      await imeKey();
+      await commit(text);
+    }
+    // Korean 2-set: each completed syllable commits as the next one starts.
+    for (const [preedit, committed] of [['ㅇ'], ['아'], ['안'], ['ㄴ', '안'], ['녀'], ['녕']]) {
+      await imeKey();
+      if (committed) await commit(committed);
+      await compose(preedit);
+    }
+    await imeKey();
+    await commit('녕');
+    await imeKey();
+    await commit(' ');
+    // Soft-keyboard Enter carries a key name but no physical code.
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyDown',
+      key: 'Enter',
+      code: '',
+      windowsVirtualKeyCode: 13,
+      text: '\r',
+    });
+    await harness.frame();
+    expect((await term.events()).data, `${target}-input`).toStrictEqual([
+      '1',
+      ' ',
+      '안',
+      '녕',
+      ' ',
+      '\r',
+    ]);
+    // Committed composition text must not stay in the terminal's DOM.
+    expect(
+      await page
+        .locator('.host')
+        .evaluate((host) => Array.from(host.childNodes).filter((n) => n.nodeType === 3).length),
+      `${target}-text-nodes`
+    ).toBe(0);
+  }
+});
+
+test('the hidden textarea follows the cursor cell, including after a context menu', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 20, rows: 4 });
+  const page = harness.page;
+  const offset = () =>
+    page.evaluate(() => {
+      const host = document.querySelector('.host')!;
+      const canvas = host.querySelector('canvas')!.getBoundingClientRect();
+      const textarea = host.querySelector('textarea')!.getBoundingClientRect();
+      return { x: textarea.left - canvas.left, y: textarea.top - canvas.top };
+    });
+  const { width, height } = await term.cellMetrics();
+  await term.writeAndSettle('$ abc');
+  expect(await offset(), 'first-row').toStrictEqual({ x: 5 * width, y: 0 });
+  // Host layout changes move the canvas inside its containing block.
+  await page.locator('.host').evaluate((host) => {
+    (host as HTMLElement).style.padding = '12px';
+  });
+  await term.writeAndSettle('\r\n  ');
+  expect(await offset(), 'padded-second-row').toStrictEqual({ x: 2 * width, y: height });
+  const cell = await term.cellCenter(2, 10);
+  await page.mouse.click(cell.x, cell.y, { button: 'right' });
+  // The restore arms on a 10 ms timer; an equal timer queued after it runs later.
+  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 10)));
+  await term.clickCell(1, 1);
+  await harness.frame();
+  expect(await offset(), 'after-context-menu').toStrictEqual({ x: 2 * width, y: height });
+});

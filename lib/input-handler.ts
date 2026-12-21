@@ -295,6 +295,11 @@ export class InputHandler {
     this.forwardedNativeKeys.clear();
     this.resetMouseState();
   };
+  // A focused container (Terminal.focus(), Tab) is itself the editing target:
+  // soft keyboards such as Gboard commit text to it with no usable keydown.
+  private readonly handleContainerBeforeInput = (event: InputEvent): void => {
+    if (event.target === this.container) this.handleBeforeInput(event);
+  };
   private lastKeyDownData: string | null = null;
   private lastKeyDownTime = 0;
   private lastPasteData: string | null = null;
@@ -404,6 +409,9 @@ export class InputHandler {
     if (this.inputElement) {
       this.beforeInputListener = this.handleBeforeInput.bind(this);
       this.inputElement.addEventListener('beforeinput', this.beforeInputListener);
+      if (this.inputElement !== this.container) {
+        this.container.addEventListener('beforeinput', this.handleContainerBeforeInput);
+      }
     }
 
     this.compositionStartListener = this.handleCompositionStart.bind(this);
@@ -712,10 +720,12 @@ export class InputHandler {
     if (event.key === 'Dead' || event.key === 'Process') return;
     const printable = Array.from(event.key).length === 1;
     const modifier = NATIVE_MODIFIER_KEYS[event.code];
+    // Soft keyboards send some named keys (e.g. Enter) without a physical code;
+    // their key names match the code names of the same keys.
     const mapped =
       (event.code.startsWith('Numpad') ? NATIVE_KEYPAD_NAVIGATION[event.key] : undefined) ??
       modifier ??
-      this.mapKeyCode(event.code);
+      this.mapKeyCode(event.code || event.key);
     if (mapped === null && !printable) return;
     const key = mapped ?? Key.UNIDENTIFIED;
     const altGraph = event.getModifierState?.('AltGraph') === true;
@@ -1447,6 +1457,7 @@ export class InputHandler {
 
     if (this.beforeInputListener && this.inputElement) {
       this.inputElement.removeEventListener('beforeinput', this.beforeInputListener);
+      this.container.removeEventListener('beforeinput', this.handleContainerBeforeInput);
       this.beforeInputListener = null;
     }
 
