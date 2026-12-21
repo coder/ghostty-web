@@ -971,6 +971,179 @@ describe('bad cells', () => {
   });
 });
 
+describe('symbol and icon constraints', () => {
+  interface Ink {
+    left: number;
+    right: number;
+    ascent: number;
+    descent: number;
+  }
+  interface Drawn {
+    text: string;
+    /** CSS-pixel ink box as drawn, from the transform at the fillText call. */
+    x0: number;
+    x1: number;
+    y0: number;
+    y1: number;
+    scaled: boolean;
+  }
+
+  const ARROW = '\u2190'; // Arrows block: a symbol without a Nerd Font rule
+  const cell = (text: string, grapheme_len = 0): GhosttyCell => ({
+    ...BLANK,
+    codepoint: text === ' ' ? 0 : text.codePointAt(0)!,
+    grapheme_len,
+  });
+
+  /**
+   * A renderer with 10x20 cells (baseline 15) whose context measures `glyphs`
+   * with the given ink (other text has none) and records every drawn ink box.
+   */
+  function constrainedRenderer(
+    glyphs: Record<string, Ink>,
+    metrics: Partial<FontMetrics> = {},
+    dpr = 1
+  ) {
+    const renderer = new CanvasRenderer(document.createElement('canvas'), {
+      devicePixelRatio: dpr,
+    });
+    (renderer as unknown as { metrics: FontMetrics }).metrics = {
+      width: 10,
+      height: 20,
+      baseline: 15,
+      ...metrics,
+    };
+    const ctx = (renderer as unknown as { ctx: CanvasRenderingContext2D }).ctx;
+    let m = [1, 1, 0, 0];
+    ctx.setTransform = ((a: number, _b: number, _c: number, d: number, e: number, f: number) => {
+      m = [a, d, e, f];
+    }) as CanvasRenderingContext2D['setTransform'];
+    ctx.measureText = (text: string) => {
+      const ink =
+        glyphs[text] ?? (text === 'H' ? { left: 0, right: 7, ascent: 7, descent: 0 } : null);
+      return {
+        width: 10,
+        actualBoundingBoxLeft: ink?.left ?? 0,
+        actualBoundingBoxRight: ink?.right ?? 0,
+        actualBoundingBoxAscent: ink?.ascent ?? 0,
+        actualBoundingBoxDescent: ink?.descent ?? 0,
+      } as TextMetrics;
+    };
+    const drawn: Drawn[] = [];
+    ctx.fillText = (text: string, x: number, y: number) => {
+      const ink = glyphs[text];
+      if (!ink) return;
+      const [a, d, e, f] = m;
+      drawn.push({
+        text,
+        x0: (e + a * (x - ink.left)) / dpr,
+        x1: (e + a * (x + ink.right)) / dpr,
+        y0: (f + d * (y - ink.ascent)) / dpr,
+        y1: (f + d * (y + ink.descent)) / dpr,
+        scaled: a !== dpr || d !== dpr,
+      });
+    };
+    return { renderer, drawn };
+  }
+
+  function render(
+    renderer: CanvasRenderer,
+    rows: GhosttyCell[][],
+    extra: Partial<IRenderable> = {}
+  ) {
+    renderer.render(
+      { ...cleanScreen(rows[0].length, rows.length), getLine: (y) => rows[y], ...extra },
+      true,
+      0,
+      undefined,
+      0
+    );
+  }
+
+  // 18 px wide: overflows one 10 px cell, fits two.
+  const WIDE_ARROW: Ink = { left: 0, right: 18, ascent: 12, descent: 2 };
+
+  test('a symbol shrinks into its cell before text and in the last column, and may use a following space', () => {
+    for (const dpr of [1, 1.5]) {
+      const { renderer, drawn } = constrainedRenderer({ [ARROW]: WIDE_ARROW }, {}, dpr);
+      try {
+        render(renderer, [[cell(ARROW), cell('z'), cell(ARROW), cell(' '), cell(ARROW)]]);
+        const [beforeText, beforeSpace, lastColumn] = drawn;
+        expect(drawn).toHaveLength(3);
+        expect(beforeText.x0).toBeCloseTo(0, 9);
+        expect(beforeText.x1).toBeCloseTo(10, 9);
+        // Two cells fit the glyph: no scaling, still inside cells 2-3.
+        expect(beforeSpace.x0).toBeCloseTo(20, 9);
+        expect(beforeSpace.x1).toBeCloseTo(38, 9);
+        expect(beforeSpace.scaled).toBe(false);
+        expect(lastColumn.x0).toBeCloseTo(40, 9);
+        expect(lastColumn.x1).toBeCloseTo(50, 9);
+        for (const box of drawn) {
+          expect(box.y0).toBeGreaterThanOrEqual(0);
+          expect(box.y1).toBeLessThanOrEqual(20);
+        }
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+
+  test('sprites, emoji, grapheme clusters and text draw unchanged', () => {
+    const cluster = `${ARROW}\u20dd`;
+    const glyphs = Object.fromEntries(
+      ['\u2500', '\u{1F600}', 'A', cluster].map((text) => [text, WIDE_ARROW])
+    );
+    const { renderer, drawn } = constrainedRenderer(glyphs);
+    try {
+      const emoji = { ...cell('\u{1F600}'), width: 2 };
+      const row = [cell('\u2500'), emoji, { ...BLANK, width: 0 }, cell('A'), cell(ARROW, 1)];
+      render(renderer, [row], { getGraphemeString: () => cluster });
+      expect(drawn.map((d) => d.text)).toEqual(['\u2500', '\u{1F600}', 'A', cluster]);
+      for (const [i, box] of drawn.entries()) {
+        expect(box.scaled).toBe(false);
+        expect(box.x0).toBe([0, 10, 30, 40][i]);
+      }
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('icon heights come from the font metrics when supplied', () => {
+    // U+2630 uses a Nerd Font cover rule: 5% padding, single-cell icon height.
+    const glyphs = { '\u2630': { left: 0, right: 10, ascent: 10, descent: 0 } };
+    const heightWith = (metrics: Partial<FontMetrics>) => {
+      const { renderer, drawn } = constrainedRenderer(glyphs, metrics);
+      try {
+        render(renderer, [[cell('\u2630'), cell('z')]]);
+        return drawn[0].y1 - drawn[0].y0;
+      } finally {
+        renderer.dispose();
+      }
+    };
+    expect(heightWith({ iconHeightSingle: 8 })).toBeCloseTo(0.9 * 8, 9);
+    // Without it: (2 * cap height + face height) / 3 with cap height 7, so
+    // the 90% face width bounds the cover scale instead.
+    expect(heightWith({})).toBeCloseTo(0.9 * 10, 9);
+  });
+
+  test('a tall symbol shrunk into its cell is not redrawn into the row above', () => {
+    // Unscaled it reaches 3 px above row 1; shrunk into one cell its top is
+    // 3.2 px below the row's top edge.
+    const tall = { left: 0, right: 18, ascent: 18, descent: 10 };
+    const { renderer, drawn } = constrainedRenderer({ [ARROW]: tall });
+    try {
+      render(renderer, [
+        [cell(' '), cell(' ')],
+        [cell(ARROW), cell('z')],
+      ]);
+      expect(drawn).toHaveLength(1);
+      expect(drawn[0].y0).toBeGreaterThanOrEqual(20);
+    } finally {
+      renderer.dispose();
+    }
+  });
+});
+
 describe('selection repaint', () => {
   /** An open 8x6 Terminal with a hidden cursor; `frame()` renders incrementally and returns the repainted rows. */
   async function withSelection(

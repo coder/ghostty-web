@@ -11,6 +11,13 @@
  */
 
 import type { ITheme } from './interfaces';
+import {
+  type ConstraintMetrics,
+  type GlyphPlacement,
+  constraintWidth,
+  glyphConstraint,
+  placeGlyph,
+} from './renderer/glyph-constraint';
 import { readState } from './renderer/state';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink } from './types';
@@ -83,6 +90,17 @@ export interface FontMetrics {
   width: number; // Character cell width in CSS pixels
   height: number; // Character cell height in CSS pixels
   baseline: number; // Distance from top to text baseline
+  /**
+   * Primary face metrics that size symbols and Nerd Font icons (Ghostty
+   * Metrics.zig face_width, face_height, face_y, icon_height and
+   * icon_height_single), in CSS pixels. When absent the cell box stands in
+   * for the face and icon heights follow Ghostty's defaults.
+   */
+  faceWidth?: number;
+  faceHeight?: number;
+  faceY?: number;
+  iconHeight?: number;
+  iconHeightSingle?: number;
 }
 
 // ============================================================================
@@ -167,6 +185,12 @@ export class CanvasRenderer {
 
   // Measured ink ascent per font and text (see mayReachRowAbove)
   private inkAscents = new Map<string, number>();
+  // Placement of constrained symbols per font, text and constraint width for
+  // the current metrics (see constrainedGlyph); null when drawn unchanged
+  private glyphPlacements = new Map<string, GlyphPlacement | null>();
+  // Constraint metrics derived from `metrics`; a new metrics object (font,
+  // size or remeasure) also drops glyphPlacements (see constraintMetrics)
+  private glyphMetrics?: { source: FontMetrics; value: ConstraintMetrics };
 
   // Selection manager (for rendering selection)
   private selectionManager?: SelectionManager;
@@ -752,8 +776,8 @@ export class CanvasRenderer {
     if (below) {
       for (let x = 0; x < below.length; x++) {
         const cell = below[x];
-        if (cell.width === 0 || !this.mayReachRowAbove(cell, x, y + 1)) continue;
-        this.renderCellText(cell, x, y + 1);
+        if (cell.width === 0 || !this.mayReachRowAbove(cell, x, y + 1, below)) continue;
+        this.renderCellText(cell, x, y + 1, undefined, below);
       }
     }
   }
@@ -763,7 +787,7 @@ export class CanvasRenderer {
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
-      this.renderCellText(cell, x, y);
+      this.renderCellText(cell, x, y, undefined, line);
     }
   }
 
@@ -817,11 +841,19 @@ export class CanvasRenderer {
    * and anti-aliasing exceeds the baseline offset. This only limits which cells
    * pass 3 redraws; it is evaluated identically in every frame.
    */
-  private mayReachRowAbove(cell: GhosttyCell, x: number, y: number): boolean {
+  private mayReachRowAbove(
+    cell: GhosttyCell,
+    x: number,
+    y: number,
+    line: readonly GhosttyCell[]
+  ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
     const text = this.cellText(cell, x, y);
+    const margin = 1 / this.devicePixelRatio + this.fontSize / 16;
+    const placement = this.constrainedGlyph(cell, x, line, font, text);
+    if (placement) return placement.inkTop < margin;
     const key = `${font}\n${text}`;
     let ascent = this.inkAscents.get(key);
     if (ascent === undefined) {
@@ -832,8 +864,79 @@ export class CanvasRenderer {
       ascent = Number.isFinite(measured) ? measured : Number.POSITIVE_INFINITY;
       this.inkAscents.set(key, ascent);
     }
-    const margin = 1 / this.devicePixelRatio + this.fontSize / 16;
     return ascent + margin > this.metrics.baseline;
+  }
+
+  /**
+   * Constraint metrics for the current font. Fields missing from `metrics`
+   * use the cell box as the face, `icon_height = face_height` and
+   * `icon_height_single = (2 * cap_height + face_height) / 3` (Metrics.zig).
+   */
+  private constraintMetrics(): ConstraintMetrics {
+    const m = this.metrics;
+    if (this.glyphMetrics?.source === m) return this.glyphMetrics.value;
+    const faceHeight = m.faceHeight ?? m.height;
+    let iconHeightSingle = m.iconHeightSingle;
+    if (iconHeightSingle === undefined) {
+      const font = this.ctx.font;
+      this.ctx.font = `${this.fontSize}px ${this.fontFamily}`;
+      const cap = this.ctx.measureText('H').actualBoundingBoxAscent;
+      this.ctx.font = font;
+      iconHeightSingle = Number.isFinite(cap) && cap > 0 ? (2 * cap + faceHeight) / 3 : faceHeight;
+    }
+    const value: ConstraintMetrics = {
+      cellWidth: m.width,
+      cellHeight: m.height,
+      faceWidth: m.faceWidth ?? m.width,
+      faceHeight,
+      faceY: m.faceY ?? 0,
+      iconHeight: m.iconHeight ?? faceHeight,
+      iconHeightSingle,
+    };
+    this.glyphMetrics = { source: m, value };
+    this.glyphPlacements.clear();
+    return value;
+  }
+
+  /**
+   * Placement of a single-codepoint symbol or Nerd Font icon scaled and
+   * aligned into its cell(s) from its measured ink (glyph-constraint.ts), or
+   * null to draw the cell's text unchanged. Without its row the glyph is
+   * limited to its own cells.
+   */
+  private constrainedGlyph(
+    cell: GhosttyCell,
+    x: number,
+    line: readonly GhosttyCell[] | undefined,
+    font: string,
+    text: string
+  ): GlyphPlacement | null {
+    if (cell.grapheme_len > 0) return null;
+    const constraint = glyphConstraint(cell.codepoint);
+    if (!constraint) return null;
+    const cells = line ? constraintWidth(line, x, line.length) : cell.width > 1 ? 2 : 1;
+    const metrics = this.constraintMetrics();
+    const key = `${font}\n${text}\n${cells}`;
+    let placement = this.glyphPlacements.get(key);
+    if (placement === undefined) {
+      if (this.glyphPlacements.size >= 4096) this.glyphPlacements.clear();
+      this.ctx.font = font;
+      const ink = this.ctx.measureText(text);
+      placement = placeGlyph(
+        constraint,
+        {
+          left: ink.actualBoundingBoxLeft,
+          right: ink.actualBoundingBoxRight,
+          ascent: ink.actualBoundingBoxAscent,
+          descent: ink.actualBoundingBoxDescent,
+        },
+        metrics,
+        this.metrics.baseline,
+        cells
+      );
+      this.glyphPlacements.set(key, placement);
+    }
+    return placement;
   }
 
   /**
@@ -879,7 +982,13 @@ export class CanvasRenderer {
    * Render a cell's text and decorations (Pass 2 of two-pass rendering)
    * Selection foreground color is applied here to match the selection background.
    */
-  private renderCellText(cell: GhosttyCell, x: number, y: number, colorOverride?: string): void {
+  private renderCellText(
+    cell: GhosttyCell,
+    x: number,
+    y: number,
+    colorOverride?: string,
+    line?: readonly GhosttyCell[]
+  ): void {
     const cellX = x * this.metrics.width;
     const cellY = y * this.metrics.height;
     const cellWidth = this.metrics.width * cell.width;
@@ -893,7 +1002,8 @@ export class CanvasRenderer {
     const isSelected = this.isInSelection(x, y);
 
     // Set text style
-    this.ctx.font = this.cellFont(cell);
+    const font = this.cellFont(cell);
+    this.ctx.font = font;
 
     // Set text color - use override, selection foreground, or normal color
     if (colorOverride) {
@@ -926,7 +1036,25 @@ export class CanvasRenderer {
     const textY = cellY + this.metrics.baseline;
 
     // Get the character to render - use grapheme lookup for complex scripts
-    this.ctx.fillText(this.cellText(cell, x, y), textX, textY);
+    const text = this.cellText(cell, x, y);
+    const placement = this.constrainedGlyph(cell, x, line, font, text);
+    if (placement) {
+      // Text is drawn under the plain devicePixelRatio scale set by the
+      // caller; scale the glyph about its pen origin, then restore it.
+      const dpr = this.devicePixelRatio;
+      this.ctx.setTransform(
+        dpr * placement.scaleX,
+        0,
+        0,
+        dpr * placement.scaleY,
+        dpr * (cellX + placement.x),
+        dpr * (cellY + placement.y)
+      );
+      this.ctx.fillText(text, 0, 0);
+      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    } else {
+      this.ctx.fillText(text, textX, textY);
+    }
 
     // Reset alpha
     if (cell.flags & CellFlags.FAINT) {
@@ -1041,7 +1169,7 @@ export class CanvasRenderer {
             this.ctx.rect(left, top, right - left, bottom - top);
             this.ctx.clip();
             this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-            this.renderCellText(line[x], x, y, this.theme.cursorAccent);
+            this.renderCellText(line[x], x, y, this.theme.cursorAccent, line);
           }
         }
         break;

@@ -99,6 +99,55 @@
       "symbol": "pub fn deinit",
       "target": "lib/apprt/surface.ts",
       "targetSymbol": "export class BrowserSurface"
+    },
+    {
+      "kind": "port",
+      "upstream": "src/font/Glyph.zig",
+      "symbol": "pub fn constrain(",
+      "target": "lib/renderer/glyph-constraint.ts",
+      "targetSymbol": "export function constrain("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/renderer/cell.zig",
+      "symbol": "pub fn constraintWidth(",
+      "target": "lib/renderer/glyph-constraint.ts",
+      "targetSymbol": "export function constraintWidth("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/build/uucode_config.zig",
+      "symbol": "const IsSymbolComponent",
+      "target": "lib/renderer/glyph-constraint.ts",
+      "targetSymbol": "export function isSymbol("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/renderer/generic.zig",
+      "symbol": "fn addGlyph(",
+      "target": "lib/renderer/glyph-constraint.ts",
+      "targetSymbol": "export function glyphConstraint("
+    },
+    {
+      "kind": "browser-adapter",
+      "upstream": "src/font/face/coretext.zig",
+      "symbol": "pub fn renderGlyph(",
+      "target": "lib/renderer/glyph-constraint.ts",
+      "targetSymbol": "export function placeGlyph("
+    },
+    {
+      "kind": "generated",
+      "upstream": "src/font/nerd_font_tables.zig",
+      "symbol": "pub fn Tables(",
+      "target": "lib/renderer/glyph-constraint-tables.ts",
+      "targetSymbol": "export const NERD_FONT_RUNS"
+    },
+    {
+      "kind": "generated",
+      "upstream": "src/font/sprite/Face.zig",
+      "symbol": "const ranges: []const Range",
+      "target": "lib/renderer/glyph-constraint-tables.ts",
+      "targetSymbol": "export const SPRITE_RANGES"
     }
   ]
 }
