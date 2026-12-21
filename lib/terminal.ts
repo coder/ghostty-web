@@ -1510,7 +1510,7 @@ export class Terminal implements ITerminalCore {
   }
 
   /** Immediate paints and scheduled frames share one set of visual deadlines. */
-  private render(force = false, timestamp = performance.now()): void {
+  private render(force = false, timestamp = performance.now(), scheduled = false): void {
     if (!this.visible || !this.renderer || !this.wasmTerm) return;
     if (Number.isFinite(this.wasmTerm.renderHoldDeadline) && this.wasmTerm.isPresentationHeld()) {
       // Don't carry an old hover or a partially started drag into a held frame.
@@ -1521,14 +1521,29 @@ export class Terminal implements ITerminalCore {
     const full = force || this.redrawAll;
     // If a paint fails partway through, the retry must also repair clean rows.
     this.redrawAll = true;
-    const painted = this.renderer.render(
-      this.wasmTerm,
-      full,
-      this.viewportY,
-      this,
-      this.scrollbar?.getOpacity(timestamp) ?? 0,
-      timestamp
-    );
+    let painted: { start: number; end: number } | undefined;
+    try {
+      painted = this.renderer.render(
+        this.wasmTerm,
+        full,
+        this.viewportY,
+        this,
+        this.scrollbar?.getOpacity(timestamp) ?? 0,
+        timestamp
+      );
+    } catch (error) {
+      // An immediate paint has no frame behind it to retry, so hand the repair
+      // to the renderer thread. Its bounded retry stops a persistent error from
+      // spinning; a scheduled frame must not wake itself here or it would loop.
+      if (!scheduled) {
+        try {
+          this.rendererThread?.wakeup();
+        } catch {
+          // Report the paint error, not a scheduling failure.
+        }
+      }
+      throw error;
+    }
     this.redrawAll = false;
     if (painted) this.queueRenderEvent(painted);
     this.queueCellSync();
@@ -1634,7 +1649,7 @@ export class Terminal implements ITerminalCore {
     if (!this.visible || this.resizeDepth || this.isDisposed || !this.isOpen) return;
     if (!this.rendererThread) {
       this.rendererThread = new RendererThread((timestamp) => {
-        this.render(false, timestamp);
+        this.render(false, timestamp, true);
         this.surface?.sync();
         if (this.isDisposed || !this.wasmTerm) return;
         const cursor = this.wasmTerm.getCursor();
