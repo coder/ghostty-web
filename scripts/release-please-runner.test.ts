@@ -10,6 +10,12 @@ describe('release-please config', () => {
     expect(config.prerelease).toBe(true);
     expect(config['prerelease-type']).toBe('rc.0');
   });
+
+  test('leaves tags and GitHub releases to the release workflow', () => {
+    const config = JSON.parse(readFileSync('release-please-config.json', 'utf8'));
+
+    expect(config['skip-github-release']).toBe(true);
+  });
 });
 
 describe('release-please runner output formatting', () => {

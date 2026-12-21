@@ -46,18 +46,6 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: bun run release-please
 
-      - name: Dispatch publish workflow for stable release
-        if: steps.release-please.outputs.releases_created == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAGS: ${{ steps.release-please.outputs.release_tags }}
-        run: |
-          set -euo pipefail
-          for tag in $RELEASE_TAGS; do
-            echo "Dispatching publish.yml for $tag"
-            gh workflow run publish.yml --ref "$tag" --field "tag=$tag"
-          done
-
       - name: Dispatch checks for release PR branches
         if: steps.release-please.outputs.prs_created == 'true'
         env:

@@ -3,9 +3,10 @@
   "release-type": "node",
   "include-component-in-tag": false,
   "include-v-in-tag": true,
+  "skip-github-release": true,
   "bump-minor-pre-major": true,
   "pull-request-title-pattern": "chore(release): ${version}",
-  "pull-request-header": "The next ghostty-web release candidate. Merging this PR creates a prerelease tag and GitHub Release, then starts the publish pipeline.",
+  "pull-request-header": "The next ghostty-web release candidate. After merging, run the release workflow on main with this version and the merge commit.",
   "pull-request-footer": "Maintained by the release-please workflow. Manual edits to generated release notes may be overwritten.",
   "changelog-sections": [
     {

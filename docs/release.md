@@ -1,23 +1,32 @@
 # Release runbook
 
-## Automated flow
+## Flow
 
 1. Pull requests must use a Conventional Commit title such as `feat(renderer): add cursor support`.
 2. Repository settings should allow squash merges only and configure the squash commit title to use the pull request title.
 3. After changes land on `main`, `.github/workflows/release-please.yml` opens or updates one Release Please PR.
-4. Merging the Release Please PR creates one `vX.Y.Z-rc.N` tag and a GitHub prerelease while this RC configuration is enabled. The first expected release candidate is `v0.5.0-rc.0`.
-5. The Release Please workflow explicitly dispatches `.github/workflows/publish.yml` for the tag because workflows created with `GITHUB_TOKEN` do not reliably trigger follow-up workflows automatically.
-6. `publish.yml` waits for a maintainer to approve the run in the `npm-release` environment, then validates the tag and source versions, runs the release quality gates, publishes `ghostty-web`, then publishes `@ghostty-web/demo` with its `ghostty-web` dependency pinned to the exact release version.
+4. Merging the Release Please PR sets the version in `package.json`, `demo/package.json`, `flake.nix`, and `CHANGELOG.md`: `X.Y.Z-rc.N` while this RC configuration is enabled. The first expected release candidate is `0.5.0-rc.0`.
+5. Run the `release` workflow on `main` (Actions → release → Run workflow) with:
+   - `version`: `vX.Y.Z` or `vX.Y.Z-rc.N`, matching `package.json` at the commit.
+   - `commit`: the full SHA of the merged Release Please commit on `main`.
+
+   From the command line:
+
+   ```sh
+   gh workflow run release.yml --ref main \
+     -f version=v0.5.0-rc.0 -f commit="$(git rev-parse origin/main)"
+   ```
+
+6. A member of `ghostty-web-maintainers` other than the person who started the run approves the `release-approval` deployment.
+7. The workflow tags the commit, runs the release quality gates, publishes `ghostty-web`, then `@ghostty-web/demo` with its `ghostty-web` dependency pinned to the exact release version, creates the GitHub release from the changelog, and labels the Release Please PR `autorelease: tagged`.
 
 ## Next publishes
 
-`.github/workflows/publish.yml` also publishes `ghostty-web@next` and `@ghostty-web/demo@next` after successful CI on `main`, from the `npm-next` environment. Release-only squash commits whose subject matches `chore(release): ...` are skipped so version/changelog-only release PR merges do not create noisy prereleases.
-
-Stable, release-candidate, and `next` publishing intentionally live in this single workflow file because npm trusted publishing is configured against a workflow identity.
+`.github/workflows/publish.yml` publishes `ghostty-web@next` and `@ghostty-web/demo@next` after successful CI on `main`, from the `npm-next` environment. Release-only squash commits whose subject matches `chore(release): ...` are skipped so version/changelog-only release PR merges do not create noisy prereleases.
 
 ## Release candidate rollout
 
-The Release Please config intentionally uses the `prerelease` versioning strategy with `prerelease-type: rc.0` so the next release PR should produce `0.5.0-rc.0` instead of `0.5.0`. The publish workflow derives the npm dist-tag from prerelease versions, so `0.5.0-rc.0` publishes under the `rc` tag rather than `latest`.
+The Release Please config intentionally uses the `prerelease` versioning strategy with `prerelease-type: rc.0` so the next release PR should produce `0.5.0-rc.0` instead of `0.5.0`. The release workflow publishes `-rc.N` versions under the `rc` dist-tag rather than `latest`, and marks their GitHub release as a prerelease.
 
 When the pipeline has been test-driven successfully and maintainers are ready for a stable release, remove the prerelease settings from `release-please-config.json` so the next Release Please PR can promote to a normal `0.5.0` release.
 
@@ -28,13 +37,11 @@ When the pipeline has been test-driven successfully and maintainers are ready fo
 ## Manual recovery
 
 - Rerun `Release Please` on `main` to recreate or update a release PR.
-- Dispatch `publish.yml` manually with an existing `vX.Y.Z-rc.N` or `vX.Y.Z` tag to retry npm publishing. The run needs the same approval.
-- Publish jobs are idempotent: if a package version already exists on npm, the workflow skips publishing and attempts to repair the matching dist-tag (`rc` for `0.5.0-rc.0`, `latest` for stable versions).
+- Run the `release` workflow again with the same version and commit to retry a release. Steps that already completed are skipped: an existing tag at that commit, package versions already on npm, and an existing GitHub release.
+- Release Please opens the next release PR once the merged one is labeled `autorelease: tagged`.
 
 ## Required admin setup
 
-Before the first automated stable release:
-
-- Configure npm trusted publishers for both `ghostty-web` and `@ghostty-web/demo` for `.github/workflows/publish.yml`, one for each of the `npm-release` and `npm-next` environments.
+- Configure npm trusted publishers for both `ghostty-web` and `@ghostty-web/demo`: `publish.yml` with the `npm-next` environment, and `release.yml` with the `npm-release` environment.
 - Enable squash merging, disable merge commits and rebase merging, and set squash commit titles to use the pull request title.
 - Require the `pr-title`, `fmt`, `lint`, `type check`, `test`, and `build` checks before merge; require merge-group variants too if merge queue is enabled.

@@ -1,0 +1,361 @@
+name: release
+run-name: release ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, e.g. v0.5.0 or v0.5.0-rc.0. Must match package.json at the commit
+        required: true
+        type: string
+      commit:
+        description: Full SHA of the commit on main to release
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: check the request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.repository == 'coder/ghostty-web'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the request
+        env:
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || fail "This workflow only runs on main, not on $GITHUB_REF."
+          [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "version must look like v1.2.3 or v1.2.3-rc.0, got '$VERSION'."
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "commit must be a full 40-character SHA, got '$COMMIT'."
+          git merge-base --is-ancestor "$COMMIT" "$GITHUB_SHA" || fail "$COMMIT is not on main."
+
+          version="${VERSION#v}"
+          check() { [[ "$2" == "$version" ]] || fail "$1 has version '$2' at $COMMIT, not $version."; }
+          check package.json "$(git show "$COMMIT:package.json" | jq -r .version)"
+          check demo/package.json "$(git show "$COMMIT:demo/package.json" | jq -r .version)"
+          check flake.nix "$(git show "$COMMIT:flake.nix" | sed -n '/version = "[^"]*";/{s/.*version = "\([^"]*\)";.*/\1/p;q}')"
+
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          echo "Releasing [$COMMIT]($url/commit/$COMMIT) as $VERSION." >> "$GITHUB_STEP_SUMMARY"
+
+  approve:
+    name: approve and tag the release
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-approval
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Check the tag
+        id: check
+        env:
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]] || fail "version must look like v1.2.3 or v1.2.3-rc.0, got '$VERSION'."
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "commit must be a full 40-character SHA, got '$COMMIT'."
+          git merge-base --is-ancestor "$COMMIT" "$GITHUB_SHA" || fail "$COMMIT is not on main."
+
+          # A re-run finds the tag that the first attempt created.
+          if existing="$(git rev-parse --verify --quiet "refs/tags/$VERSION^{commit}")"; then
+            [[ "$existing" == "$COMMIT" ]] || fail "Tag $VERSION already exists at $existing, not at $COMMIT."
+            echo "Tag $VERSION already exists at $COMMIT."
+            echo "create=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          base="${VERSION%%-*}"
+          latest="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [[ -n "$latest" ]]; then
+            printf '%s\n' "$latest" "$base" | sort -V -C || fail "$VERSION is older than $latest, the latest release."
+            [[ "$base" != "$latest" ]] || fail "$latest is already released."
+            git merge-base --is-ancestor "$latest" "$COMMIT" || fail "$COMMIT is older than the commit released as $latest."
+          fi
+          if [[ "$VERSION" == *-rc.* ]]; then
+            candidate="$(git tag --list "$base-rc.*" | sed 's/.*-rc\.//' | grep -E '^[0-9]+$' | sort -n | tail -n 1 || true)"
+            [[ -z "$candidate" || "${VERSION##*-rc.}" -gt "$candidate" ]] || fail "$VERSION is not newer than $base-rc.$candidate."
+          fi
+
+          echo "create=true" >> "$GITHUB_OUTPUT"
+
+      - name: Generate release App token
+        id: app_token
+        if: steps.check.outputs.create == 'true'
+        uses: coder/github-app-token-action@00eaec58ee1bfea9c8b48655b7ab7470b07739e5 # main 2026-11-17
+        with:
+          client-id: ${{ secrets.CODER_RELEASE_PUBLISHER_APP_ID }}
+          kms-key: ${{ secrets.CODER_RELEASE_PUBLISHER_APP_KMS_KEY }}
+          workload-identity-provider: ${{ secrets.APP_KEYS_WORKLOAD_ID_PROVIDER }}
+          owner: coder
+          repositories: ghostty-web
+          permissions: |
+            contents: write
+            workflows: write
+
+      - name: Create the tag
+        if: steps.check.outputs.create == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          tag_object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" \
+            -f tag="$VERSION" -f message="Release $VERSION" -f object="$COMMIT" -f type=commit \
+            --jq .sha)"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$VERSION" -f sha="$tag_object" >/dev/null
+          echo "Created tag $VERSION at $COMMIT."
+
+  package:
+    name: package
+    needs: approve
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ inputs.version }}
+          persist-credentials: false
+
+      - name: Check the tag is at the approved commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]] || { echo "::error::The tag is not at $COMMIT."; exit 1; }
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@f4d14e03ff726c06358e5557344e1da148b56cf7 # v1.2.2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check formatting
+        run: bun run fmt
+
+      - name: Run linter
+        run: bun run lint
+
+      - name: Check types
+        run: bun run typecheck
+
+      - name: Fetch manifest-pinned WASM before tests
+        run: bun run build:wasm
+
+      - name: Run tests
+        run: bun test
+
+      - name: Build library
+        run: bun run build
+
+      - name: Check WASM size
+        run: |
+          SIZE=$(stat -c%s ghostty-vt.wasm)
+          echo "WASM size: $SIZE bytes"
+          if [ "$SIZE" -gt 1048576 ]; then
+            echo "❌ Error: native libghostty-vt WASM exceeds the reviewed 1 MiB limit"
+            exit 1
+          fi
+
+      - name: Setup Node.js for npm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.1'
+
+      - name: Pack ghostty-web
+        run: |
+          mkdir -p "$RUNNER_TEMP/packages"
+          npm pack --pack-destination "$RUNNER_TEMP/packages"
+
+      - name: Pin demo package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          const version = process.env.VERSION.replace(/^v/, '');
+          const path = 'demo/package.json';
+          const pkg = JSON.parse(fs.readFileSync(path, 'utf8'));
+          pkg.version = version;
+          pkg.dependencies['ghostty-web'] = version;
+          fs.writeFileSync(path, JSON.stringify(pkg, null, 2) + '\n');
+          console.log(`Pinned @ghostty-web/demo to ghostty-web ${version}`);
+          NODE
+
+      - name: Pack @ghostty-web/demo
+        working-directory: demo
+        run: npm pack --pack-destination "$RUNNER_TEMP/packages"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages/*.tgz
+          if-no-files-found: error
+
+  verify:
+    name: verify the packages
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages
+
+      - name: Check the package manifests
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          version="${VERSION#v}"
+          cd "$RUNNER_TEMP/packages"
+          check() {
+            local file="$1" filter="$2" expected="$3" actual
+            [[ -f "$file" ]] || fail "$file is missing."
+            [[ -z "$(tar -tzf "$file" | sort | uniq -d)" ]] || fail "$file has duplicate entries."
+            actual="$(tar -xzOf "$file" package/package.json | jq -c "$filter")"
+            [[ "$actual" == "$expected" ]] || fail "$file declares $actual, not $expected."
+          }
+          check "ghostty-web-$version.tgz" '{name, version}' \
+            "$(jq -cn --arg version "$version" '{name: "ghostty-web", version: $version}')"
+          check "ghostty-web-demo-$version.tgz" '{name, version, dependency: .dependencies["ghostty-web"]}' \
+            "$(jq -cn --arg version "$version" '{name: "@ghostty-web/demo", version: $version, dependency: $version}')"
+          [[ "$(find . -type f | wc -l)" -eq 2 ]] || fail "Expected two packages, found: $(find . -type f | sort | paste -sd ' ' -)"
+
+  publish:
+    name: publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: npm-release
+    permissions:
+      id-token: write
+    steps:
+      - name: Setup Node.js for npm
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.1'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Ensure current npm for trusted publishing
+        run: npm install -g npm@12.2.3
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages
+
+      - name: Publish the packages
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          if [[ "$version" == *-rc.* ]]; then npm_tag=rc; else npm_tag=latest; fi
+          cd "$RUNNER_TEMP/packages"
+          publish() {
+            if npm view "$1@$version" version >/dev/null 2>&1; then
+              echo "$1@$version already exists; skipping publish"
+            else
+              npm publish "./$2" --tag "$npm_tag" --provenance --access public
+            fi
+          }
+          publish ghostty-web "ghostty-web-$version.tgz"
+          publish @ghostty-web/demo "ghostty-web-demo-$version.tgz"
+
+  release:
+    name: create the GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: refs/tags/${{ inputs.version }}
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $VERSION already exists."
+            exit 0
+          fi
+
+          # The version's section of the changelog.
+          awk -v heading="## [${VERSION#v}]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "$VERSION")
+          if grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            args+=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            args+=(--generate-notes)
+          fi
+          if [[ "$VERSION" == *-rc.* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$VERSION" "${args[@]}"
+
+      - name: Label the Release Please pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/labels" -f name='autorelease: tagged' -f color=ededed >/dev/null 2>&1 || true
+          gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT/pulls" \
+            --jq '.[] | select(.merged_at != null and any(.labels[]; .name == "autorelease: pending")) | .number' |
+            while read -r number; do
+              gh api "repos/$GITHUB_REPOSITORY/issues/$number/labels" -f 'labels[]=autorelease: tagged' >/dev/null
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$number/labels/autorelease:%20pending" >/dev/null
+              echo "Labeled #$number autorelease: tagged."
+            done
