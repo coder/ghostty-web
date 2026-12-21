@@ -6,7 +6,6 @@
  * estimates, minimums) and the ASCII measurement in
  * `src/font/face/freetype.zig` (`getMetrics`), libghostty-vt 1.1.0
  * (58deb5fb92503433c9da25047f9e7932b0ef1a2c).
- * Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. MIT License.
  *
  * Browser differences: Canvas 2D exposes no font tables, so the line gap is 0,
  * underline and strikethrough positions use Ghostty's estimates, and cap and

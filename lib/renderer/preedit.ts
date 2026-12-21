@@ -1,7 +1,5 @@
 /**
- * IME preedit model, ported from Ghostty at
- * 58deb5fb92503433c9da25047f9e7932b0ef1a2c (MIT License, Copyright (c) 2024
- * Mitchell Hashimoto, Ghostty contributors):
+ * IME preedit model, ported from ghostty-org/ghostty at 58deb5f:
  *
  * - `renderer.State.Preedit` `width` and `range` (src/renderer/State.zig:120-197),
  *   including its test vectors (src/renderer/State.zig:201-235).

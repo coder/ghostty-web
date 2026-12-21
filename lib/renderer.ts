@@ -1164,7 +1164,7 @@ export class CanvasRenderer {
       textColor = this.rgbToCSS(cell.fg_r, cell.fg_g, cell.fg_b);
     }
 
-    // Decoration policy from Ghostty (ghostty-org/ghostty @ 58deb5f, MIT),
+    // Decoration policy from Ghostty (ghostty-org/ghostty @ 58deb5f),
     // src/renderer/generic.zig rebuildRow (3192-3369): faint alpha for glyph and
     // decorations, no decorations on invisible cells, hovered links single- (or
     // over a single underline, double-) underlined, underline colored by SGR 58
