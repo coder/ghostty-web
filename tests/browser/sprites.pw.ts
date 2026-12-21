@@ -30,8 +30,11 @@ interface GlyphDiff {
  */
 const isPathGlyphOk = (d: GlyphDiff) => d.flipped === 0 && d.coverage <= Math.max(1, 0.2 * d.ink);
 
-/** Reference blocks and the codepoints ported from each (all of upstream's ranges). */
-const BLOCKS = [{ start: 0xe000, ported: [0xe000, 0xe0ff] }] as const;
+/** Reference blocks and the codepoints ported from each (U+25A0 onwards is not ported). */
+const BLOCKS = [
+  { start: 0x2500, ported: [0x2500, 0x259f] },
+  { start: 0xe000, ported: [0xe000, 0xe0ff] },
+] as const;
 
 for (const { start, ported } of BLOCKS) {
   for (const metrics of UPSTREAM_METRICS) {
@@ -132,4 +135,64 @@ test('a Powerline sprite fills its cell on device-pixel edges in the foreground 
     },
     image
   );
+});
+
+test('Claude Code logo quadrants tile exact device pixels in the terminal', async ({ harness }) => {
+  const logo = [
+    '\u2590\u259b\u2588\u2588\u2588\u259c\u258c',
+    '\u259d\u259c\u2588\u2588\u2588\u2588\u2588\u259b\u2598',
+    ' \u2598\u2598 \u259d\u259d',
+  ];
+  const term = await harness.create({ cols: 10, rows: 4 });
+  await term.writeAndSettle(`\x1b[31m${logo.join('\r\n')}\x1b[0m\x1b[4;10H`);
+  const { image, grid } = await term.capture();
+  // Ghostty's rounding: a first half ends at round(size / 2), a second half
+  // starts at size - round(size / 2), overlapping by a pixel at odd sizes.
+  const ink = (char: string, px: number, py: number, w: number, h: number) => {
+    const left = px < Math.round(w / 2);
+    const right = px >= w - Math.round(w / 2);
+    const top = py < Math.round(h / 2);
+    const bottom = py >= h - Math.round(h / 2);
+    switch (char) {
+      case '\u2588':
+        return true;
+      case '\u258c':
+        return left;
+      case '\u2590':
+        return right;
+      case '\u2598':
+        return left && top;
+      case '\u259d':
+        return right && top;
+      case '\u259b':
+        return top || (left && bottom);
+      case '\u259c':
+        return top || (right && bottom);
+      default:
+        return false;
+    }
+  };
+  const wrong: string[] = [];
+  const widths = new Set<number>();
+  logo.forEach((line, row) => {
+    const y0 = Math.round(row * grid.cellH);
+    const y1 = Math.round((row + 1) * grid.cellH);
+    [...line].forEach((char, col) => {
+      const x0 = Math.round(col * grid.cellW);
+      const x1 = Math.round((col + 1) * grid.cellW);
+      widths.add(x1 - x0);
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const want = ink(char, x - x0, y - y0, x1 - x0, y1 - y0) ? THEME.red : THEME.background;
+          if (hexAt(image, x, y) !== want) wrong.push(`${x},${y}`);
+        }
+      }
+    });
+  });
+  await expectProbe('logo-pixels', wrong.slice(0, 8), [], image);
+  // Stimulus check: the harness font gives an odd cell width.
+  expect(
+    [...widths].some((w) => w % 2 === 1),
+    `cell widths ${[...widths]}`
+  ).toBe(true);
 });

@@ -4,6 +4,27 @@
   "mappings": [
     {
       "kind": "port",
+      "upstream": "src/font/sprite/draw/block.zig",
+      "symbol": "pub fn draw2580_259F(",
+      "target": "lib/font/sprite/block.ts",
+      "targetSymbol": "export function draw2580_259F("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/font/sprite/draw/box.zig",
+      "symbol": "pub fn draw2500_257F(",
+      "target": "lib/font/sprite/box.ts",
+      "targetSymbol": "export function draw2500_257F("
+    },
+    {
+      "kind": "port",
+      "upstream": "src/font/sprite/draw/common.zig",
+      "symbol": "pub fn fill(",
+      "target": "lib/font/sprite/common.ts",
+      "targetSymbol": "export function fill("
+    },
+    {
+      "kind": "port",
       "upstream": "src/font/sprite/draw/powerline.zig",
       "symbol": "pub fn drawE0B0(",
       "target": "lib/font/sprite/powerline.ts",
