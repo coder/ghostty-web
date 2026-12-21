@@ -8,8 +8,8 @@
  * take precedence over regex-detected URLs.
  */
 
-import type { ITerminalOptions } from '../interfaces';
 import type { IBufferCellPosition, ILink, ILinkProvider } from '../types';
+import { type BuiltInLinkOptions, activateBuiltInLink } from './link-activation';
 
 /** A non-spacer cell that contributes text to a scanned line. */
 interface TextCell {
@@ -93,13 +93,7 @@ export class UrlRegexProvider implements ILinkProvider {
           links.push({
             text: url,
             range: { start, end },
-            activate: (event) => {
-              // Open link if Ctrl/Cmd is pressed
-              if (!event.ctrlKey && !event.metaKey) return;
-              const onLinkActivate = this.terminal.options?.onLinkActivate;
-              if (onLinkActivate) onLinkActivate(url, event);
-              else window.open(url, '_blank', 'noopener,noreferrer');
-            },
+            activate: (event) => activateBuiltInLink(this.terminal.options, url, event),
           });
         }
       }
@@ -183,7 +177,7 @@ export interface ITerminalForUrlProvider {
       getLine(y: number): IBufferLineForUrlProvider | undefined;
     };
   };
-  options?: Pick<ITerminalOptions, 'onLinkActivate'>;
+  options?: BuiltInLinkOptions;
 }
 
 /**

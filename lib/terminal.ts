@@ -34,6 +34,7 @@ import type {
   IUnicodeVersionProvider,
 } from './interfaces';
 import { LinkDetector } from './link-detector';
+import { builtInProvider, isBuiltInLink } from './providers/link-activation';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
 import { CanvasRenderer, DEFAULT_THEME } from './renderer';
@@ -94,7 +95,7 @@ export class Terminal implements ITerminalCore {
   private mouseMoveThrottleTimeout?: number;
   private pendingMouseMove?: MouseEvent;
   private hoverGeneration = 0;
-  private linkPress?: { revision: number; top: number } | null;
+  private linkPress?: { x: number; y: number; revision: number; top: number } | null;
 
   // Event emitters
   private dataEmitter = new EventEmitter<string>();
@@ -232,6 +233,7 @@ export class Terminal implements ITerminalCore {
       convertEol: options.convertEol ?? false,
       disableStdin: options.disableStdin ?? false,
       win32InputMode: options.win32InputMode ?? false,
+      linkActivation: options.linkActivation ?? 'modifier',
       onLinkActivate: options.onLinkActivate,
       autoFocus: options.autoFocus ?? true,
       smoothScrollDuration: options.smoothScrollDuration ?? 0, // Deprecated: native-parity scrolling is immediate
@@ -279,6 +281,7 @@ export class Terminal implements ITerminalCore {
     switch (key) {
       case 'disableStdin':
       case 'win32InputMode':
+      case 'linkActivation':
       case 'onLinkActivate':
         // Input handler and link providers check these options dynamically
         // No action needed
@@ -727,9 +730,9 @@ export class Terminal implements ITerminalCore {
 
       // Register link providers
       // OSC8 first (explicit hyperlinks take precedence)
-      this.linkDetector.registerProvider(new OSC8LinkProvider(this));
+      this.linkDetector.registerProvider(builtInProvider(new OSC8LinkProvider(this)));
       // URL regex second (fallback for plain text URLs)
-      this.linkDetector.registerProvider(new UrlRegexProvider(this));
+      this.linkDetector.registerProvider(builtInProvider(new UrlRegexProvider(this)));
 
       // Browser apprt owns DOM subscriptions and the toolkit scrollbar.
       this.scrollbar = new SurfaceScrollbar({
@@ -1777,8 +1780,16 @@ export class Terminal implements ITerminalCore {
 
     const position = this.linkPosition(e);
     if (!position || !this.linkDetector) return;
+    // A plain click opens a built-in link only if it is a click in place: a
+    // press seen on this frame and cell, and no text selected by it.
+    const inPlace =
+      press?.x === position.x &&
+      press.y === position.y &&
+      press.top === position.top &&
+      !this.hasSelection();
     const link = await this.linkDetector.getLinkAt(position.x, position.top + position.y);
     if (link && this.linkFrameIsCurrent(position)) {
+      if (isBuiltInLink(link) && !e.ctrlKey && !e.metaKey && !inPlace) return;
       // Activate link
       link.activate(e);
 
