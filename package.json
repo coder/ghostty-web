@@ -49,6 +49,7 @@
     "prebuild": "bun install",
     "build": "bun run clean && bun run build:wasm && bun run build:lib && bun run build:wasm-copy",
     "build:wasm": "bun scripts/fetch-wasm.ts",
+    "check:upstream": "bun scripts/check-upstream.ts",
     "build:lib": "vite build",
     "build:wasm-copy": "cp ghostty-vt.wasm dist/",
     "clean": "rm -rf dist",
