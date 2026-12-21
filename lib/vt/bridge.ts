@@ -57,6 +57,7 @@ import type {
   ScreenPoint,
   ScreenSelection,
 } from './types';
+import { type PreeditCluster, measureClusters } from './unicode';
 
 /** A search borrows one terminal. No handles or untracked grid refs escape. */
 export interface NativeSearch {
@@ -1757,6 +1758,17 @@ export class NativeTerminal {
     );
     const view = this.abi.view();
     return { x: view.getUint16(out + P.x, true), y: view.getUint32(out + P.y, true) };
+  }
+
+  /**
+   * Clusters and cell widths `text` would print with, under the live mode 2027.
+   * Shares `codepoints` with the grapheme readers: none of them run host code
+   * while holding it.
+   */
+  measurePreedit(text: string): PreeditCluster[] {
+    return measureClusters(this.abi, text, this.getMode(GRAPHEME_CLUSTER_MODE, false), (bytes) =>
+      this.codepoints.ensure(bytes)
+    );
   }
 
   /** Unknown modes report false (the native API answers INVALID_VALUE for them). */
