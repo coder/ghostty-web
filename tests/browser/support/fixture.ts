@@ -21,6 +21,7 @@ import type {
   ReadyInfo,
   RuntimeOptions,
   ScrollbarState,
+  SpriteSheetRequest,
   TerminalEvents,
   ThemeSpec,
   ViewportState,
@@ -247,6 +248,12 @@ export class Harness {
   ): Promise<{ image: Image; grid: Grid; raw: GlyphOracleCapture }> {
     const raw = await this.page.evaluate((r) => window.__ghosttyHarness.glyphOracle(r), request);
     return { ...decodeCapture(raw), raw };
+  }
+
+  /** Built-in sprites drawn by the production sprite code onto a bare canvas; alpha per pixel. */
+  async spriteSheet(request: SpriteSheetRequest): Promise<Uint8Array> {
+    const raw = await this.page.evaluate((r) => window.__ghosttyHarness.spriteSheet(r), request);
+    return new Uint8Array(Buffer.from(raw.alpha, 'base64'));
   }
 
   /** One animation-frame round trip: input handlers have run, a frame was produced. */

@@ -1551,6 +1551,39 @@ describe('symbol and icon constraints', () => {
   });
 });
 
+describe('sprites', () => {
+  test('Powerline cells draw sprites in the cell and cursor colours; clusters and text keep the font', () => {
+    const renderer = new CanvasRenderer(document.createElement('canvas'), { theme: THEME });
+    try {
+      const ctx = (renderer as unknown as { ctx: CanvasRenderingContext2D }).ctx;
+      const text: string[] = [];
+      const fills: string[] = [];
+      ctx.fillText = (t: string) => {
+        text.push(t);
+      };
+      ctx.fill = () => {
+        fills.push(String(ctx.fillStyle));
+      };
+      const row: GhosttyCell[] = [
+        { ...BLANK, codepoint: 0xe0b0, fg_r: 205, fg_g: 49, fg_b: 49 },
+        { ...BLANK, codepoint: 0xe0b0, grapheme_len: 1 },
+        { ...BLANK, codepoint: 0x41 },
+      ];
+      const screen: IRenderable = {
+        ...cleanScreen(3, 1, { x: 0, y: 0, visible: true }),
+        getLine: () => row,
+        getGraphemeString: (_row, col) => (col === 1 ? '\ue0b0\ufe0f' : 'A'),
+      };
+      renderer.render(screen, true, 0, undefined, 0);
+      // The sprite, then its redraw under the block cursor.
+      expect(fills).toEqual(['rgb(205, 49, 49)', THEME.cursorAccent]);
+      expect(text).toEqual(['\ue0b0\ufe0f', 'A']);
+    } finally {
+      renderer.dispose();
+    }
+  });
+});
+
 describe('selection repaint', () => {
   /** An open 8x6 Terminal with a hidden cursor; `frame()` renders incrementally and returns the repainted rows. */
   async function withSelection(

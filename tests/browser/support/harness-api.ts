@@ -130,6 +130,31 @@ export interface GlyphOracleCapture extends Capture {
   advance: number;
 }
 
+/** Built-in sprites drawn straight onto a transparent canvas, independent of any terminal. */
+export interface SpriteSheetRequest {
+  /** Device-pixel canvas size. */
+  width: number;
+  height: number;
+  /** Device-pixel cell geometry every sprite is drawn for. */
+  metrics: { width: number; height: number; boxThickness: number };
+  /** Each sprite's cell origin, and the rectangle its ink is clipped to. */
+  glyphs: { cp: number; x: number; y: number; clip: DeviceRect }[];
+}
+
+export interface DeviceRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface SpriteSheetCapture {
+  width: number;
+  height: number;
+  /** Alpha (coverage) bytes, one per device pixel, base64. */
+  alpha: string;
+}
+
 export interface ScrollbarState {
   /** Test-only reach-in: current fade opacity. */
   opacity: number;
@@ -192,6 +217,8 @@ export interface HarnessApi {
   cellMetrics(id: number): CellMetrics;
   /** Draw `text` once with the requested font onto a fresh canvas at the page DPR. */
   glyphOracle(request: GlyphOracleRequest): GlyphOracleCapture;
+  /** Draw built-in sprites in opaque white onto a fresh transparent canvas. */
+  spriteSheet(request: SpriteSheetRequest): SpriteSheetCapture;
 
   // --- Viewport, scrolling and selection (public Terminal API) ---
   viewport(id: number): ViewportState;

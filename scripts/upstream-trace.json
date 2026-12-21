@@ -4,6 +4,20 @@
   "mappings": [
     {
       "kind": "port",
+      "upstream": "src/font/sprite/draw/powerline.zig",
+      "symbol": "pub fn drawE0B0(",
+      "target": "lib/font/sprite/powerline.ts",
+      "targetSymbol": "export function drawE0B0("
+    },
+    {
+      "kind": "browser-adapter",
+      "upstream": "src/font/sprite/canvas.zig",
+      "symbol": "pub const Canvas = struct",
+      "target": "lib/font/sprite/canvas.ts",
+      "targetSymbol": "export class SpriteCanvas"
+    },
+    {
+      "kind": "port",
       "upstream": "src/font/sprite/draw/special.zig",
       "symbol": "pub fn underline_curly(",
       "target": "lib/renderer/decorations.ts",
