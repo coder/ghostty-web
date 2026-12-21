@@ -8,7 +8,6 @@
  * `.grid`, `GridSize.update`) and `src/apprt/embedded.zig`
  * (`cursorPosToPixels`), libghostty-vt 1.1.0
  * (58deb5fb92503433c9da25047f9e7932b0ef1a2c).
- * Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. MIT License.
  */
 
 /** A cell size in whole device pixels. */
