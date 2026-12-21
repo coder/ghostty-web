@@ -5,13 +5,14 @@
  * hover (pointer cursor and underline range) and Ctrl+click activation.
  */
 import { describe, expect, test } from 'bun:test';
-import type { Terminal } from '../../lib/index';
+import { type Terminal, UrlRegexProvider } from '../../lib/index';
 import { withTerminal } from './support/terminal';
 
 type Range = { startX: number; startY: number; endX: number; endY: number } | null;
 
 type Links = {
   term: Terminal;
+  dispatch: (type: string, x: number, y: number, init?: MouseEventInit) => boolean;
   /** URLs passed to onLinkActivate. */
   activated: string[];
   /** Every range the terminal asked the renderer to underline. */
@@ -62,7 +63,7 @@ function withLinks(
       await new Promise<void>((resolve) => setTimeout(resolve, 20));
       return canvas.style.cursor;
     };
-    await body({ term, activated, underlined, click, hover });
+    await body({ term, activated, underlined, click, hover, dispatch });
   });
 }
 
@@ -117,6 +118,33 @@ describe('links: plain-text URLs', () => {
         expect(activated).toEqual([url, url]);
       }
     ));
+
+  test('manually registered URL providers require a plain click in place', () =>
+    withLinks({ cols: 24, rows: 4 }, async ({ term, activated, click, dispatch }) => {
+      term.options.linkActivation = 'click';
+      // The real buffer is blank, so only the extra provider finds this URL.
+      const text = 'https://example.com/c';
+      const line = {
+        length: term.cols,
+        getCell: (x: number) => ({ getCodepoint: () => text.codePointAt(x) ?? 32 }),
+      };
+      term.registerLinkProvider(
+        new UrlRegexProvider({
+          buffer: { active: { getLine: (y) => (y === 1 ? line : undefined) } },
+          options: term.options,
+        })
+      );
+      dispatch('click', 5, 1, { button: 0 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      dispatch('mousedown', 2, 1, { button: 0, buttons: 1 });
+      dispatch('mousemove', 8, 1, { buttons: 1 });
+      dispatch('mouseup', 8, 1, { button: 0 });
+      dispatch('click', 8, 1, { button: 0 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(activated).toEqual([]);
+      await click(15, 1, false);
+      expect(activated).toEqual([text]);
+    }));
 
   test('plain clicks prefer explicit links even after hovering the wrapped URL head', () =>
     withLinks({ cols: 20, rows: 4 }, async ({ term, activated, click, hover }) => {
