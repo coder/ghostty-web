@@ -463,6 +463,34 @@ describe('InputHandler', () => {
 
       expect(dataReceived).toEqual(['你好']);
     });
+
+    test('focus leaving a composition without compositionend clears it and later keys are sent', () => {
+      const handler = new InputHandler(
+        ghostty,
+        container as any,
+        (data) => dataReceived.push(data),
+        () => {}
+      );
+      const preedits: (string | null)[] = [];
+      handler.setPreeditHandler((text) => preedits.push(text));
+      const textarea = {};
+      container.dispatchEvent({
+        ...createCompositionEvent('compositionstart', ''),
+        target: textarea,
+      });
+      container.dispatchEvent({
+        ...createCompositionEvent('compositionupdate', '가'),
+        target: textarea,
+      });
+      // Focus moving between other elements of the terminal is not this composition's.
+      container.dispatchEvent({ type: 'focusout', target: container });
+      expect(preedits).toEqual(['가']);
+      container.dispatchEvent({ type: 'focusout', target: textarea });
+      expect(preedits).toEqual(['가', null]);
+
+      simulateKey(container, createKeyEvent('KeyA', 'a'));
+      expect(dataReceived).toEqual(['a']);
+    });
   });
 
   describe('Control Characters', () => {

@@ -38,6 +38,7 @@ import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
 import { CanvasRenderer, DEFAULT_THEME } from './renderer';
 import { cellAt } from './renderer/geometry';
+import { Preedit } from './renderer/preedit';
 import { RendererThread } from './renderer/thread';
 import { SelectionManager } from './selection-manager';
 import { Surface } from './surface';
@@ -80,6 +81,9 @@ export class Terminal implements ITerminalCore {
   private inputHandler?: InputHandler;
   private selectionManager?: SelectionManager;
   private canvas?: HTMLCanvasElement;
+  // Where a focused container's own IME composition is edited (see open())
+  private compositionSink?: HTMLElement;
+  private hasPreedit = false;
   private surface?: Surface;
   private termio?: Termio;
   private rendererThread?: RendererThread;
@@ -627,6 +631,28 @@ export class Terminal implements ITerminalCore {
       this.textarea.style.resize = 'none';
       parent.appendChild(this.textarea);
 
+      // A focused container is itself the editing target, and an IME inserts
+      // its composition at the container's caret. Keep that caret in this
+      // out-of-flow, invisible element so the composition never adds a line
+      // to the container's layout, and the IME window opens at the cursor.
+      this.compositionSink = document.createElement('span');
+      this.compositionSink.setAttribute('aria-hidden', 'true');
+      this.compositionSink.style.position = 'absolute';
+      this.compositionSink.style.left = '0';
+      this.compositionSink.style.top = '0';
+      this.compositionSink.style.display = 'inline-block';
+      this.compositionSink.style.width = '1px';
+      this.compositionSink.style.height = '1px';
+      this.compositionSink.style.overflow = 'hidden';
+      this.compositionSink.style.whiteSpace = 'pre';
+      this.compositionSink.style.opacity = '0';
+      this.compositionSink.style.clipPath = 'inset(50%)';
+      this.compositionSink.style.pointerEvents = 'none';
+      // First, ahead of the canvas and textarea: Chromium loses a composition
+      // that an absolutely positioned textarea precedes, dropping its commit.
+      parent.insertBefore(this.compositionSink, this.canvas);
+      this.browserSurface.listen(parent, 'focus', this.handleContainerFocus);
+
       // Focus textarea on interaction - preventDefault before focus
       // Desktop: mousedown
       this.browserSurface.listen(this.canvas, 'mousedown', this.handleCanvasPointerFocus);
@@ -717,6 +743,9 @@ export class Terminal implements ITerminalCore {
         () => !this.options.disableStdin,
         () => this.options.win32InputMode
       );
+      this.inputHandler.setPreeditHandler((text) => this.showPreedit(text));
+      // After the input handler has taken the commit.
+      this.browserSurface.listen(parent, 'compositionend', this.clearCompositionSink);
 
       // Create selection manager (pass textarea for context menu positioning)
       this.selectionManager = new SelectionManager(
@@ -1087,6 +1116,7 @@ export class Terminal implements ITerminalCore {
     this.assertOpen();
 
     // Host state first, so nothing renders against the pre-reset buffer.
+    this.inputHandler?.cancelComposition();
     this.inputHandler?.resetMouseState();
     this.surface!.resetWheel();
     this.selectionManager?.clearSelection();
@@ -1429,6 +1459,49 @@ export class Terminal implements ITerminalCore {
     this.textarea?.focus();
   };
 
+  /** Put the focused container's caret in the composition sink. */
+  private handleContainerFocus = (e: Event): void => {
+    if (e.target === this.element) this.placeContainerCaret();
+  };
+
+  private placeContainerCaret(): void {
+    const sink = this.compositionSink;
+    const selection = sink?.ownerDocument.defaultView?.getSelection();
+    if (!sink || !selection) return;
+    const range = sink.ownerDocument.createRange();
+    range.selectNodeContents(sink);
+    range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  /** Drop committed composition text from the sink, keeping the caret there. */
+  private clearCompositionSink = (): void => {
+    const sink = this.compositionSink;
+    if (!sink?.firstChild) return;
+    sink.textContent = '';
+    if (this.activeElement() === this.element) this.placeContainerCaret();
+  };
+
+  /**
+   * Show the IME composition at the cursor (null removes it). Display only:
+   * nothing reaches the terminal or the application until the IME commits.
+   * Like typing, starting, changing or ending one clears the selection
+   * (src/Surface.zig:2717-2726 @58deb5f).
+   */
+  private showPreedit(text: string | null): void {
+    if (this.isDisposed || !this.renderer) return;
+    const preedit =
+      text && this.wasmTerm && !this.options.disableStdin
+        ? Preedit.fromClusters(text, this.wasmTerm.measurePreedit(text))
+        : null;
+    if (preedit || this.hasPreedit) this.selectionManager?.clearSelection();
+    if (this.isDisposed) return;
+    this.hasPreedit = preedit !== null;
+    this.renderer.setPreedit(preedit);
+    this.rendererThread?.wakeup();
+  }
+
   /**
    * Cancel the render loop
    */
@@ -1459,6 +1532,7 @@ export class Terminal implements ITerminalCore {
     this.redrawAll = false;
     if (painted) this.queueRenderEvent(painted);
     this.queueCellSync();
+    this.syncInputPosition();
     this.rendererThread?.wakeupAt(
       Math.min(
         this.renderer.nextCursorBlink,
@@ -1496,6 +1570,39 @@ export class Terminal implements ITerminalCore {
       }
       this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
     });
+  }
+
+  /**
+   * Keep the input elements on the cursor cell: the browser anchors IME
+   * composition and candidate windows to the focused editable element. The
+   * cell is the cursor's place in the visible viewport; while scrolled back
+   * it is below the viewport, so the bottom row stands in for it. Both stay
+   * inside the canvas so they never change the container's layout.
+   */
+  private syncInputPosition(): void {
+    const textarea = this.textarea;
+    if (!textarea || !this.canvas || !this.renderer || !this.wasmTerm) return;
+    const cursor = this.wasmTerm.getRenderView().getCursor();
+    const viewportX = cursor.viewportX ?? -1;
+    const viewportY = cursor.viewportY ?? -1;
+    const inView = viewportX >= 0 && viewportY >= 0;
+    const col = Math.min(Math.max(inView ? viewportX : cursor.x, 0), this.cols - 1);
+    const row = inView ? Math.min(viewportY, this.rows - 1) : this.rows - 1;
+    const { charWidth, charHeight } = this.renderer;
+    // Canvas and inputs are siblings, so they share a containing block.
+    const left = `${this.canvas.offsetLeft + col * charWidth}px`;
+    const top = `${this.canvas.offsetTop + row * charHeight}px`;
+    const height = `${charHeight}px`;
+    // The selection manager temporarily places the textarea for the context menu.
+    const targets = [this.compositionSink];
+    if (textarea.style.position === 'absolute') targets.push(textarea);
+    for (const target of targets) {
+      if (!target) continue;
+      if (target.style.left !== left) target.style.left = left;
+      if (target.style.top !== top) target.style.top = top;
+      if (target.style.height !== height) target.style.height = height;
+      if (target.style.lineHeight !== height) target.style.lineHeight = height;
+    }
   }
 
   /**
@@ -1598,6 +1705,8 @@ export class Terminal implements ITerminalCore {
       this.textarea.parentNode.removeChild(this.textarea);
       this.textarea = undefined;
     }
+    this.compositionSink?.remove();
+    this.compositionSink = undefined;
 
     if (this.element) {
       // Remove contenteditable and accessibility attributes added in open()

@@ -428,6 +428,8 @@ export class SelectionManager {
         this.contextMenuTimeout = null;
         // Listen for when the context menu closes (user clicks away or selects an option)
         const resetTextarea = () => {
+          // Return placement to the terminal, which keeps it on the cursor for IME.
+          this.textarea.style.position = 'absolute';
           this.textarea.style.pointerEvents = 'none';
           this.textarea.style.zIndex = '-10';
           this.textarea.style.width = '0';
@@ -441,6 +443,7 @@ export class SelectionManager {
           document.removeEventListener('contextmenu', resetTextarea);
           this.textarea.removeEventListener('blur', resetTextarea);
           this.contextMenuReset = null;
+          this.requestRender();
         };
         this.contextMenuReset = resetTextarea;
 

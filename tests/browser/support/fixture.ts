@@ -141,6 +141,10 @@ export class BrowserTerminal {
     ] as const);
   }
 
+  reset(): Promise<void> {
+    return this.page.evaluate((id) => window.__ghosttyHarness.reset(id), this.id);
+  }
+
   scrollbackLength(): Promise<number> {
     return this.page.evaluate((id) => window.__ghosttyHarness.scrollbackLength(id), this.id);
   }

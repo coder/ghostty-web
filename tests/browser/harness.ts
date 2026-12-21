@@ -311,6 +311,10 @@ const api: HarnessApi = {
     get(id).term.resize(cols, rows);
   },
 
+  reset(id) {
+    get(id).term.reset();
+  },
+
   scrollbackLength(id) {
     return get(id).term.getScrollbackLength();
   },

@@ -211,6 +211,8 @@ export interface HarnessApi {
   openedUrls(): string[];
   selection(id: number): string;
   resize(id: number, cols: number, rows: number): void;
+  /** Public `Terminal.reset()`. */
+  reset(id: number): void;
   scrollbackLength(id: number): number;
   mode(id: number, mode: number): boolean;
   /** Dispose the terminal; returns how many child elements it left in its host. */

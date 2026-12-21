@@ -275,6 +275,15 @@ export class InputHandler {
   private mousemoveListener: ((e: MouseEvent) => void) | null = null;
   private wheelListener: ((e: WheelEvent) => void) | null = null;
   private isComposing = false;
+  // Element the current composition edits, its cancellation by the host, and
+  // the listener shown its in-progress text (see setPreeditHandler)
+  private compositionTarget: EventTarget | null = null;
+  private compositionCancelled = false;
+  private preeditHandler?: (text: string | null) => void;
+  // A composition's text is never shown once focus leaves its editing target.
+  private readonly handleCompositionFocusOut = (event: FocusEvent): void => {
+    if (this.isComposing && event.target === this.compositionTarget) this.endComposition();
+  };
   private isDisposed = false;
   private mouseButtonsPressed = 0; // Button tracking for standalone (host-encoded) mouse reports
   private nativeMouseButtons = 0; // DOM buttons bitmask, presses forwarded to the application
@@ -297,6 +306,11 @@ export class InputHandler {
   private readonly handleMouseBlur = (): void => {
     this.forwardedNativeKeys.clear();
     this.resetMouseState();
+  };
+  // A focused container (Terminal.focus(), Tab) is itself the editing target:
+  // soft keyboards such as Gboard commit text to it with no usable keydown.
+  private readonly handleContainerBeforeInput = (event: InputEvent): void => {
+    if (event.target === this.container) this.handleBeforeInput(event);
   };
   private lastKeyDownData: string | null = null;
   private lastKeyDownTime = 0;
@@ -366,6 +380,38 @@ export class InputHandler {
   }
 
   /**
+   * @internal Receive the in-progress text of an IME composition (preedit), or null
+   * once there is none. It is display state only: nothing is sent until the
+   * input method commits.
+   */
+  setPreeditHandler(handler: (text: string | null) => void): void {
+    this.preeditHandler = handler;
+  }
+
+  /**
+   * @internal Abandon the composition in progress, like upstream's IME reset when the
+   * core takes over a key (src/apprt/gtk/class/surface.zig:1498-1505
+   * @58deb5f): its preedit is cleared and whatever the input method commits
+   * for it is discarded. The next composition is unaffected.
+   */
+  cancelComposition(): void {
+    if (!this.isComposing) return;
+    this.compositionCancelled = true;
+    this.setPreedit(null);
+  }
+
+  private setPreedit(text: string | null): void {
+    this.preeditHandler?.(text || null);
+  }
+
+  /** Leave the composition state without sending anything. */
+  private endComposition(): void {
+    this.isComposing = false;
+    this.compositionTarget = null;
+    this.setPreedit(null);
+  }
+
+  /**
    * Attach keyboard event listeners to container
    */
   private attach(): void {
@@ -407,6 +453,9 @@ export class InputHandler {
     if (this.inputElement) {
       this.beforeInputListener = this.handleBeforeInput.bind(this);
       this.inputElement.addEventListener('beforeinput', this.beforeInputListener);
+      if (this.inputElement !== this.container) {
+        this.container.addEventListener('beforeinput', this.handleContainerBeforeInput);
+      }
     }
 
     this.compositionStartListener = this.handleCompositionStart.bind(this);
@@ -417,6 +466,7 @@ export class InputHandler {
 
     this.compositionEndListener = this.handleCompositionEnd.bind(this);
     this.container.addEventListener('compositionend', this.compositionEndListener);
+    this.container.addEventListener('focusout', this.handleCompositionFocusOut);
 
     // Mouse event listeners (for terminal mouse tracking)
     this.mousedownListener = this.handleMouseDown.bind(this);
@@ -490,6 +540,8 @@ export class InputHandler {
   private handleKeyDown(event: KeyboardEvent): void {
     if (this.isDisposed) return;
     if (!event.repeat) this.forwardedNativeKeys.delete(event.code || event.key);
+    // Text after another key is new input, never a duplicate of the last commit.
+    this.lastCompositionData = null;
 
     // Ignore keydown events during composition
     // Note: Some browsers send keyCode 229 for all keys during composition
@@ -715,10 +767,12 @@ export class InputHandler {
     if (event.key === 'Dead' || event.key === 'Process') return;
     const printable = Array.from(event.key).length === 1;
     const modifier = NATIVE_MODIFIER_KEYS[event.code];
+    // Soft keyboards send some named keys (e.g. Enter) without a physical code;
+    // their key names match the code names of the same keys.
     const mapped =
       (event.code.startsWith('Numpad') ? NATIVE_KEYPAD_NAVIGATION[event.key] : undefined) ??
       modifier ??
-      this.mapKeyCode(event.code);
+      this.mapKeyCode(event.code || event.key);
     if (mapped === null && !printable) return;
     const key = mapped ?? Key.UNIDENTIFIED;
     const altGraph = event.getModifierState?.('AltGraph') === true;
@@ -890,19 +944,23 @@ export class InputHandler {
   /**
    * Handle compositionstart event
    */
-  private handleCompositionStart(_event: CompositionEvent): void {
+  private handleCompositionStart(event: CompositionEvent): void {
     if (this.isDisposed) return;
     this.isComposing = true;
+    this.compositionTarget = event.target;
+    this.compositionCancelled = false;
+    // Text before a new composition cannot duplicate what it commits.
+    this.lastCompositionData = null;
+    this.lastBeforeInputData = null;
   }
 
   /**
-   * Handle compositionupdate event
+   * Handle compositionupdate event: the in-progress text replaces the preedit
+   * (upstream `Surface.preeditCallback`, src/Surface.zig:2707-2776 @58deb5f).
    */
-  private handleCompositionUpdate(_event: CompositionEvent): void {
-    if (this.isDisposed) return;
-    // We could track the current composition string here if we wanted to
-    // display it in a custom way, but for now we rely on the browser's
-    // input method editor UI.
+  private handleCompositionUpdate(event: CompositionEvent): void {
+    if (this.isDisposed || this.compositionCancelled) return;
+    this.setPreedit(event.data);
   }
 
   /**
@@ -910,10 +968,12 @@ export class InputHandler {
    */
   private handleCompositionEnd(event: CompositionEvent): void {
     if (this.isDisposed) return;
-    this.isComposing = false;
+    const cancelled = this.compositionCancelled;
+    this.compositionCancelled = false;
+    this.endComposition();
 
     const data = event.data;
-    if (data && data.length > 0) {
+    if (data && data.length > 0 && !cancelled) {
       if (this.shouldIgnoreCompositionEnd(data)) {
         this.cleanupCompositionTextNodes();
         return;
@@ -1457,6 +1517,7 @@ export class InputHandler {
 
     if (this.beforeInputListener && this.inputElement) {
       this.inputElement.removeEventListener('beforeinput', this.beforeInputListener);
+      this.container.removeEventListener('beforeinput', this.handleContainerBeforeInput);
       this.beforeInputListener = null;
     }
 
@@ -1474,6 +1535,8 @@ export class InputHandler {
       this.container.removeEventListener('compositionend', this.compositionEndListener);
       this.compositionEndListener = null;
     }
+    this.container.removeEventListener('focusout', this.handleCompositionFocusOut);
+    this.preeditHandler = undefined;
 
     if (this.mousedownListener) {
       this.container.removeEventListener('mousedown', this.mousedownListener);

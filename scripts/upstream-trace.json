@@ -4,6 +4,20 @@
   "mappings": [
     {
       "kind": "port",
+      "upstream": "src/renderer/State.zig",
+      "symbol": "pub const Preedit = struct",
+      "target": "lib/renderer/preedit.ts",
+      "targetSymbol": "export class Preedit"
+    },
+    {
+      "kind": "browser-adapter",
+      "upstream": "src/Surface.zig",
+      "symbol": "pub fn preeditCallback(",
+      "target": "lib/terminal.ts",
+      "targetSymbol": "private showPreedit("
+    },
+    {
+      "kind": "port",
       "upstream": "src/renderer/cursor.zig",
       "symbol": "pub fn style(",
       "target": "lib/renderer/cursor.ts",
