@@ -111,6 +111,8 @@ const REQUIRED_EXPORTS = {
   ghostty_formatter_set: 3,
   ghostty_formatter_format_buf: 4,
   ghostty_terminal_point_from_grid_ref: 4,
+  ghostty_unicode_codepoint_width: 1,
+  ghostty_unicode_grapheme_width: 3,
 } as const;
 
 export type NativeExports = Record<keyof typeof REQUIRED_EXPORTS, WasmFn> & {
