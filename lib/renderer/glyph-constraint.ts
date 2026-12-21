@@ -1,6 +1,6 @@
 /**
  * Glyph constraints: how a symbol or Nerd Font icon is scaled and aligned
- * into its cell(s), ported from Ghostty (pinned in scripts/upstream-trace.json):
+ * into its cell(s), ported from ghostty-org/ghostty at 58deb5f:
  *
  * - `constrain` is `RenderOptions.Constraint.constrain` and its helpers in
  *   src/font/Glyph.zig (scale_factors, aligned_x, aligned_y).
