@@ -186,6 +186,26 @@ test('cancelling, blurring or resetting ends a composition from either focus tar
     );
     expect((await term.events()).data, `${target}-cancel-sends-nothing`).toEqual([]);
 
+    // A PTY disconnect must remove the preview and not replay a late commit
+    // into the next connection, even if that connection is already writable.
+    await input.compose('가');
+    await term.settle();
+    await term.setOptions({ disableStdin: true });
+    await term.settle();
+    await expectSameCells(
+      `${target}-disabled`,
+      (await term.capture()).image,
+      plain.image,
+      plain.grid
+    );
+    await term.setOptions({ disableStdin: false });
+    await input.commit('가');
+    await term.setOptions({ disableStdin: true });
+    await input.compose('아');
+    await term.setOptions({ disableStdin: false });
+    await input.commit('아');
+    expect((await term.events()).data, `${target}-discarded-commit`).toEqual([]);
+
     // Chromium commits a composition when focus leaves; typing works afterwards.
     await input.compose('나');
     await page.click('#outside');
