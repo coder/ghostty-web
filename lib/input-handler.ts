@@ -948,7 +948,7 @@ export class InputHandler {
     if (this.isDisposed) return;
     this.isComposing = true;
     this.compositionTarget = event.target;
-    this.compositionCancelled = false;
+    this.compositionCancelled = this.isInputEnabled?.() === false;
     // Text before a new composition cannot duplicate what it commits.
     this.lastCompositionData = null;
     this.lastBeforeInputData = null;

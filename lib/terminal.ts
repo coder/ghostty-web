@@ -288,6 +288,8 @@ export class Terminal implements ITerminalCore {
 
     switch (key) {
       case 'disableStdin':
+        if (newValue) this.inputHandler?.cancelComposition();
+        break;
       case 'win32InputMode':
       case 'onLinkActivate':
         // Input handler and link providers check these options dynamically
