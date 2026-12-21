@@ -133,6 +133,12 @@ try {
     const pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
     if (pathname in pages) {
       response.setHeader('content-type', 'text/html');
+      // A strict embedder policy (#188): WASM may compile, but nothing may be
+      // fetched from anywhere but this origin, including data: URLs.
+      response.setHeader(
+        'content-security-policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; connect-src 'self'"
+      );
       response.end(pages[pathname as keyof typeof pages]);
       return;
     }
@@ -155,14 +161,26 @@ try {
   await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
   browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
   });
   for (const mode of ['esm', 'umd']) {
     const page = await browser.newPage();
+    // Truncated: a blocked data: URL would otherwise print the whole module.
     const errors: string[] = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    await page.goto(`http://127.0.0.1:${address.port}/${mode}`);
+    const requests: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message.slice(0, 200)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text().slice(0, 200));
+    });
+    page.on('request', (request) => requests.push(request.url()));
+    await page.addInitScript(() => {
+      document.addEventListener('securitypolicyviolation', (event) => {
+        console.error(`CSP violation: ${event.violatedDirective} ${event.blockedURI}`);
+      });
+    });
+    await page.goto(`${base}/${mode}`);
     await page.waitForFunction(() => !!(window as any).api, undefined, { timeout: 5000 });
     const result = await page.evaluate(async () => {
       const api = (window as any).api;
@@ -189,8 +207,13 @@ try {
     assert.equal(result.canvas, true);
     assert.ok(result.pixelBytes > 0);
     assert.deepEqual(errors, [], `${mode} browser errors`);
+    // The embedded module is decoded in place: no fetch of it or of a fallback .wasm.
+    const script = mode === 'esm' ? 'ghostty-web.js' : 'ghostty-web.umd.cjs';
+    assert.deepEqual(requests, [`${base}/${mode}`, `${base}/dist/${script}`], `${mode} requests`);
     await page.close();
-    console.log(`PASS packed ${mode} browser initialization, WASM loading and public buffer API`);
+    console.log(
+      `PASS packed ${mode} browser initialization under connect-src 'self', embedded WASM loading and public buffer API`
+    );
   }
   passed = true;
   console.log('Package checks: 6 passed');

@@ -125,9 +125,11 @@ export class Ghostty {
   }
 
   /**
-   * Load the WASM module. Without a path, resolves `ghostty-vt.wasm` next to
-   * the package root. Unreadable/uncompilable candidate paths fall through to
-   * the next candidate (all reasons are reported if none works); a module that
+   * Load the WASM module. Without a path, uses the copy embedded in the
+   * packaged build (decoded without a fetch, so `connect-src` need not allow
+   * `data:`), else resolves `ghostty-vt.wasm` next to the package root.
+   * Unreadable/uncompilable candidate paths fall through to the next
+   * candidate (all reasons are reported if none works); a module that
    * compiles but fails ABI validation throws immediately.
    */
   static async load(wasmPath?: string): Promise<Ghostty> {
@@ -158,7 +160,12 @@ export class Ghostty {
     for (const path of defaultPaths) {
       let module: WebAssembly.Module;
       try {
-        module = await Ghostty.compileFromPath(path);
+        // Library builds embed the module as a base64 data: URL. Decode it in
+        // place: fetching it is a connection that `connect-src 'self'` blocks.
+        const embedded = decodeBase64DataUrl(path);
+        module = embedded
+          ? await WebAssembly.compile(embedded)
+          : await Ghostty.compileFromPath(path);
       } catch (e) {
         failures.push(`${path}: ${e instanceof Error ? e.message : String(e)}`);
         continue;
@@ -221,6 +228,16 @@ export class Ghostty {
     const wasmInstance = await WebAssembly.instantiate(wasmModule, {});
     return new Ghostty(wasmInstance);
   }
+}
+
+/** The bytes of a base64 `data:` URL, or undefined for any other URL. */
+function decodeBase64DataUrl(url: string): Uint8Array<ArrayBuffer> | undefined {
+  const comma = url.indexOf(',');
+  if (!url.startsWith('data:') || !url.slice(0, comma).endsWith(';base64')) return undefined;
+  const binary = atob(url.slice(comma + 1));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
 }
 
 /**
