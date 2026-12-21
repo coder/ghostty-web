@@ -182,37 +182,60 @@ try {
     });
     await page.goto(`${base}/${mode}`);
     await page.waitForFunction(() => !!(window as any).api, undefined, { timeout: 5000 });
-    const result = await page.evaluate(async () => {
-      const api = (window as any).api;
-      await api.init(); // Exercises default WASM resolution from the packed JS, not a source-tree URL.
-      const terminal = new api.Terminal({ cols: 10, rows: 2, cursorBlink: false });
-      terminal.open(document.getElementById('terminal'));
-      terminal.write('PACKED');
-      const snapshot = terminal.snapshot();
-      terminal.dispose();
-      const restored = new api.Terminal({ snapshot });
-      restored.open(document.getElementById('terminal'));
-      const search = new api.SearchAddon();
-      restored.loadAddon(search);
-      search.findNext('pack');
-      const selected = restored.getSelection();
-      const line = restored.buffer.active.getLine(0).translateToString(true);
-      const canvas = document.querySelector('canvas');
-      const pixels = canvas?.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
-      restored.dispose();
-      return { line, selected, canvas: !!canvas, pixelBytes: pixels?.data.length ?? 0 };
-    });
+    const result = await page.evaluate(
+      async (wasmUrl) => {
+        const api = (window as any).api;
+        await api.init(); // Exercises default WASM resolution from the packed JS, not a source-tree URL.
+        // An explicit base64 URL is decoded too, and a malformed one fails briefly.
+        const explicit = new api.Terminal({ ghostty: await api.Ghostty.load(wasmUrl), cols: 10 });
+        explicit.open(document.getElementById('terminal'));
+        explicit.write('EXPLICIT');
+        const explicitLine = explicit.buffer.active.getLine(0).translateToString(true);
+        explicit.dispose();
+        const malformed = await api.Ghostty.load(`${wasmUrl}!`).then(
+          () => 'loaded',
+          (error: Error) => error.message
+        );
+        const terminal = new api.Terminal({ cols: 10, rows: 2, cursorBlink: false });
+        terminal.open(document.getElementById('terminal'));
+        terminal.write('PACKED');
+        const snapshot = terminal.snapshot();
+        terminal.dispose();
+        const restored = new api.Terminal({ snapshot });
+        restored.open(document.getElementById('terminal'));
+        const search = new api.SearchAddon();
+        restored.loadAddon(search);
+        search.findNext('pack');
+        const selected = restored.getSelection();
+        const line = restored.buffer.active.getLine(0).translateToString(true);
+        const canvas = document.querySelector('canvas');
+        const pixels = canvas?.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+        restored.dispose();
+        return {
+          line,
+          selected,
+          canvas: !!canvas,
+          pixelBytes: pixels?.data.length ?? 0,
+          explicitLine,
+          malformed,
+        };
+      },
+      `data:application/wasm;base64,${shippedWasm.toString('base64')}`
+    );
     assert.equal(result.line, 'PACKED');
     assert.equal(result.selected, 'PACK');
     assert.equal(result.canvas, true);
     assert.ok(result.pixelBytes > 0);
+    assert.equal(result.explicitLine, 'EXPLICIT');
+    assert.match(result.malformed, /^Invalid base64 WASM URL data:application\/wasm;base64,/);
+    assert.ok(result.malformed.length < 300, `${mode} unbounded error: ${result.malformed.length}`);
     assert.deepEqual(errors, [], `${mode} browser errors`);
-    // The embedded module is decoded in place: no fetch of it or of a fallback .wasm.
+    // Embedded and explicit base64 modules are decoded in place: no fetch of them or of a fallback .wasm.
     const script = mode === 'esm' ? 'ghostty-web.js' : 'ghostty-web.umd.cjs';
     assert.deepEqual(requests, [`${base}/${mode}`, `${base}/dist/${script}`], `${mode} requests`);
     await page.close();
     console.log(
-      `PASS packed ${mode} browser initialization under connect-src 'self', embedded WASM loading and public buffer API`
+      `PASS packed ${mode} browser initialization under connect-src 'self', embedded and explicit base64 WASM loading and public buffer API`
     );
   }
   passed = true;

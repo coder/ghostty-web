@@ -191,6 +191,21 @@ test('a malformed or mismatched WASM fails loudly', () => {
   }
 });
 
+test('load errors abbreviate a huge path or URL instead of repeating it', async () => {
+  for (const path of [
+    `/missing/${'x'.repeat(100_000)}.wasm`,
+    `data:application/wasm;base64,${'A'.repeat(100_000)}!`,
+  ]) {
+    const message = await Ghostty.load(path).then(
+      () => 'loaded',
+      (error: Error) => error.message
+    );
+    expect(message).toContain(`${path.slice(0, 60)}... (${path.length} characters)`);
+    expect(message).not.toContain(path.slice(0, 1000));
+    expect(message.length).toBeLessThan(1000);
+  }
+});
+
 describe('UTF-16 string writes', () => {
   const firstRow = (t: GhosttyTerminal) =>
     (t.getLine(0) ?? [])
