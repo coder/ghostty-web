@@ -43,7 +43,7 @@ export class UrlRegexProvider implements ILinkProvider {
    * Excludes file paths (no ./ or ../ or bare /)
    */
   private static readonly URL_REGEX =
-    /(?:(?:https?|ftp|ssh|git|gemini|gopher):\/\/(?:\[[0-9a-f]*:[:0-9a-f]+\])?|(?:mailto|tel|magnet|news):)[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%]*/giu;
+    /(?:(?:https?|ftp|ssh|git|gemini|gopher):\/\/(?:\[[0-9a-f]*:[:.0-9a-f]+\])?|(?:mailto|tel|magnet|news):)[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%]*/giu;
 
   /**
    * Characters to strip from end of URLs
