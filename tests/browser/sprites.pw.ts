@@ -137,6 +137,26 @@ test('a Powerline sprite fills its cell on device-pixel edges in the foreground 
   );
 });
 
+test('faint corners, crosses and quadrants have uniform coverage at intersections', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 5, rows: 2 });
+  await term.writeAndSettle('\x1b[?25l\x1b[2;31m┌┼▛');
+  const { image, grid } = await term.capture();
+  for (let col = 0; col < 3; col++) {
+    const colors = new Set<string>();
+    for (let y = 0; y < Math.round(grid.cellH); y++) {
+      for (let x = Math.round(col * grid.cellW); x < Math.round((col + 1) * grid.cellW); x++) {
+        colors.add(hexAt(image, x, y));
+      }
+    }
+    // One foreground shade throughout, even where the stroke rectangles overlap.
+    expect(colors.delete(THEME.background)).toBe(true);
+    expect(colors.size).toBe(1);
+    expect(colors.has(THEME.red)).toBe(false);
+  }
+});
+
 test('Claude Code logo quadrants tile exact device pixels in the terminal', async ({ harness }) => {
   const logo = [
     '\u2590\u259b\u2588\u2588\u2588\u259c\u258c',
