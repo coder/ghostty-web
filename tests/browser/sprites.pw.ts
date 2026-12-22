@@ -39,9 +39,9 @@ interface GlyphDiff {
  */
 const isPathGlyphOk = (d: GlyphDiff) => d.flipped === 0 && d.coverage <= Math.max(1, 0.2 * d.ink);
 
-/** Reference blocks and the codepoints ported from each (U+25A0 onwards is not ported). */
+/** Reference blocks and the codepoints ported from each. */
 const BLOCKS = [
-  { start: 0x2500, ported: [0x2500, 0x259f] },
+  { start: 0x2500, ported: [0x2500, 0x25ff] },
   { start: 0x2800, ported: [0x2800, 0x28ff] },
   { start: 0xe000, ported: [0xe000, 0xe0ff] },
 ] as const;
@@ -232,11 +232,9 @@ test('Claude Code logo quadrants tile exact device pixels in the terminal', asyn
 });
 
 /** Every ported sprite, in codepoint order. */
-const SPRITES = [
-  ...Array.from({ length: 0xa0 }, (_, i) => 0x2500 + i),
-  ...Array.from({ length: 0x100 }, (_, i) => 0x2800 + i),
-  ...Array.from({ length: 0x100 }, (_, i) => 0xe000 + i),
-].filter(hasSprite);
+const SPRITES = BLOCKS.flatMap(({ ported: [first, last] }) =>
+  Array.from({ length: last - first + 1 }, (_, i) => first + i)
+).filter(hasSprite);
 
 for (const dpr of [1, 2]) {
   test.describe(`at DPR ${dpr}`, () => {
