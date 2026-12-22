@@ -1156,9 +1156,8 @@ export class CanvasRenderer {
    *
    * Temporary limitation: the sprite is drawn under its row's band clip (see
    * renderLineBand), so ink outside the row is dropped. Solid Powerline shapes
-   * stay inside the cell and are unaffected; the light diagonals lose the
-   * slight overshoot past the cell corners that Ghostty draws into the rows
-   * above and below, and only meet the next row's diagonal at the shared edge.
+   * stay inside the cell. Light diagonals and outlined angles (U+E0B1 and
+   * U+E0B3) lose the stroke ends that extend past the top and bottom edges.
    */
   private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
     const left = this.deviceX(x);
