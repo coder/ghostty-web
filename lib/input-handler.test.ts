@@ -542,7 +542,7 @@ describe('InputHandler', () => {
       expect(dataReceived).toEqual(['안', '녕', '하']);
     });
 
-    test('focus leaving a composition without compositionend clears it and later keys are sent', async () => {
+    test('focus leaving a composition without compositionend clears it; later keys and a late commit are sent', async () => {
       const textarea = Object.assign(createMockContainer(), { value: '' });
       const handler = new InputHandler(
         ghostty,
@@ -578,6 +578,21 @@ describe('InputHandler', () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(textarea.value).toBe('');
       expect(dataReceived).toEqual(['a']);
+
+      // A commit the browser sends after focusout is still the user's text.
+      container.dispatchEvent({
+        ...createCompositionEvent('compositionstart', ''),
+        target: textarea,
+      });
+      textarea.value = '나';
+      container.dispatchEvent({ type: 'focusout', target: textarea });
+      container.dispatchEvent({
+        ...createCompositionEvent('compositionend', '나'),
+        target: textarea,
+      });
+      expect(dataReceived).toEqual(['a', '나']);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(textarea.value).toBe('');
     });
   });
 
