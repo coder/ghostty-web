@@ -146,31 +146,58 @@ export interface SpriteBounds {
 
 /**
  * Extents of every rect and path vertex (Bézier control points included, which
- * enclose their curves), or null when nothing is drawn. Clips only shrink a
- * fill, so they are ignored.
+ * enclose their curves), or null when nothing is drawn. A clipped fill only
+ * covers where its path and clip overlap, so its extents are the intersection
+ * of both.
  */
 export function spriteBounds(ops: readonly SpriteOp[]): SpriteBounds | null {
   let x0 = Number.POSITIVE_INFINITY;
   let y0 = Number.POSITIVE_INFINITY;
   let x1 = Number.NEGATIVE_INFINITY;
   let y1 = Number.NEGATIVE_INFINITY;
-  const add = (x: number, y: number) => {
-    x0 = Math.min(x0, x);
-    y0 = Math.min(y0, y);
-    x1 = Math.max(x1, x);
-    y1 = Math.max(y1, y);
+  const add = (b: SpriteBounds) => {
+    x0 = Math.min(x0, b.x0);
+    y0 = Math.min(y0, b.y0);
+    x1 = Math.max(x1, b.x1);
+    y1 = Math.max(y1, b.y1);
   };
   for (const op of ops) {
     if (op.kind === 'rect') {
-      add(op.x, op.y);
-      add(op.x + op.width, op.y + op.height);
+      add({ x0: op.x, y0: op.y, x1: op.x + op.width, y1: op.y + op.height });
       continue;
     }
-    for (const cmd of op.path) {
-      for (let i = 1; i + 1 < cmd.length; i += 2) add(cmd[i] as number, cmd[i + 1] as number);
+    const b = pathBounds(op.path);
+    if (op.clip) {
+      const c = pathBounds(op.clip);
+      b.x0 = Math.max(b.x0, c.x0);
+      b.y0 = Math.max(b.y0, c.y0);
+      b.x1 = Math.min(b.x1, c.x1);
+      b.y1 = Math.min(b.y1, c.y1);
     }
+    if (b.x0 <= b.x1 && b.y0 <= b.y1) add(b);
   }
   return x0 <= x1 && y0 <= y1 ? { x0, y0, x1, y1 } : null;
+}
+
+/** Extents of a path's vertices; empty (inverted) when it has none. */
+function pathBounds(path: readonly PathCommand[]): SpriteBounds {
+  const b = {
+    x0: Number.POSITIVE_INFINITY,
+    y0: Number.POSITIVE_INFINITY,
+    x1: Number.NEGATIVE_INFINITY,
+    y1: Number.NEGATIVE_INFINITY,
+  };
+  for (const cmd of path) {
+    for (let i = 1; i + 1 < cmd.length; i += 2) {
+      const x = cmd[i] as number;
+      const y = cmd[i + 1] as number;
+      b.x0 = Math.min(b.x0, x);
+      b.y0 = Math.min(b.y0, y);
+      b.x1 = Math.max(b.x1, x);
+      b.y1 = Math.max(b.y1, y);
+    }
+  }
+  return b;
 }
 
 type Context2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;

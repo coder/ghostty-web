@@ -1964,6 +1964,36 @@ describe('sprites', () => {
     }
   });
 
+  test('only sprites whose clipped ink reaches the row below repaint it', () => {
+    // Outline triangles stroke past the cell but are clipped to it; a
+    // diagonal's overshoot really reaches the next row.
+    for (const [glyphs, want] of [
+      ['\u25f8\u25f9\u25fa\u25ff', [3, 4]],
+      ['\u2572', [3, 4, 5]],
+    ] as const) {
+      const { renderer, screen } = setup(1, 8, 10);
+      try {
+        screen.cursor.visible = false;
+        screen.put(4, 0, glyphs);
+        renderer.render(screen, true);
+        const repainted: number[] = [];
+        const internals = renderer as unknown as {
+          renderLine(line: GhosttyCell[], y: number, cols: number): void;
+        };
+        const line = internals.renderLine.bind(renderer);
+        internals.renderLine = (cells, y, cols) => {
+          repainted.push(y);
+          line(cells, y, cols);
+        };
+        screen.put(4, 6, 'X');
+        renderer.render(screen, false);
+        expect({ glyphs, repainted }).toEqual({ glyphs, repainted: [...want] });
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+
   test('Powerline cells draw sprites in the cell and cursor colours; clusters and text keep the font', () => {
     const renderer = new CanvasRenderer(document.createElement('canvas'), { theme: THEME });
     try {
