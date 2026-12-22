@@ -19,7 +19,7 @@ import {
   type NativeRenderView,
   type NativeScrollCommand,
 } from './ghostty';
-import { Key, KeyAction, Mods } from './types';
+import { Key, KeyAction, Mods, UnderlineStyle } from './types';
 import type { NativeMouseEvent } from './vt/types';
 
 const NATIVE_WASM =
@@ -538,6 +538,57 @@ describe('cell decoding', () => {
         cursor: null,
       });
     });
+  });
+
+  test('underline variants, SGR 58 underline color and overline', () => {
+    const palette = Array.from({ length: 16 }, (_, i) => 0x010101 * (i + 1));
+    withTerm(
+      20,
+      3,
+      (t) => {
+        t.write(
+          [
+            'x\r\n'.repeat(6),
+            '\x1b[4mA\x1b[21mB\x1b[4:3mC\x1b[4:4mD\x1b[4:5mE\x1b[24mF\x1b[0m\r\n',
+            '\x1b[4;58;2;1;2;3mG\x1b[58;5;9mH\x1b[59mI\x1b[0m\r\n',
+            '\x1b[53mJ\x1b[4;55mK\x1b[0m',
+          ].join('')
+        );
+        const decor = (c: GhosttyCell) => [
+          c.underline_style,
+          c.underline_color,
+          c.flags & (CellFlags.UNDERLINE | CellFlags.OVERLINE),
+        ];
+        const U = CellFlags.UNDERLINE;
+        const expected = [
+          [
+            [UnderlineStyle.SINGLE, -1, U],
+            [UnderlineStyle.DOUBLE, -1, U],
+            [UnderlineStyle.CURLY, -1, U],
+            [UnderlineStyle.DOTTED, -1, U],
+            [UnderlineStyle.DASHED, -1, U],
+            [UnderlineStyle.NONE, -1, 0],
+          ],
+          [
+            [UnderlineStyle.SINGLE, 0x010203, U],
+            // Palette underline colors resolve through the configured palette.
+            [UnderlineStyle.SINGLE, palette[9], U],
+            [UnderlineStyle.SINGLE, -1, U],
+          ],
+          [
+            [UnderlineStyle.NONE, -1, CellFlags.OVERLINE],
+            [UnderlineStyle.SINGLE, -1, U],
+          ],
+        ];
+        const read = () => expected.map((row, y) => t.getLine(y)!.slice(0, row.length).map(decor));
+        expect(read()).toEqual(expected);
+        // The same rows decoded through ACTIVE grid refs while the viewport shows history.
+        t.scrollViewport({ kind: 'top' });
+        expect(t.getScrollState().following).toBe(false);
+        expect(read()).toEqual(expected);
+      },
+      { palette, scrollbackLimit: 1000 }
+    );
   });
 
   test('cells report default colors; explicit black stays distinct from a themed default', () => {
@@ -1314,7 +1365,7 @@ describe('render hold (synchronized output)', () => {
     held((t) => {
       const family = '👨‍👩‍👧';
       t.write(`\x1b[6 q\x1b[38;2;1;2;3me\u0301${family}\x1b[0m\x1b]11;#102030\x07`);
-      t.write(`\x1b[3;1H${link('https://a.example', '漢')}\x1b[1;4mB\x1b[0m\x1b[2;3H`);
+      t.write(`\x1b[3;1H${link('https://a.example', '漢')}\x1b[1;4:3;58;2;7;8;9mB\x1b[0m\x1b[2;3H`);
       t.write(
         `\x1b[?2026h\x1b[1;1H\x1b[38;2;9;9;9mx👍🏽\x1b[0m\x1b[2 q\x1b]11;#ffffff\x07\x1b[3;1H  xx\x1b[3;9H`
       );
@@ -1340,6 +1391,11 @@ describe('render hold (synchronized output)', () => {
       expect(bold.flags & (CellFlags.BOLD | CellFlags.UNDERLINE)).toBe(
         CellFlags.BOLD | CellFlags.UNDERLINE
       );
+      expect([bold.underline_style, bold.underline_color]).toEqual([
+        UnderlineStyle.CURLY,
+        0x070809,
+      ]);
+      expect(t.getLine(2)![2].underline_style).toBe(UnderlineStyle.NONE);
       expect(t.getLine(2)![0].hyperlink_id).toBe(0);
       expect(p.getCursor()).toMatchObject({ x: 2, y: 1, style: 'bar' });
       expect(t.getCursor()).toMatchObject({ x: 8, y: 2, style: 'block' });

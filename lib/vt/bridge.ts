@@ -36,6 +36,7 @@ import {
   type RGB,
   type RenderStateColors,
   type RenderStateCursor,
+  UnderlineStyle,
 } from '../types';
 import { type NativeAbi, type NativeLayout, bitsOf } from './abi';
 import { type TerminalReport, copyReport } from './reports';
@@ -132,10 +133,19 @@ interface ResolvedStyle {
   /** 0xRRGGBB, or -1 for the default color */
   fg: number;
   bg: number;
+  /** SGR 58 color as 0xRRGGBB, or -1 for the text color */
+  underlineColor: number;
+  underline: UnderlineStyle;
   flags: number;
 }
 
-const NO_STYLE: ResolvedStyle = { fg: -1, bg: -1, flags: 0 };
+const NO_STYLE: ResolvedStyle = {
+  fg: -1,
+  bg: -1,
+  underlineColor: -1,
+  underline: UnderlineStyle.NONE,
+  flags: 0,
+};
 
 /** The frame a render hold began with (see NativeTerminal.onRenderHold). */
 interface HeldFrame {
@@ -521,7 +531,9 @@ function sameCell(a: GhosttyCell, b: GhosttyCell): boolean {
     a.bg_default === b.bg_default &&
     a.bg_use_theme === b.bg_use_theme &&
     a.hyperlink_id === b.hyperlink_id &&
-    a.grapheme_len === b.grapheme_len
+    a.grapheme_len === b.grapheme_len &&
+    a.underline_style === b.underline_style &&
+    a.underline_color === b.underline_color
   );
 }
 
@@ -541,6 +553,8 @@ function blankCell(): GhosttyCell {
     fg_default: true,
     bg_default: true,
     bg_use_theme: false,
+    underline_style: UnderlineStyle.NONE,
+    underline_color: -1,
   };
 }
 
@@ -2910,6 +2924,8 @@ export class NativeTerminal {
     cell.fg_default = fgDefault;
     cell.bg_default = bgDefault;
     cell.bg_use_theme = bgDefault && this.background === null;
+    cell.underline_style = style.underline;
+    cell.underline_color = style.underlineColor;
   }
 
   /** Query a GhosttyStyle into scratch and resolve its colors and flags. */
@@ -2921,19 +2937,35 @@ export class NativeTerminal {
     const view = abi.view();
     const flags = view.getUint16(ptr + S.flags, true);
     const flag = (field: typeof S.bold, bit: number) => (bitsOf(flags, 0, field) ? bit : 0);
+    const underline = this.underlineStyle(bitsOf(flags, 0, S.underline));
     return {
       fg: this.styleColor(ptr + S.fg_color),
       bg: this.styleColor(ptr + S.bg_color),
+      underlineColor: this.styleColor(ptr + S.underline_color),
+      underline,
       flags:
         flag(S.bold, CellFlags.BOLD) |
         flag(S.italic, CellFlags.ITALIC) |
-        (bitsOf(flags, 0, S.underline) !== this.L.underline.NONE ? CellFlags.UNDERLINE : 0) |
+        (underline !== UnderlineStyle.NONE ? CellFlags.UNDERLINE : 0) |
         flag(S.strikethrough, CellFlags.STRIKETHROUGH) |
         flag(S.inverse, CellFlags.INVERSE) |
         flag(S.invisible, CellFlags.INVISIBLE) |
         flag(S.blink, CellFlags.BLINK) |
-        flag(S.faint, CellFlags.FAINT),
+        flag(S.faint, CellFlags.FAINT) |
+        flag(S.overline, CellFlags.OVERLINE),
     };
+  }
+
+  /** Public underline variant of a native GhosttySgrUnderline value. */
+  private underlineStyle(value: number): UnderlineStyle {
+    const U = this.L.underline;
+    if (value === U.NONE) return UnderlineStyle.NONE;
+    if (value === U.DOUBLE) return UnderlineStyle.DOUBLE;
+    if (value === U.CURLY) return UnderlineStyle.CURLY;
+    if (value === U.DOTTED) return UnderlineStyle.DOTTED;
+    if (value === U.DASHED) return UnderlineStyle.DASHED;
+    // style.h: any other nonzero value draws a straight underline.
+    return UnderlineStyle.SINGLE;
   }
 
   /** A GhosttyStyleColor at `at` as 0xRRGGBB, or -1 when unset (default color). */

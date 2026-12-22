@@ -10,8 +10,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
+import type { DecorationMetrics } from './renderer/decorations';
+import type { SelectionManager } from './selection-manager';
 import { Terminal } from './terminal';
-import { CellFlags, type GhosttyCell } from './types';
+import { CellFlags, type GhosttyCell, UnderlineStyle } from './types';
 
 describe('CanvasRenderer', () => {
   describe('Default Theme', () => {
@@ -335,9 +337,13 @@ interface Saved {
   globalAlpha: number;
   font: string;
   lineWidth: number;
+  lineCap: string;
 }
 
-/** The Canvas 2D subset CanvasRenderer uses: axis-aligned transforms and rect clips. */
+/**
+ * The Canvas 2D subset CanvasRenderer uses: axis-aligned transforms, rect clips,
+ * and supersampled arc/Bézier paths (curly and dotted underlines).
+ */
 class PixelModel {
   width = 0;
   height = 0;
@@ -350,6 +356,7 @@ class PixelModel {
   lineWidth = 1;
   textBaseline = 'alphabetic';
   textAlign = 'start';
+  lineCap = 'butt';
   private m = [1, 1, 0, 0]; // sx, sy, tx, ty
   private clipMask: Float64Array | null = null;
   private clipBounds: Box | null = null;
@@ -357,6 +364,8 @@ class PixelModel {
   private path: Box[] = [];
   private segments: number[][] = [];
   private pen: number[] | null = null;
+  /** Curved subpaths (arcs, Béziers) as device-pixel polylines. */
+  private polylines: number[][][] = [];
 
   /** Assigning canvas.width/height resets the bitmap and the context state. */
   reset(width: number, height: number): void {
@@ -370,9 +379,9 @@ class PixelModel {
   }
 
   save(): void {
-    const { fillStyle, strokeStyle, globalAlpha, font, lineWidth } = this;
+    const { fillStyle, strokeStyle, globalAlpha, font, lineWidth, lineCap } = this;
     const saved = { m: [...this.m], clip: this.clipMask, clipBounds: this.clipBounds, fillStyle };
-    this.stack.push({ ...saved, strokeStyle, globalAlpha, font, lineWidth });
+    this.stack.push({ ...saved, strokeStyle, globalAlpha, font, lineWidth, lineCap });
   }
 
   restore(): void {
@@ -386,6 +395,7 @@ class PixelModel {
     this.globalAlpha = saved.globalAlpha;
     this.font = saved.font;
     this.lineWidth = saved.lineWidth;
+    this.lineCap = saved.lineCap;
   }
 
   setTransform(a: number, b: number, c: number, d: number, e: number, f: number): void {
@@ -401,6 +411,7 @@ class PixelModel {
     this.path = [];
     this.segments = [];
     this.pen = null;
+    this.polylines = [];
   }
 
   rect(x: number, y: number, w: number, h: number): void {
@@ -414,6 +425,56 @@ class PixelModel {
   lineTo(x: number, y: number): void {
     if (this.pen) this.segments.push([...this.pen, x, y]);
     this.pen = [x, y];
+  }
+
+  bezierCurveTo(c1x: number, c1y: number, c2x: number, c2y: number, x: number, y: number): void {
+    if (!this.pen) throw new Error('model: curve without a current point');
+    const [x0, y0] = this.pen;
+    const line = [this.devicePoint(x0, y0)];
+    for (let i = 1; i <= 16; i++) {
+      const t = i / 16;
+      const u = 1 - t;
+      const px = u * u * u * x0 + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * x;
+      const py = u * u * u * y0 + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * y;
+      line.push(this.devicePoint(px, py));
+    }
+    this.polylines.push(line);
+    this.pen = [x, y];
+  }
+
+  arc(cx: number, cy: number, r: number, start: number, end: number): void {
+    const line: number[][] = [];
+    for (let i = 0; i <= 32; i++) {
+      const a = start + ((end - start) * i) / 32;
+      line.push(this.devicePoint(cx + r * Math.cos(a), cy + r * Math.sin(a)));
+    }
+    this.polylines.push(line);
+    this.pen = [cx + r * Math.cos(end), cy + r * Math.sin(end)];
+  }
+
+  closePath(): void {}
+
+  /** Fill rect and closed curved subpaths (4x4 supersampled, nonzero winding). */
+  fill(): void {
+    for (const box of this.path) this.paint(box, this.fillStyle);
+    if (this.polylines.length === 0) return;
+    const lines = this.polylines.map((line) => ({ line, box: boundsOf(line, 0) }));
+    const inside = (x: number, y: number) => {
+      let winding = 0;
+      for (const { line, box } of lines) {
+        if (x < box.x0 || x > box.x1 || y < box.y0 || y > box.y1) continue;
+        for (let i = 0; i < line.length; i++) {
+          const [ax, ay] = line[i];
+          const [bx, by] = line[(i + 1) % line.length];
+          if (ay <= y ? by > y : by <= y) {
+            const cross = (bx - ax) * (y - ay) - (x - ax) * (by - ay);
+            winding += by > ay ? (cross > 0 ? 1 : 0) : cross < 0 ? -1 : 0;
+          }
+        }
+      }
+      return winding !== 0;
+    };
+    this.paintSampled(this.polylineBounds(0), inside, this.fillStyle);
   }
 
   clip(): void {
@@ -477,6 +538,32 @@ class PixelModel {
       const box = { x0: Math.min(x0, x1), x1: Math.max(x0, x1), y0: y0 - half, y1: y0 + half };
       this.paint(this.device(box), this.strokeStyle);
     }
+    if (this.polylines.length === 0) return;
+    if (this.lineCap !== 'round') throw new Error('model: curved strokes need round caps');
+    // Round caps and joins: a sample is inked within half the line width of the path.
+    const half = (this.lineWidth * this.m[0]) / 2;
+    const segments = this.polylines.flatMap((line) =>
+      line.slice(1).map((p, i) => {
+        const a = line[i];
+        const box = {
+          x0: Math.min(a[0], p[0]) - half,
+          y0: Math.min(a[1], p[1]) - half,
+          x1: Math.max(a[0], p[0]) + half,
+          y1: Math.max(a[1], p[1]) + half,
+        };
+        return { a, b: p, box };
+      })
+    );
+    const near = (x: number, y: number) =>
+      segments.some(
+        ({ a, b, box }) =>
+          x >= box.x0 &&
+          x <= box.x1 &&
+          y >= box.y0 &&
+          y <= box.y1 &&
+          distanceToSegment(x, y, a, b) <= half
+      );
+    this.paintSampled(this.polylineBounds(half), near, this.strokeStyle);
   }
 
   measureText(text: string): { width: number; actualBoundingBoxAscent: number } {
@@ -531,15 +618,68 @@ class PixelModel {
     }
   }
 
+  private devicePoint(x: number, y: number): number[] {
+    const [sx, sy, tx, ty] = this.m;
+    return [x * sx + tx, y * sy + ty];
+  }
+
+  private polylineBounds(pad: number): Box {
+    return boundsOf(this.polylines.flat(), pad);
+  }
+
+  /** Composite `style` over pixels of `bounds` by the share of 4x4 samples `inside` accepts. */
+  private paintSampled(bounds: Box, inside: (x: number, y: number) => boolean, style: string) {
+    const pixels = {
+      x0: Math.floor(bounds.x0),
+      y0: Math.floor(bounds.y0),
+      x1: Math.ceil(bounds.x1),
+      y1: Math.ceil(bounds.y1),
+    };
+    const coverage = new Map<number, number>();
+    this.cover(pixels, (i) => {
+      if (this.clipMask && this.clipMask[i] === 0) return;
+      const px = i % this.width;
+      const py = Math.floor(i / this.width);
+      let hits = 0;
+      for (let sy = 0; sy < 4; sy++) {
+        for (let sx = 0; sx < 4; sx++) {
+          if (inside(px + (sx + 0.5) / 4, py + (sy + 0.5) / 4)) hits++;
+        }
+      }
+      if (hits > 0) coverage.set(i, hits / 16);
+    });
+    const { rgb, alpha } = parseColor(style);
+    for (const [i, c] of coverage) this.composite(i, rgb, alpha * c);
+  }
+
   private paint(box: Box, style: string): void {
     const { rgb, alpha } = parseColor(style);
-    this.cover(box, (i, c) => {
-      const a = alpha * this.globalAlpha * c * (this.clipMask ? this.clipMask[i] : 1);
-      const d = this.data;
-      for (let ch = 0; ch < 3; ch++) d[i * 4 + ch] = rgb[ch] * a + d[i * 4 + ch] * (1 - a);
-      d[i * 4 + 3] = a + d[i * 4 + 3] * (1 - a);
-    });
+    this.cover(box, (i, c) => this.composite(i, rgb, alpha * c));
   }
+
+  private composite(i: number, rgb: RGB, coverage: number): void {
+    const a = coverage * this.globalAlpha * (this.clipMask ? this.clipMask[i] : 1);
+    const d = this.data;
+    for (let ch = 0; ch < 3; ch++) d[i * 4 + ch] = rgb[ch] * a + d[i * 4 + ch] * (1 - a);
+    d[i * 4 + 3] = a + d[i * 4 + 3] * (1 - a);
+  }
+}
+
+function boundsOf(points: number[][], pad: number): Box {
+  return {
+    x0: Math.min(...points.map((p) => p[0])) - pad,
+    y0: Math.min(...points.map((p) => p[1])) - pad,
+    x1: Math.max(...points.map((p) => p[0])) + pad,
+    y1: Math.max(...points.map((p) => p[1])) + pad,
+  };
+}
+
+function distanceToSegment(x: number, y: number, a: number[], b: number[]): number {
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const len = dx * dx + dy * dy;
+  const t = len === 0 ? 0 : Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / len));
+  return Math.hypot(x - (a[0] + t * dx), y - (a[1] + t * dy));
 }
 
 function modelCanvas(): { canvas: HTMLCanvasElement; model: PixelModel } {
@@ -565,11 +705,15 @@ interface Style {
   fg?: RGB;
   bg?: RGB;
   flags?: number;
+  underline?: UnderlineStyle;
+  /** SGR 58 color, 0xRRGGBB. */
+  underlineColor?: number;
 }
 
 function makeCell(char: string, style: Style = {}): GhosttyCell {
   const fg = style.fg ?? [0xd0, 0xd0, 0xd0];
   const bg = style.bg ?? BACKGROUND;
+  const underline = style.underline ?? UnderlineStyle.NONE;
   return {
     codepoint: char === ' ' ? 0 : char.codePointAt(0)!,
     fg_r: fg[0],
@@ -578,12 +722,14 @@ function makeCell(char: string, style: Style = {}): GhosttyCell {
     bg_r: bg[0],
     bg_g: bg[1],
     bg_b: bg[2],
-    flags: style.flags ?? 0,
+    flags: (style.flags ?? 0) | (underline ? CellFlags.UNDERLINE : 0),
     width: 1,
     hyperlink_id: 0,
     grapheme_len: 0,
     fg_default: style.fg === undefined,
     bg_default: style.bg === undefined,
+    underline_style: underline,
+    underline_color: style.underlineColor ?? -1,
   };
 }
 
@@ -820,7 +966,18 @@ describe('incremental frames', () => {
   }
 
   const COLORS: RGB[] = [RED, BLUE, [13, 188, 121], [229, 229, 229]];
-  const FLAGS = [0, 0, 0, CellFlags.UNDERLINE, CellFlags.INVERSE, CellFlags.FAINT];
+  const DECORATIONS: Style[] = [
+    {},
+    {},
+    {},
+    { flags: CellFlags.UNDERLINE },
+    { flags: CellFlags.INVERSE },
+    { flags: CellFlags.FAINT },
+    { underline: UnderlineStyle.CURLY, underlineColor: 0x2472c8 },
+    { underline: UnderlineStyle.DOTTED, flags: CellFlags.FAINT },
+    { underline: UnderlineStyle.DOUBLE, flags: CellFlags.STRIKETHROUGH },
+    { underline: UnderlineStyle.DASHED, flags: CellFlags.OVERLINE },
+  ];
 
   for (const dpr of [1, 1.25, 1.5, 2]) {
     test(`seeded edits match a full frame at DPR ${dpr} with every cursor style`, () => {
@@ -841,7 +998,7 @@ describe('incremental frames', () => {
               const text = Array.from({ length: 1 + Math.floor(random() * 4) }, () =>
                 pick([...'AÉÅgx '])
               ).join('');
-              const style: Style = { fg: pick(COLORS), flags: pick(FLAGS) };
+              const style: Style = { fg: pick(COLORS), ...pick(DECORATIONS) };
               if (random() < 0.3) style.bg = pick(COLORS);
               screen.put(row, col, text, style);
             } else if (roll < 0.75) {
@@ -868,6 +1025,256 @@ describe('incremental frames', () => {
       }
     });
   }
+});
+
+describe('text decorations', () => {
+  const GREEN: RGB = [13, 188, 121];
+  const LINK: RGB = [0x4a, 0x90, 0xe2];
+  const hex = (rgb: RGB) => (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
+
+  function decorationMetrics(renderer: CanvasRenderer): DecorationMetrics {
+    return (renderer as unknown as { decorationMetrics(): DecorationMetrics }).decorationMetrics();
+  }
+
+  /**
+   * A cell's device pixels, one string per row: '#' exactly `color`, '.' the
+   * theme background, '?' anything else.
+   */
+  function mask(model: PixelModel, col: number, row: number, dpr: number, color: RGB, cols = 1) {
+    const out: string[] = [];
+    for (let y = edge(row, METRICS.height, dpr); y < edge(row + 1, METRICS.height, dpr); y++) {
+      let line = '';
+      for (let x = edge(col, METRICS.width, dpr); x < edge(col + cols, METRICS.width, dpr); x++) {
+        const c = JSON.stringify(model.colorAt(x, y));
+        line += c === JSON.stringify(color) ? '#' : c === JSON.stringify(BACKGROUND) ? '.' : '?';
+      }
+      out.push(line);
+    }
+    return out;
+  }
+
+  /** The mask `paint(dx, dy)` describes for a cell (in device pixels). */
+  function expected(
+    col: number,
+    row: number,
+    dpr: number,
+    paint: (dx: number, dy: number, w: number, h: number) => boolean,
+    cols = 1
+  ) {
+    const w = edge(col + cols, METRICS.width, dpr) - edge(col, METRICS.width, dpr);
+    const h = edge(row + 1, METRICS.height, dpr) - edge(row, METRICS.height, dpr);
+    return Array.from({ length: h }, (_, dy) =>
+      Array.from({ length: w }, (_, dx) => (paint(dx, dy, w, h) ? '#' : '.')).join('')
+    );
+  }
+
+  const within = (y: number, top: number, thickness: number) => y >= top && y < top + thickness;
+
+  test("straight underlines, overline and strikethrough follow Ghostty's sprites", () => {
+    for (const dpr of [1, 1.25, 2]) {
+      const { renderer, model, screen } = setup(dpr, 6, 3);
+      try {
+        screen.cursor.visible = false;
+        const fg = RED;
+        screen.put(0, 0, ' ', { fg, underline: UnderlineStyle.SINGLE });
+        screen.put(0, 1, ' ', { fg, underline: UnderlineStyle.DOUBLE });
+        screen.put(0, 2, ' ', { fg, underline: UnderlineStyle.DASHED });
+        screen.put(0, 3, ' ', { fg, flags: CellFlags.OVERLINE });
+        screen.put(0, 4, ' ', { fg, flags: CellFlags.STRIKETHROUGH });
+        // A wide cell gets one sprite per column (two dash patterns).
+        screen.put(1, 0, '  ', { fg, underline: UnderlineStyle.DASHED });
+        screen.cells[1][0].width = 2;
+        screen.cells[1][1].width = 0;
+        renderer.render(screen, true);
+
+        const m = decorationMetrics(renderer);
+        const t = m.underlineThickness;
+        const single = (dy: number, h: number) =>
+          within(dy, Math.min(m.underlinePosition, h - t), t);
+        const dashed = (dx: number, dy: number, w: number, h: number) =>
+          single(dy, h) && Math.floor(dx / (Math.floor(w / 3) + 1)) % 2 === 0;
+        const wants: [number, number, (dx: number, dy: number, w: number, h: number) => boolean][] =
+          [
+            [0, 0, (_dx, dy, _w, h) => single(dy, h)],
+            [
+              0,
+              1,
+              (_dx, dy, _w, h) => {
+                const y = Math.max(t, Math.min(m.underlinePosition, h - 2 * t));
+                return within(dy, y - t, t) || within(dy, y + t, t);
+              },
+            ],
+            [0, 2, dashed],
+            [0, 3, (_dx, dy) => within(dy, m.overlinePosition, m.overlineThickness)],
+            [0, 4, (_dx, dy) => within(dy, m.strikethroughPosition, m.strikethroughThickness)],
+          ];
+        for (const [row, col, paint] of wants) {
+          expect({ dpr, col, mask: mask(model, col, row, dpr, fg) }).toEqual({
+            dpr,
+            col,
+            mask: expected(col, row, dpr, paint),
+          });
+        }
+        // Each column of the wide cell repeats the one-cell dash pattern.
+        const columns = [0, 1].map((col) => mask(model, col, 1, dpr, fg));
+        expect(columns).toEqual([0, 1].map((col) => expected(col, 1, dpr, dashed)));
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+
+  test('colors: SGR 58 only colors underlines; inverse and explicit theme selection colors apply', () => {
+    const { renderer, model, screen } = setup(1, 6, 1);
+    try {
+      screen.cursor.visible = false;
+      const selection: RGB = [0xff, 0xcc, 0x00];
+      renderer.setTheme({
+        ...THEME,
+        selectionBackground: '#336699',
+        selectionForeground: '#ffcc00',
+      });
+      renderer.setSelectionManager({
+        hasSelection: () => true,
+        getSelectionCoords: () => ({ startCol: 2, startRow: 0, endCol: 3, endRow: 0 }),
+        getDirtySelectionRows: () => new Set<number>(),
+        clearDirtySelectionRows: () => {},
+      } as unknown as SelectionManager);
+      const decorated = CellFlags.OVERLINE | CellFlags.STRIKETHROUGH;
+      const underline = UnderlineStyle.SINGLE;
+      screen.put(0, 0, ' ', { fg: RED, underline, underlineColor: hex(BLUE), flags: decorated });
+      screen.put(0, 1, ' ', { fg: RED, bg: GREEN, underline, flags: CellFlags.INVERSE });
+      screen.put(0, 2, ' ', { fg: RED, underline, underlineColor: hex(BLUE) });
+      screen.put(0, 3, ' ', { fg: RED, underline, flags: CellFlags.OVERLINE });
+      screen.put(0, 4, ' ', { fg: RED, underline, flags: CellFlags.INVISIBLE | decorated });
+      renderer.render(screen, true);
+
+      const m = decorationMetrics(renderer);
+      const at = (col: number, y: number) => model.colorAt(edge(col, METRICS.width, 1) + 1, y);
+      const u = m.underlinePosition;
+      expect([at(0, u), at(0, m.overlinePosition), at(0, m.strikethroughPosition)]).toEqual([
+        BLUE,
+        RED,
+        RED,
+      ]);
+      // Inverse: the text (and so the underline) takes the cell background.
+      expect(at(1, u)).toEqual(GREEN);
+      // Selected: SGR 58 survives, otherwise the theme's selection foreground.
+      expect([at(2, u), at(3, u), at(3, m.overlinePosition)]).toEqual([BLUE, selection, selection]);
+      // Invisible cells draw no decorations.
+      expect(mask(model, 4, 0, 1, RED).join('')).toMatch(/^\.+$/);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('faint text dims its decorations; underlines are drawn beneath the glyph', () => {
+    const { renderer, model, screen } = setup(1, 3, 1);
+    try {
+      screen.cursor.visible = false;
+      const flags = CellFlags.FAINT | CellFlags.OVERLINE | CellFlags.STRIKETHROUGH;
+      const underline = UnderlineStyle.SINGLE;
+      screen.put(0, 0, ' ', { fg: RED, underline, underlineColor: hex(BLUE), flags });
+      // 'g' descends through the underline.
+      screen.put(0, 1, 'g', { fg: RED, underline, underlineColor: hex(BLUE) });
+      renderer.render(screen, true);
+
+      const m = decorationMetrics(renderer);
+      const half = (c: RGB) => c.map((v, i) => (v + BACKGROUND[i]) / 2);
+      expect([
+        model.colorAt(1, m.underlinePosition),
+        model.colorAt(1, m.overlinePosition),
+        model.colorAt(1, m.strikethroughPosition),
+      ]).toEqual([half(BLUE), half(RED), half(RED)]);
+      const left = METRICS.width;
+      expect(model.colorAt(left + 4, m.underlinePosition)).toEqual(RED);
+      expect(model.colorAt(left, m.underlinePosition)).toEqual(BLUE);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('curly and dotted underlines keep their shapes inside their own cell', () => {
+    const dpr = 2;
+    for (const underline of [UnderlineStyle.CURLY, UnderlineStyle.DOTTED]) {
+      const { renderer, model, screen } = setup(dpr, 3, 1);
+      try {
+        screen.cursor.visible = false;
+        screen.put(0, 1, ' ', { fg: RED, underline });
+        renderer.render(screen, true);
+        const m = decorationMetrics(renderer);
+        const t = m.underlineThickness;
+        const w = edge(2, METRICS.width, dpr) - edge(1, METRICS.width, dpr);
+        // Neighbouring cells stay untouched.
+        for (const col of [0, 2]) {
+          expect(mask(model, col, 0, dpr, RED).join('')).toMatch(/^\.+$/);
+        }
+        const rows = mask(model, 1, 0, dpr, RED);
+        const inked = (dx: number) => rows.flatMap((line, dy) => (line[dx] !== '.' ? [dy] : []));
+        const columns = Array.from({ length: w }, (_, dx) => inked(dx));
+        if (underline === UnderlineStyle.CURLY) {
+          // One continuous wave, peaking at the center, one amplitude above the
+          // edges, raised as needed to end inside the cell (no sprite padding).
+          expect(columns.every((ys) => ys.length > 0)).toBe(true);
+          const amplitude = w / Math.PI;
+          const h = rows.length;
+          const waveTop = Math.min(m.underlinePosition, h - amplitude - t);
+          const peak = Math.min(...columns[Math.floor(w / 2)]);
+          const edgeTop = Math.min(...columns[0]);
+          expect(Math.abs(edgeTop - peak - amplitude)).toBeLessThanOrEqual(1);
+          expect(Math.abs(peak - (waveTop - t / 2))).toBeLessThanOrEqual(1);
+        } else {
+          // Separate dots (runs of fully covered columns), as many as Ghostty
+          // fits into the cell width.
+          const radius = Math.SQRT1_2 * t;
+          const count = Math.max(
+            1,
+            Math.min(
+              Math.ceil(w / (4 * radius)),
+              Math.floor(w / (3 * radius)),
+              Math.floor(w / (2 * radius + 1))
+            )
+          );
+          const runs = Array.from({ length: w }, (_, dx) =>
+            rows.some((line) => line[dx] === '#') ? '#' : '.'
+          )
+            .join('')
+            .split(/\.+/)
+            .filter(Boolean);
+          expect(runs.length).toBe(count);
+        }
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+
+  test('a hovered link is single-underlined, or double-underlined over a single underline', () => {
+    const { renderer, model, screen } = setup(1, 3, 1);
+    try {
+      screen.cursor.visible = false;
+      screen.put(0, 0, ' ', { fg: RED });
+      screen.put(0, 1, ' ', { fg: RED, underline: UnderlineStyle.SINGLE });
+      screen.put(0, 2, ' ', { fg: RED, underline: UnderlineStyle.CURLY });
+      for (const cell of screen.cells[0]) cell.hyperlink_id = 7;
+      renderer.setHoveredHyperlinkId(7);
+      renderer.render(screen, true);
+      const m = decorationMetrics(renderer);
+      const t = m.underlineThickness;
+      const single = (_dx: number, dy: number) => within(dy, m.underlinePosition, t);
+      const double = (_dx: number, dy: number, _w: number, h: number) => {
+        const y = Math.max(t, Math.min(m.underlinePosition, h - 2 * t));
+        return within(dy, y - t, t) || within(dy, y + t, t);
+      };
+      expect([0, 1, 2].map((col) => mask(model, col, 0, 1, LINK))).toEqual([
+        expected(0, 0, 1, single),
+        expected(1, 0, 1, double),
+        expected(2, 0, 1, single),
+      ]);
+    } finally {
+      renderer.dispose();
+    }
+  });
 });
 
 describe('cursor', () => {
