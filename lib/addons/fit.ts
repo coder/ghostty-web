@@ -14,6 +14,7 @@
  */
 
 import type { IDisposable, ITerminalAddon, ITerminalCore } from '../interfaces';
+import { gridSize } from '../renderer/geometry';
 
 // ============================================================================
 // Constants
@@ -196,9 +197,23 @@ export class FitAddon implements ITerminalAddon {
     const availableWidth = containerWidth - paddingLeft - paddingRight - DEFAULT_SCROLLBAR_WIDTH;
     const availableHeight = containerHeight - paddingTop - paddingBottom;
 
-    // Calculate dimensions (enforce minimums)
-    const cols = Math.max(MINIMUM_COLS, Math.floor(availableWidth / metrics.width));
-    const rows = Math.max(MINIMUM_ROWS, Math.floor(availableHeight / metrics.height));
+    // Calculate dimensions (enforce minimums). The renderer's cells are whole
+    // device pixels: divide in device pixels, so a fractional CSS cell size
+    // cannot lose a column to float error.
+    const fitted =
+      typeof renderer.getCellMetrics === 'function'
+        ? gridSize(
+            availableWidth,
+            availableHeight,
+            renderer.getCellMetrics(),
+            renderer.getDevicePixelRatio()
+          )
+        : {
+            cols: Math.floor(availableWidth / metrics.width),
+            rows: Math.floor(availableHeight / metrics.height),
+          };
+    const cols = Math.max(MINIMUM_COLS, fitted.cols);
+    const rows = Math.max(MINIMUM_ROWS, fitted.rows);
 
     return { cols, rows };
   }

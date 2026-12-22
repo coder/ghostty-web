@@ -8,12 +8,14 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
+import { type CellMetrics, deriveMetrics } from './font/metrics';
 import { LOGO, blockInk } from './font/sprite/testdata/blocks';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
-import type { DecorationMetrics } from './renderer/decorations';
+
 import type { SelectionManager } from './selection-manager';
 import { Terminal } from './terminal';
+import { measureFontAs, setWindowDpr } from './test-helpers';
 import { CellFlags, type GhosttyCell, UnderlineStyle } from './types';
 
 describe('CanvasRenderer', () => {
@@ -126,10 +128,11 @@ describe('cell metrics', () => {
     return { ...glyphs, ...overrides };
   }
 
-  // The historical cell is measured from 'M' alone: height ceil(ascent + descent) + 2,
-  // baseline ceil(ascent) + 1, with 0.8/0.2 of the size when 'M' reports no ink.
+  // Without a font box (this fake reports none) the face is the ink of 'M' plus
+  // one pixel each side, with 0.8/0.2 of the size when 'M' reports no ink,
+  // rounded and centred like Ghostty (lib/font/metrics.test.ts covers the rest).
   const M15 = { width: 9, ascent: 11, descent: 0 }; // from M: 9 x 16, baseline 12
-  const M13 = { width: 8, ascent: 9, descent: 0 }; // from M: 8 x 14, baseline 10
+  const M13 = { width: 8, ascent: 9, descent: 0 }; // from M: 8 x 14, baseline 11
   const cases: {
     name: string;
     size: number;
@@ -149,8 +152,8 @@ describe('cell metrics', () => {
     {
       name: 'ink above the baseline offset moves the baseline and grows the cell',
       size: 13,
-      glyphs: ascii({ ascent: 7, descent: 0 }, { M: M13, '(': { ascent: 11, descent: 3 } }),
-      expected: { width: 8, height: 15, baseline: 11 },
+      glyphs: ascii({ ascent: 7, descent: 0 }, { M: M13, '(': { ascent: 12, descent: 3 } }),
+      expected: { width: 8, height: 15, baseline: 12 },
     },
     {
       name: 'ink below the cell grows it without moving the baseline; fractions round up',
@@ -239,13 +242,14 @@ describe('canvas sizing', () => {
       const canvas = document.createElement('canvas');
       const renderer = new CanvasRenderer(canvas, { devicePixelRatio: 1.5 });
       try {
-        const { width, height } = renderer.getMetrics();
+        const cell = renderer.getCellMetrics();
         renderer.resize(81, 5);
         set(2);
         renderer.render(cleanScreen(81, 5));
-        expect([canvas.width, canvas.height]).toEqual([
-          Math.floor(81 * width * 1.5),
-          Math.floor(5 * height * 1.5),
+        expect([renderer.getDevicePixelRatio(), canvas.width, canvas.height]).toEqual([
+          1.5,
+          81 * cell.width,
+          5 * cell.height,
         ]);
       } finally {
         renderer.dispose();
@@ -253,18 +257,71 @@ describe('canvas sizing', () => {
     });
   });
 
+  test.each([
+    // #207: Chromium reports a 9 px advance as 9.00006; the cell is 9, not 10.
+    [1, 9, 15],
+    // 18.75 px face: 11.25 x 18.75 rounds to 11 x 19 device pixels (8.8 x 15.2 CSS).
+    [1.25, 11, 19],
+    [1.5, 14, 23],
+    [2, 18, 30],
+  ])(
+    'at DPR %p a 15 px font gets a %p x %p device-pixel cell, the canvas a whole grid of them',
+    (dpr, width, height) => {
+      const restore = measureFontAs(0.6, 0.8, 0.2, 0.00006);
+      const canvas = document.createElement('canvas');
+      const renderer = new CanvasRenderer(canvas, { devicePixelRatio: dpr, fontSize: 15 });
+      try {
+        const cell = renderer.getCellMetrics();
+        renderer.resize(81, 5);
+        expect({
+          device: [cell.width, cell.height],
+          css: renderer.getMetrics(),
+          backing: [canvas.width, canvas.height],
+        }).toEqual({
+          device: [width, height],
+          css: { width: width / dpr, height: height / dpr, baseline: cell.baseline / dpr },
+          backing: [81 * width, 5 * height],
+        });
+      } finally {
+        renderer.dispose();
+        restore();
+      }
+    }
+  );
+
+  test('a window DPR change remeasures the cell for the new device pixels', () => {
+    const restoreFont = measureFontAs(0.6, 0.8, 0.2);
+    const restoreDpr = setWindowDpr(1);
+    const canvas = document.createElement('canvas');
+    const renderer = new CanvasRenderer(canvas, { fontSize: 15 });
+    try {
+      renderer.resize(81, 5);
+      expect([canvas.width, canvas.height]).toEqual([81 * 9, 5 * 15]); // control
+      setWindowDpr(1.5);
+      renderer.render(cleanScreen(81, 5));
+      const cell = renderer.getCellMetrics();
+      expect([renderer.getDevicePixelRatio(), cell.width, cell.height]).toEqual([1.5, 14, 23]);
+      expect([canvas.width, canvas.height]).toEqual([81 * 14, 5 * 23]);
+    } finally {
+      renderer.dispose();
+      restoreDpr();
+      restoreFont();
+    }
+  });
+
   test('render() resizes the canvas when the buffer grid changes size', () => {
     const canvas = document.createElement('canvas');
     const renderer = new CanvasRenderer(canvas, { devicePixelRatio: 1.25 });
     try {
-      const { width, height } = renderer.getMetrics();
+      const cell = renderer.getCellMetrics();
       renderer.resize(81, 5);
       renderer.render(cleanScreen(83, 7));
+      // The backing store is exactly the device-pixel grid; CSS is that over the ratio.
       expect([canvas.width, canvas.height, canvas.style.width, canvas.style.height]).toEqual([
-        Math.floor(83 * width * 1.25),
-        Math.floor(7 * height * 1.25),
-        `${83 * width}px`,
-        `${7 * height}px`,
+        83 * cell.width,
+        7 * cell.height,
+        `${(83 * cell.width) / 1.25}px`,
+        `${(7 * cell.height) / 1.25}px`,
       ]);
     } finally {
       renderer.dispose();
@@ -789,9 +846,28 @@ function setup(
 ) {
   const { canvas, model } = modelCanvas();
   const renderer = new CanvasRenderer(canvas, { devicePixelRatio: dpr, theme: THEME, cursorStyle });
-  (renderer as unknown as { metrics: FontMetrics }).metrics = { ...METRICS };
+  (renderer as unknown as { cell: CellMetrics }).cell = deviceCell(dpr);
   renderer.resize(cols, rows);
   return { renderer, model, screen: new FakeScreen(cols, rows) };
+}
+
+/**
+ * The whole-device-pixel cell for METRICS at a ratio, as the renderer lays it
+ * out. The baseline rounds down so the modelled glyph extents (relative to a
+ * 10 px baseline) still reach the neighbouring rows at every ratio.
+ */
+function deviceCell(dpr: number): CellMetrics {
+  const width = Math.round(METRICS.width * dpr);
+  const height = Math.round(METRICS.height * dpr);
+  const baseline = Math.floor(METRICS.baseline * dpr);
+  return {
+    width,
+    height,
+    baseline,
+    faceWidth: width,
+    faceHeight: height,
+    ...deriveMetrics(width, height, baseline),
+  };
 }
 
 /** Render the pending change incrementally, then as a forced full frame; return differing pixels. */
@@ -802,7 +878,8 @@ function incrementalVsFull(renderer: CanvasRenderer, model: PixelModel, screen: 
   return model.diff(incremental);
 }
 
-const edge = (cells: number, size: number, dpr: number) => Math.round(cells * size * dpr);
+/** Device-pixel edge after `cells` cells of CSS size `size` (whole device-pixel cells). */
+const edge = (cells: number, size: number, dpr: number) => cells * Math.round(size * dpr);
 
 test('only cells without native metadata use black as the theme sentinel', () => {
   const { renderer, model, screen } = setup(1, 2, 1);
@@ -862,13 +939,13 @@ describe('device-pixel geometry', () => {
       try {
         screen.cursor = { x: 3, y: 1, visible: true };
         renderer.render(screen, true);
+        // The cursor shapes are sized in CSS pixels of the device-pixel cell.
+        const { width, height } = renderer.getMetrics();
         const x0 = edge(3, METRICS.width, dpr);
         const x1 =
-          style === 'bar' ? Math.round((3 * METRICS.width + 2) * dpr) : edge(4, METRICS.width, dpr);
+          style === 'bar' ? Math.round((3 * width + 2) * dpr) : edge(4, METRICS.width, dpr);
         const y0 =
-          style === 'underline'
-            ? Math.round((2 * METRICS.height - 2) * dpr)
-            : edge(1, METRICS.height, dpr);
+          style === 'underline' ? Math.round((2 * height - 2) * dpr) : edge(1, METRICS.height, dpr);
         const y1 = edge(2, METRICS.height, dpr);
         const wrong: string[] = [];
         for (let y = 0; y < model.height; y++) {
@@ -1033,10 +1110,6 @@ describe('text decorations', () => {
   const LINK: RGB = [0x4a, 0x90, 0xe2];
   const hex = (rgb: RGB) => (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
 
-  function decorationMetrics(renderer: CanvasRenderer): DecorationMetrics {
-    return (renderer as unknown as { decorationMetrics(): DecorationMetrics }).decorationMetrics();
-  }
-
   /**
    * A cell's device pixels, one string per row: '#' exactly `color`, '.' the
    * theme background, '?' anything else.
@@ -1088,7 +1161,7 @@ describe('text decorations', () => {
         screen.cells[1][1].width = 0;
         renderer.render(screen, true);
 
-        const m = decorationMetrics(renderer);
+        const m = renderer.getCellMetrics();
         const t = m.underlineThickness;
         const single = (dy: number, h: number) =>
           within(dy, Math.min(m.underlinePosition, h - t), t);
@@ -1150,7 +1223,7 @@ describe('text decorations', () => {
       screen.put(0, 4, ' ', { fg: RED, underline, flags: CellFlags.INVISIBLE | decorated });
       renderer.render(screen, true);
 
-      const m = decorationMetrics(renderer);
+      const m = renderer.getCellMetrics();
       const at = (col: number, y: number) => model.colorAt(edge(col, METRICS.width, 1) + 1, y);
       const u = m.underlinePosition;
       expect([at(0, u), at(0, m.overlinePosition), at(0, m.strikethroughPosition)]).toEqual([
@@ -1180,7 +1253,7 @@ describe('text decorations', () => {
       screen.put(0, 1, 'g', { fg: RED, underline, underlineColor: hex(BLUE) });
       renderer.render(screen, true);
 
-      const m = decorationMetrics(renderer);
+      const m = renderer.getCellMetrics();
       const half = (c: RGB) => c.map((v, i) => (v + BACKGROUND[i]) / 2);
       expect([
         model.colorAt(1, m.underlinePosition),
@@ -1203,7 +1276,7 @@ describe('text decorations', () => {
         screen.cursor.visible = false;
         screen.put(0, 1, ' ', { fg: RED, underline });
         renderer.render(screen, true);
-        const m = decorationMetrics(renderer);
+        const m = renderer.getCellMetrics();
         const t = m.underlineThickness;
         const w = edge(2, METRICS.width, dpr) - edge(1, METRICS.width, dpr);
         // Neighbouring cells stay untouched.
@@ -1260,7 +1333,7 @@ describe('text decorations', () => {
       for (const cell of screen.cells[0]) cell.hyperlink_id = 7;
       renderer.setHoveredHyperlinkId(7);
       renderer.render(screen, true);
-      const m = decorationMetrics(renderer);
+      const m = renderer.getCellMetrics();
       const t = m.underlineThickness;
       const single = (_dx: number, dy: number) => within(dy, m.underlinePosition, t);
       const double = (_dx: number, dy: number, _w: number, h: number) => {
@@ -1409,16 +1482,19 @@ describe('symbol and icon constraints', () => {
    */
   function constrainedRenderer(
     glyphs: Record<string, Ink>,
-    metrics: Partial<FontMetrics> = {},
+    metrics: Partial<CellMetrics> = {},
     dpr = 1
   ) {
     const renderer = new CanvasRenderer(document.createElement('canvas'), {
       devicePixelRatio: dpr,
     });
-    (renderer as unknown as { metrics: FontMetrics }).metrics = {
-      width: 10,
-      height: 20,
-      baseline: 15,
+    (renderer as unknown as { cell: CellMetrics }).cell = {
+      width: 10 * dpr,
+      height: 20 * dpr,
+      baseline: 15 * dpr,
+      faceWidth: 10 * dpr,
+      faceHeight: 20 * dpr,
+      ...deriveMetrics(10 * dpr, 20 * dpr, 15 * dpr, { capHeight: 7 * dpr }),
       ...metrics,
     };
     const ctx = (renderer as unknown as { ctx: CanvasRenderingContext2D }).ctx;
@@ -1516,16 +1592,22 @@ describe('symbol and icon constraints', () => {
     }
   });
 
-  test('the cell width bounds an icon when the cap height allows a larger scale', () => {
+  test('icon heights come from the font metrics when supplied', () => {
     // U+2630 uses a Nerd Font cover rule: 5% padding, single-cell icon height.
     const glyphs = { '\u2630': { left: 0, right: 10, ascent: 10, descent: 0 } };
-    const { renderer, drawn } = constrainedRenderer(glyphs);
-    try {
-      render(renderer, [[cell('\u2630'), cell('z')]]);
-      expect(drawn[0].y1 - drawn[0].y0).toBeCloseTo(0.9 * 10, 9);
-    } finally {
-      renderer.dispose();
-    }
+    const heightWith = (metrics: Partial<CellMetrics>) => {
+      const { renderer, drawn } = constrainedRenderer(glyphs, metrics);
+      try {
+        render(renderer, [[cell('\u2630'), cell('z')]]);
+        return drawn[0].y1 - drawn[0].y0;
+      } finally {
+        renderer.dispose();
+      }
+    };
+    expect(heightWith({ iconHeightSingle: 8 })).toBeCloseTo(0.9 * 8, 9);
+    // Without it: (2 * cap height + face height) / 3 with cap height 7, so
+    // the 90% face width bounds the cover scale instead.
+    expect(heightWith({})).toBeCloseTo(0.9 * 10, 9);
   });
 
   test('a tall symbol shrunk into its cell is not redrawn into the row above', () => {

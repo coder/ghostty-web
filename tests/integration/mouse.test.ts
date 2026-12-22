@@ -9,6 +9,7 @@
  */
 import { describe, expect, spyOn, test } from 'bun:test';
 import { SearchAddon, type Terminal } from '../../lib/index';
+import { measureFontAs, setWindowDpr } from '../../lib/test-helpers';
 import { trackTimers, withTerminal } from './support/terminal';
 
 type Session = {
@@ -110,6 +111,27 @@ describe('mouse: reports', () => {
       mouse('mousemove', 5.25, 2, { buttons: 1 });
       expect(data).toEqual(['\x1b[<0;4;2M', '\x1b[<32;5;2M']);
     }));
+
+  test('at a fractional DPR, reports use whole device-pixel cells and device-pixel positions', async () => {
+    const restoreDpr = setWindowDpr(1.5);
+    const restoreFont = measureFontAs(0.6, 0.8, 0.2);
+    try {
+      await session(({ term, data, mouse }) => {
+        // 14 x 23 device-pixel cells (9.33 x 15.33 CSS): CSS point (368, 36) is
+        // device pixel (552, 54), in cell (40, 3).
+        const at = { clientX: 368, clientY: 36 };
+        term.write(SGR);
+        mouse('mousedown', 0, 0, { button: 0, buttons: 1, ...at });
+        mouse('mouseup', 0, 0, { button: 0, buttons: 0, ...at });
+        term.write('\x1b[?1016h'); // SGR pixels, like Ghostty's physical pixels
+        mouse('mousedown', 0, 0, { button: 0, buttons: 1, ...at });
+        expect(data).toEqual(['\x1b[<0;40;3M', '\x1b[<0;40;3m', '\x1b[<0;552;54M']);
+      });
+    } finally {
+      restoreFont();
+      restoreDpr();
+    }
+  });
 
   test('any-motion reports follow live mode changes and stop after reset', () =>
     session(({ term, data, mouse }) => {

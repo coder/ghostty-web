@@ -468,12 +468,13 @@ export class SelectionManager {
   }
 
   private gesture(type: NativeSelectionEvent['type'], e: MouseEvent) {
-    const rect = this.renderer.getCanvas().getBoundingClientRect();
-    const { width: cellWidth, height: cellHeight } = this.renderer.getMetrics();
+    // Device pixels, like Ghostty's surface positions (see Terminal mouse input).
+    const { x, y } = this.renderer.surfacePoint(e.clientX, e.clientY);
+    const { width: cellWidth, height: cellHeight } = this.renderer.getCellMetrics();
     return this.wasmTerm.selectionGesture({
       type,
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
+      x,
+      y,
       cellWidth,
       cellHeight,
       timeMs: e.timeStamp,

@@ -11,9 +11,12 @@ test('an incremental frame keeps overflow ink from an undrawn row, like a full r
   harness,
 }) => {
   const term = await harness.create({ cols: 6, rows: 4 });
-  // Capitals with marks above (É Å Ṩ) on row 2; their ink overflows into row 1.
-  // Cursor hidden and parked on row 0 so only the next write dirties a row.
-  await term.writeAndSettle('\x1b[?25l\x1b[3;1H\u00c9\u00c5\u1e68\x1b[1;1H');
+  // Thai consonants with two stacked marks (ป็่) on row 2: the marks reach
+  // above the font box, so their ink overflows into row 1. (Latin capitals with
+  // marks fit inside the font box.) Cursor hidden and parked on row 0 so only
+  // the next write dirties a row.
+  const cluster = '\u0e1b\u0e47\u0e48';
+  await term.writeAndSettle(`\x1b[?25l\x1b[3;1H${cluster.repeat(3)}\x1b[1;1H`);
   await term.park();
   await term.render(true);
   const baseline = await term.capture();

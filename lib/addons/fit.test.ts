@@ -8,7 +8,12 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Terminal } from '../terminal';
-import { createIsolatedTerminal, measureGlyphsAs } from '../test-helpers';
+import {
+  createIsolatedTerminal,
+  measureFontAs,
+  measureGlyphsAs,
+  setWindowDpr,
+} from '../test-helpers';
 import { FitAddon } from './fit';
 
 // ============================================================================
@@ -316,5 +321,36 @@ describe('refit after a font remeasurement', () => {
     term.remeasureFont();
 
     expect({ sizes, cols: term.cols, rows: term.rows }).toEqual({ sizes: [], cols: 40, rows: 10 });
+  });
+
+  test('fits whole device-pixel cells, so a fractional CSS cell loses no column or row', async () => {
+    const restoreDpr = setWindowDpr(1.5);
+    restoreGlyphs = measureFontAs(0.6, 0.8, 0.2);
+    try {
+      // 14 x 23 device-pixel cells are 9.33 x 15.33 CSS pixels: 280 / 9.333... is
+      // 29.999... in CSS pixels, but 420 device pixels hold exactly 30 cells.
+      const term = await fitted(15 + 280, 46);
+      expect(term.renderer!.getCellMetrics()).toMatchObject({ width: 14, height: 23 });
+      expect([term.cols, term.rows]).toEqual([30, 3]);
+    } finally {
+      restoreDpr();
+    }
+  });
+
+  // Browsers report the ratio as a float32: 90% zoom is 0.8999999761581421, so
+  // 240 x 200 CSS pixels multiply to just under the 216 x 180 device pixels they are.
+  test.each([
+    ['exactly fills the area at a float32 ratio', Math.fround(0.9), 27, 9],
+    ['falls genuinely short of the last cell', Math.fround(0.8999), 26, 8],
+  ])('fits 240 CSS pixels of 8 px cells when the device size %s', async (_, ratio, cols, rows) => {
+    const restoreDpr = setWindowDpr(ratio);
+    restoreGlyphs = measureGlyphsAs(8, 14, 4);
+    try {
+      const term = await fitted(15 + 240, 200);
+      expect(term.renderer!.getCellMetrics()).toMatchObject({ width: 8, height: 20 });
+      expect([term.cols, term.rows]).toEqual([cols, rows]);
+    } finally {
+      restoreDpr();
+    }
   });
 });
