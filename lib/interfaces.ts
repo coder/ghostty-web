@@ -3,6 +3,7 @@
  */
 
 import type { Ghostty } from './ghostty';
+import type { UnderlineStyle } from './types';
 
 export interface ITerminalOptions {
   /**
@@ -82,7 +83,8 @@ export interface ITheme {
   cursor?: string;
   /**
    * Color of the text under a block cursor. Unset, the terminal's background
-   * color at full opacity.
+   * color at full opacity, or black or white, whichever contrasts more with the
+   * cursor, when the background is fully transparent.
    */
   cursorAccent?: string;
   selectionBackground?: string;
@@ -123,7 +125,11 @@ export interface ITerminalCore {
   rows: number;
   element?: HTMLElement;
   textarea?: HTMLTextAreaElement;
-  /** Fires when a font remeasurement changes the cell size (see Terminal.remeasureFont). */
+  /**
+   * Fires when the cell's CSS size changes: a font remeasurement, or a
+   * devicePixelRatio change remeasuring the whole-device-pixel cell (see
+   * Terminal.onFontMetricsChange).
+   */
   onFontMetricsChange?: IEvent<void>;
 }
 
@@ -252,6 +258,10 @@ export interface IBufferCell {
   isItalic(): number;
   /** Whether cell has underline style */
   isUnderline(): number;
+  /** SGR 4 variant, or UnderlineStyle.NONE when not underlined. */
+  getUnderlineStyle(): UnderlineStyle;
+  /** Whether the cell has an overline (SGR 53). */
+  isOverline(): number;
   /** Whether cell has strikethrough style */
   isStrikethrough(): number;
   /** Whether cell has blink style */

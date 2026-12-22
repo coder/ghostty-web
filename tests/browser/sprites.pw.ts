@@ -7,6 +7,7 @@
 
 import { hasSprite, renderSprite } from '../../lib/font/sprite/face';
 import { UPSTREAM_METRICS, atlasSlot, upstreamAtlas } from '../../lib/font/sprite/testdata/atlas';
+import { blockInk as ink, LOGO as logo } from '../../lib/font/sprite/testdata/blocks';
 import { THEME, expect, expectProbe, expectSameCells, test } from './support/fixture';
 import { type Image, type Rect, hexAt, inkCount, parseHex, uniformColor } from './support/pixels';
 
@@ -159,40 +160,9 @@ test('faint corners, crosses and quadrants have uniform coverage at intersection
 });
 
 test('Claude Code logo quadrants tile exact device pixels in the terminal', async ({ harness }) => {
-  const logo = [
-    '\u2590\u259b\u2588\u2588\u2588\u259c\u258c',
-    '\u259d\u259c\u2588\u2588\u2588\u2588\u2588\u259b\u2598',
-    ' \u2598\u2598 \u259d\u259d',
-  ];
   const term = await harness.create({ cols: 10, rows: 4 });
   await term.writeAndSettle(`\x1b[31m${logo.join('\r\n')}\x1b[0m\x1b[4;10H`);
   const { image, grid } = await term.capture();
-  // Ghostty's rounding: a first half ends at round(size / 2), a second half
-  // starts at size - round(size / 2), overlapping by a pixel at odd sizes.
-  const ink = (char: string, px: number, py: number, w: number, h: number) => {
-    const left = px < Math.round(w / 2);
-    const right = px >= w - Math.round(w / 2);
-    const top = py < Math.round(h / 2);
-    const bottom = py >= h - Math.round(h / 2);
-    switch (char) {
-      case '\u2588':
-        return true;
-      case '\u258c':
-        return left;
-      case '\u2590':
-        return right;
-      case '\u2598':
-        return left && top;
-      case '\u259d':
-        return right && top;
-      case '\u259b':
-        return top || (left && bottom);
-      case '\u259c':
-        return top || (right && bottom);
-      default:
-        return false;
-    }
-  };
   const wrong: string[] = [];
   const widths = new Set<number>();
   logo.forEach((line, row) => {
