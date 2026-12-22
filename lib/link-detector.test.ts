@@ -22,6 +22,18 @@ const row1: ILinkProvider = {
   provideLinks: (y, callback) => callback(y === 1 ? [link('row1', 1, 2, 1)] : undefined),
 };
 
+test('invalidating a continuation refreshes the destination on the first row', async () => {
+  const detector = new LinkDetector(terminal);
+  let destination = 'https://example.com/old';
+  detector.registerProvider({
+    provideLinks: (_y, callback) => callback([link(destination, 0, 4, 1)]),
+  });
+  expect((await detector.getLinkAt(1, 0))?.text).toBe(destination);
+  destination = 'https://example.com/new';
+  detector.invalidateRows(1, 1);
+  expect((await detector.getLinkAt(1, 0))?.text).toBe(destination);
+});
+
 describe('LinkDetector precedence', () => {
   for (const [first, second] of [
     [row1, wrapped],
