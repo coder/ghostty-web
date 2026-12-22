@@ -207,4 +207,36 @@ describe('measureCellMetrics', () => {
     const cell = measureCellMetrics(context({}), 15, 'Mono');
     expect([cell.width, cell.height, cell.baseline]).toEqual([8, 17, 13]);
   });
+
+  test.each([
+    // 15 px: a 0.75 px stroke whose top is 1.5 px below the baseline.
+    [15, 1, 1, 16],
+    // 30 px (15 px at DPR 2): 1.5 px rounds up to 2, its top 3 px down.
+    [30, 2, 2, 31],
+  ])(
+    'at %p px, lines use a typical font stroke, not 15%% of the ex height',
+    (size, scale, thickness, underline) => {
+      // A 0.6 em x-height, which Ghostty's estimate would turn into 2 px at 15 px.
+      const glyphs = {
+        x: { ascent: 0.6 * size, descent: 0 },
+        H: { ascent: 0.75 * size, descent: 0 },
+      };
+      const box = { ascent: (14 / 15) * size, descent: (4 / 15) * size };
+      const cell = measureCellMetrics(context(glyphs, box), size, 'Mono', scale);
+      expect(cell.baseline).toBe(14 * scale);
+      expect({
+        underline: cell.underlineThickness,
+        strikethrough: cell.strikethroughThickness,
+        overline: cell.overlineThickness,
+        box: cell.boxThickness,
+        underlinePosition: cell.underlinePosition,
+      }).toEqual({
+        underline: thickness,
+        strikethrough: thickness,
+        overline: thickness,
+        box: thickness,
+        underlinePosition: underline,
+      });
+    }
+  );
 });

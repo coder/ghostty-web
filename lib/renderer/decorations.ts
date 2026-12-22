@@ -13,7 +13,8 @@
  * Browser adaptation, deliberately not a literal port:
  * - Ghostty's sprite canvas extends a quarter cell above and below the cell.
  *   Here every row is painted inside its own band (see CanvasRenderer.renderLine),
- *   so decorations are clamped into the cell instead of into that padding.
+ *   so decorations are clamped into the cell instead of into that padding, and
+ *   a curly underline that would not fit is flattened before it is raised.
  */
 
 import type { DecorationMetrics } from '../font/metrics';
@@ -87,8 +88,12 @@ export function drawUnderline(
     }
     case UnderlineStyle.CURLY: {
       // One wave cycle per cell, peaking at the center and meeting the next
-      // cell at the bottom of the wave.
-      const amplitude = width / Math.PI;
+      // cell at the bottom of the wave. Ghostty hangs it from the underline
+      // position into padding below the cell; inside the cell it is first
+      // flattened, to half its height, and only then raised toward the text.
+      const fullAmplitude = width / Math.PI;
+      const room = height - t - m.underlinePosition;
+      const amplitude = Math.min(fullAmplitude, Math.max(room, fullAmplitude / 2));
       const waveTop = Math.min(m.underlinePosition, height - amplitude - t);
       const y0 = top + waveTop;
       const y1 = y0 + amplitude;
