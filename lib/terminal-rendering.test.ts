@@ -504,3 +504,43 @@ test('the IME anchor stays on the cursor a synchronized-output hold shows', asyn
   frame(48);
   expect(anchors()).toEqual(at(11, 2));
 });
+
+test('a DPR change during a hold ends it and paints the live screen without waiting for the timeout', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, frame, frames } = await open();
+  const presentingHeldFrame = () => term.wasmTerm!.isPresentationHeld();
+  term.write('old\x1b[?2026h\x1b[Hnew');
+  frame();
+  expect(presentingHeldFrame()).toBe(true); // control
+
+  cleanup.push(setWindowDpr(1.5));
+  window.dispatchEvent(new Event('resize'));
+  frame(); // Remeasures and repaints the held frame at the new ratio.
+  await Promise.resolve(); // The native cell size follows, which ends the hold.
+  expect(term.wasmTerm!.getMode(2026, false)).toBe(false);
+  expect(frames.size).toBe(1);
+  frame();
+  expect(presentingHeldFrame()).toBe(false);
+});
+
+test('a DPR change that keeps the CSS cell still reports its new device-pixel cell', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, frame, renderer } = await open();
+  const cssCell = () => [renderer.getMetrics().width, renderer.getMetrics().height];
+  const before = cssCell();
+  let changes = 0;
+  term.onFontMetricsChange(() => changes++);
+
+  cleanup.push(setWindowDpr(2));
+  window.dispatchEvent(new Event('resize'));
+  frame();
+  await Promise.resolve();
+  expect(cssCell()).toEqual(before); // control: same CSS cell, twice the device pixels
+  const canvas = renderer.getCanvas();
+  expect({ changes, backing: [canvas.width, canvas.height] }).toEqual({
+    changes: 1,
+    backing: [term.cols * before[0] * 2, term.rows * before[1] * 2],
+  });
+});

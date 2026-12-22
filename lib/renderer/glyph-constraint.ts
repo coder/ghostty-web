@@ -369,8 +369,8 @@ const EMOJI_PRESENTATION = /^\p{Emoji_Presentation}/u;
  * Whether a cell's text asks for emoji presentation (shaper/run.zig): the
  * codepoint after the base decides (VS15 text, VS16 or a skin tone modifier
  * emoji), else the base's default presentation. Ghostty then draws it as
- * emoji when the font it resolves to has a color glyph, which a browser
- * picks for emoji presentation.
+ * emoji only if the resolved glyph is in color. Canvas does not expose the
+ * resolved font, so a monochrome fallback can also receive emoji sizing.
  */
 function isEmojiPresentation(text: string, base: number): boolean {
   const next = text.codePointAt(base > 0xffff ? 2 : 1);

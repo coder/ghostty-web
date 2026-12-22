@@ -282,8 +282,10 @@ export class InputHandler {
   private preeditHandler?: (text: string | null) => void;
   // Pending removal of committed text from the input element (see clearCommittedInput)
   private committedInputClear?: ReturnType<typeof setTimeout>;
-  // A composition's text is never shown or sent once focus leaves its editing
-  // target, and its uncommitted text is removed from the input element.
+  // Focus leaving the editing target ends the composition and its preedit.
+  // Chromium commits the composition (compositionend) before focusout, and a
+  // commit arriving later is still sent: only the preedit is dropped here, and
+  // the text left in the input element is cleared like a commit's.
   private readonly handleCompositionFocusOut = (event: FocusEvent): void => {
     if (!this.isComposing || event.target !== this.compositionTarget) return;
     this.endComposition();
@@ -546,7 +548,9 @@ export class InputHandler {
     if (this.isDisposed) return;
     if (!event.repeat) this.forwardedNativeKeys.delete(event.code || event.key);
     // A key press (keyCode 229 for an IME) starts new input: text after it is
-    // never a duplicate of an earlier commit, even when identical (Korean 가가).
+    // never a duplicate of an earlier key or commit, even when identical
+    // (Korean 가가, or Backspace then an input method's delete).
+    this.lastKeyDownData = null;
     this.lastCompositionData = null;
     this.lastBeforeInputData = null;
 
