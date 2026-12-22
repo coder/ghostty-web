@@ -275,6 +275,7 @@ describe('lifetime and memory', () => {
     const calls: Record<string, () => unknown> = {
       write: () => t.write('x'),
       getLine: () => t.getLine(0),
+      getLogicalLine: () => t.getLogicalLine(0, 0),
       getRenderView: () => t.getRenderView(),
       'view.getLine': () => view.getLine(0),
       'view.getCursor': () => view.getCursor(),
@@ -1101,6 +1102,73 @@ describe('scrolled viewport', () => {
       },
       { scrollbackLimit: 1000 }
     );
+  });
+});
+
+describe('logical lines', () => {
+  test('span soft wraps in SCREEN coordinates, trim blanks and stop at hard newlines', () => {
+    withTerm(
+      10,
+      3,
+      (t) => {
+        // SCREEN rows: 0 'h0', 1 'h1', 2-3 one wrapped line, 4 'next'; rows 0-1 are history.
+        t.write('h0\r\nh1\r\n  0123456789AB  \r\nnext');
+        const wrapped = { start: { x: 2, y: 2 }, end: { x: 3, y: 3 } };
+        expect(t.getLogicalLine(5, 2)).toEqual(wrapped);
+        expect(t.getLogicalLine(1, 3)).toEqual(wrapped);
+        expect(t.getLogicalLine(9, 3), 'trailing blank cell').toEqual(wrapped);
+        expect(t.getLogicalLine(0, 2), 'leading blank cell').toEqual(wrapped);
+        expect(t.getLogicalLine(1, 0)).toEqual({ start: { x: 0, y: 0 }, end: { x: 1, y: 0 } });
+        expect(t.getLogicalLine(0, 4)).toEqual({ start: { x: 0, y: 4 }, end: { x: 3, y: 4 } });
+      },
+      { scrollbackLimit: 1000 }
+    );
+  });
+
+  test('stop at semantic prompt boundaries', () => {
+    withTerm(20, 3, (t) => {
+      t.write('\x1b]133;A\x07$ \x1b]133;B\x07echo hi\x1b]133;C\x07');
+      expect(t.getLogicalLine(0, 0)).toEqual({ start: { x: 0, y: 0 }, end: { x: 0, y: 0 } });
+      expect(t.getLogicalLine(5, 0)).toEqual({ start: { x: 2, y: 0 }, end: { x: 8, y: 0 } });
+    });
+  });
+
+  test('are undefined for blank lines and points outside the active screen', () => {
+    withTerm(
+      10,
+      3,
+      (t) => {
+        t.write('a\r\nb\r\nc\r\n\r\n');
+        // SCREEN rows 0-4: 'a', 'b', 'c', then two blank rows.
+        expect(t.getLogicalLine(0, 2)).toEqual({ start: { x: 0, y: 2 }, end: { x: 0, y: 2 } });
+        expect(t.getLogicalLine(0, 3)).toBeUndefined();
+        expect(t.getLogicalLine(0, 4)).toBeUndefined();
+        for (const [x, y] of [
+          [-1, 0],
+          [10, 0],
+          [0, -1],
+          [0, 5],
+          [0.5, 0],
+          [0, Number.NaN],
+        ]) {
+          expect(t.getLogicalLine(x, y), `(${x}, ${y})`).toBeUndefined();
+        }
+      },
+      { scrollbackLimit: 1000 }
+    );
+  });
+
+  test('leave the selection unchanged', () => {
+    withTerm(10, 3, (t) => {
+      t.write('one two\r\nthree');
+      t.getLogicalLine(1, 0);
+      expect(t.getSelectionRange()).toBeNull();
+      const selection = { start: { x: 4, y: 1 }, end: { x: 1, y: 0 } };
+      t.setSelectionRange(selection.start, selection.end);
+      expect(t.getLogicalLine(1, 1)).toEqual({ start: { x: 0, y: 1 }, end: { x: 4, y: 1 } });
+      expect(t.getSelectionRange()).toEqual(selection);
+      expect(t.getSelectionText()).toBe('ne two\nthree');
+    });
   });
 });
 

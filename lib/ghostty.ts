@@ -708,6 +708,20 @@ export class GhosttyTerminal {
     return this.impl.getSelectionRange();
   }
 
+  /**
+   * Bounds of the logical (soft-wrapped) line under the active screen's
+   * SCREEN point (`x`, `y`), read now: SCREEN points, both inclusive, `start`
+   * before `end`. Uses Ghostty's line selection, so a semantic prompt state
+   * change (prompt, input, output) bounds the line and leading and trailing
+   * blanks (empty cells, NUL, space, tab) are excluded. Does not change the
+   * selection. Undefined for a point outside the active screen or a line with
+   * no non-blank content.
+   */
+  getLogicalLine(x: number, y: number): { start: ScreenPoint; end: ScreenPoint } | undefined {
+    this.assertLive();
+    return this.impl.getLogicalLine(x, y);
+  }
+
   /** Remove the active screen's selection. */
   clearSelection(): void {
     this.assertLive();
@@ -865,6 +879,15 @@ export class GhosttyTerminal {
   isRowWrapped(row: number): boolean {
     this.assertLive();
     return this.impl.isRowWrapped(row);
+  }
+
+  /**
+   * Whether a scrollback line continues the previous line (soft wrap).
+   * @param offset 0 = oldest line, (length-1) = most recent scrollback line
+   */
+  isScrollbackRowWrapped(offset: number): boolean {
+    this.assertLive();
+    return this.impl.isScrollbackRowWrapped(offset);
   }
 
   /**

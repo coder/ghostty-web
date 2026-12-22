@@ -188,7 +188,7 @@ export interface IBuffer {
 export interface IBufferLine {
   /** Length of the line (in columns) */
   readonly length: number;
-  /** Whether this line wraps to the next line */
+  /** Whether this line continues the previous line (a soft wrap, as in xterm.js) */
   readonly isWrapped: boolean;
 
   /**

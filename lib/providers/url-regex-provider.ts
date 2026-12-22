@@ -9,80 +9,43 @@
  */
 
 import type { ITerminalOptions } from '../interfaces';
-import type { IBufferRange, ILink, ILinkProvider } from '../types';
+import type { ILink, ILinkProvider } from '../types';
+import { type LineSource, logicalLines } from './line-map';
 
-/**
- * URL Regex Provider
- *
- * Detects plain text URLs on a single line using regex.
- * Does not support multi-line URLs or file paths.
- *
- * Supported protocols:
- * - https://, http://
- * - mailto:
- * - ftp://, ssh://, git://
- * - tel:, magnet:
- * - gemini://, gopher://, news:
- */
+/** Detects plain text URLs across soft wraps, but not across shell prompt boundaries. */
 export class UrlRegexProvider implements ILinkProvider {
   /**
-   * URL regex pattern
-   * Matches common protocols followed by valid URL characters
-   * Excludes file paths (no ./ or ../ or bare /)
+   * A bracketed IPv6 host may only directly follow the scheme. Word characters
+   * are Unicode-aware, like `\w` in Ghostty's native matcher (src/config/url.zig).
    */
   private static readonly URL_REGEX =
-    /(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)[\w\-.~:\/?#@!$&*+,;=%]+/gi;
+    /(?:(?:https?|ftp|ssh|git|gemini|gopher):\/\/(?:\[[0-9a-f]*:[:.0-9a-f]+\])?|(?:mailto|tel|magnet|news):)[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%]*/giu;
 
-  /**
-   * Characters to strip from end of URLs
-   * Common punctuation that's unlikely to be part of the URL
-   */
-  private static readonly TRAILING_PUNCTUATION = /[.,;!?)\]]+$/;
+  /** A closing `]` can only end an IPv6 host, so keep it. */
+  private static readonly TRAILING_PUNCTUATION = /[.,;!?)]+$/;
+
+  /** Text a URL may continue through: every URL_REGEX continuation character. */
+  private static readonly URL_RUN = /^[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%[\]]*$/u;
 
   constructor(private terminal: ITerminalForUrlProvider) {}
 
-  /**
-   * Provide all regex-detected URLs on the given row
-   */
+  /** Provide all regex-detected URLs that touch the given row. */
   provideLinks(y: number, callback: (links: ILink[] | undefined) => void): void {
     const links: ILink[] = [];
-
-    const line = this.terminal.buffer.active.getLine(y);
-    if (!line) {
-      callback(undefined);
-      return;
-    }
-
-    // Convert line cells to text
-    const lineText = this.lineToText(line);
-
-    // Reset regex state (global flag maintains state)
-    UrlRegexProvider.URL_REGEX.lastIndex = 0;
-
-    // Find all URL matches in the line
-    let match: RegExpExecArray | null = UrlRegexProvider.URL_REGEX.exec(lineText);
-    while (match !== null) {
-      let url = match[0];
-      const startX = match.index;
-      let endX = match.index + url.length - 1; // Inclusive end
-
-      // Strip trailing punctuation
-      const stripped = url.replace(UrlRegexProvider.TRAILING_PUNCTUATION, '');
-      if (stripped.length < url.length) {
-        url = stripped;
-        endX = startX + url.length - 1;
-      }
-
-      // Skip if URL is too short (e.g., just "http://")
-      if (url.length > 8) {
+    for (const line of logicalLines(this.terminal, y)) {
+      for (const match of line.text.matchAll(UrlRegexProvider.URL_REGEX)) {
+        // Never offer a partial destination or a URL nested in a clipped one.
+        if (line.clippedEnd && match.index + match[0].length === line.text.length) continue;
+        if (line.clippedStart && UrlRegexProvider.URL_RUN.test(line.text.slice(0, match.index)))
+          continue;
+        const url = match[0].replace(UrlRegexProvider.TRAILING_PUNCTUATION, '');
+        if (url.length <= 8 || /^[a-z]+:\/\/$/i.test(url)) continue;
+        const range = line.range(match.index, url.length);
+        if (range.start.y > y || range.end.y < y) continue;
         links.push({
           text: url,
-          range: {
-            start: { x: startX, y },
-            end: { x: endX, y },
-          },
+          range,
           activate: (event) => {
-            // Open link if Ctrl/Cmd is pressed
             if (!event.ctrlKey && !event.metaKey) return;
             const onLinkActivate = this.terminal.options?.onLinkActivate;
             if (onLinkActivate) onLinkActivate(url, event);
@@ -90,37 +53,8 @@ export class UrlRegexProvider implements ILinkProvider {
           },
         });
       }
-
-      // Get next match
-      match = UrlRegexProvider.URL_REGEX.exec(lineText);
     }
-
     callback(links.length > 0 ? links : undefined);
-  }
-
-  /**
-   * Convert a buffer line to plain text string
-   */
-  private lineToText(line: IBufferLineForUrlProvider): string {
-    const chars: string[] = [];
-
-    for (let x = 0; x < line.length; x++) {
-      const cell = line.getCell(x);
-      if (!cell) {
-        chars.push(' ');
-        continue;
-      }
-
-      const codepoint = cell.getCodepoint();
-      // Skip null characters and control characters
-      if (codepoint === 0 || codepoint < 32) {
-        chars.push(' ');
-      } else {
-        chars.push(String.fromCodePoint(codepoint));
-      }
-    }
-
-    return chars.join('');
   }
 
   dispose(): void {
@@ -128,26 +62,7 @@ export class UrlRegexProvider implements ILinkProvider {
   }
 }
 
-/**
- * Minimal terminal interface required by UrlRegexProvider
- */
-export interface ITerminalForUrlProvider {
-  buffer: {
-    active: {
-      getLine(y: number): IBufferLineForUrlProvider | undefined;
-    };
-  };
+/** Minimal terminal interface required by UrlRegexProvider. */
+export interface ITerminalForUrlProvider extends LineSource {
   options?: Pick<ITerminalOptions, 'onLinkActivate'>;
-}
-
-/**
- * Minimal buffer line interface for URL detection
- */
-interface IBufferLineForUrlProvider {
-  length: number;
-  getCell(x: number):
-    | {
-        getCodepoint(): number;
-      }
-    | undefined;
 }
