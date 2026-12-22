@@ -158,6 +158,41 @@ test('faint corners, crosses and quadrants have uniform coverage at intersection
   }
 });
 
+for (const dpr of [1, 2]) {
+  test.describe(`faint diagonal cross at DPR ${dpr}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+
+    test('the centre of a faint ╳ is no brighter than a single faint stroke', async ({
+      harness,
+    }) => {
+      const term = await harness.create({ cols: 3, rows: 2 });
+      await term.writeAndSettle('\x1b[?25l\x1b[1;2H\x1b[2;31m╳\x1b[0m');
+      const { image, grid } = await term.capture();
+      const bg = parseHex(THEME.background)[0];
+      const fg = parseHex(THEME.red)[0];
+      const cx = Math.round(1.5 * grid.cellW);
+      const cy = Math.round(0.5 * grid.cellH);
+      // Largest red-channel coverage at the crossing, as a fraction of fully
+      // covered unfaint ink (red is the channel that separates them most).
+      let peak = 0;
+      for (let y = cy - 2; y <= cy + 2; y++) {
+        for (let x = cx - 2; x <= cx + 2; x++) {
+          peak = Math.max(peak, (image.data[(y * image.width + x) * 4] - bg) / (fg - bg));
+        }
+      }
+      // Both strokes composite once at faint opacity (0.5): where they overlap,
+      // the ink is one stroke's, not one faint stroke over another (0.75).
+      // The slack covers 8-bit rounding.
+      await expectProbe(
+        'faint-cross-centre',
+        { inked: peak > 0.25, noBrighterThanOneStroke: peak <= 0.5 + 2 / (fg - bg) },
+        { inked: true, noBrighterThanOneStroke: true },
+        image
+      );
+    });
+  });
+}
+
 test('Claude Code logo quadrants tile exact device pixels in the terminal', async ({ harness }) => {
   const term = await harness.create({ cols: 10, rows: 4 });
   await term.writeAndSettle(`\x1b[31m${logo.join('\r\n')}\x1b[0m\x1b[4;10H`);

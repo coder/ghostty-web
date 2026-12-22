@@ -255,6 +255,53 @@ test('a terminal in a shadow root takes the caret from a page selection and comm
   await term.dispose();
 });
 
+test('a click on the host padding keeps the caret in the composition sink, focused or not', async ({
+  harness,
+}) => {
+  const page = harness.page;
+  for (const state of ['unfocused', 'focused'] as const) {
+    const term = await harness.create({ cols: 8, rows: 2 });
+    const host = page.locator('.host');
+    await host.evaluate((node) => {
+      (node as HTMLElement).style.padding = '12px';
+    });
+    await term.settle();
+    if (state === 'focused') await focus(term, 'container');
+    else await page.click('#outside');
+    // The IME anchors move to the cursor when composition starts; the host's
+    // own layout and DOM must not change.
+    const frame = async () => {
+      const { host: size, canvas, textNodes } = await layout(page);
+      return { size, canvas, textNodes };
+    };
+    const before = await frame();
+    const box = (await host.boundingBox())!;
+    await page.mouse.click(box.x + 4, box.y + 4);
+    expect(
+      await host.evaluate((node) => {
+        const selection = getSelection()!;
+        return {
+          focused: (node.getRootNode() as Document).activeElement === node,
+          inSink: selection.anchorNode === node.querySelector('span[aria-hidden="true"]'),
+          collapsed: selection.isCollapsed,
+        };
+      }),
+      `${state}-caret`
+    ).toEqual({ focused: true, inSink: true, collapsed: true });
+    await term.clearEvents();
+    const input = await ime(page);
+    await input.compose('가');
+    await term.settle();
+    const composing = await layout(page);
+    expect(await frame(), `${state}-composing-layout`).toEqual(before);
+    await input.commit('가');
+    await harness.frame();
+    expect((await term.events()).data, `${state}-commit`).toEqual(['가']);
+    expect(await layout(page), `${state}-committed-layout`).toEqual(composing);
+    await term.dispose();
+  }
+});
+
 test('repeated identical commits are each sent', async ({ harness }) => {
   for (const target of TARGETS) {
     const term = await harness.create({ cols: 8, rows: 2 });
