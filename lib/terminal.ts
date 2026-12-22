@@ -91,6 +91,7 @@ export class Terminal implements ITerminalCore {
   // Link detection system
   private linkDetector?: LinkDetector;
   private currentHoveredLink?: ILink;
+  private hoveredLinkTop = 0;
   private mouseMoveThrottleTimeout?: number;
   private pendingMouseMove?: MouseEvent;
   private hoverGeneration = 0;
@@ -1693,7 +1694,10 @@ export class Terminal implements ITerminalCore {
       .then((link) => {
         if (generation !== this.hoverGeneration || !this.linkFrameIsCurrent(position)) return;
         // Update hover state for cursor changes and click handling
-        if (link !== this.currentHoveredLink) {
+        if (link === this.currentHoveredLink) {
+          // A cached link can move within the viewport without changing identity.
+          if (!link || top === this.hoveredLinkTop) return;
+        } else {
           // Notify old link we're leaving
           this.currentHoveredLink?.hover?.(false);
 
@@ -1711,29 +1715,30 @@ export class Terminal implements ITerminalCore {
           if (this.canvas) {
             this.canvas.style.cursor = cursorStyle;
           }
+        }
 
-          // Update renderer for underline (for regex URLs without hyperlink_id)
-          if (this.renderer) {
-            if (link) {
-              const startViewportY = link.range.start.y - top;
-              const endViewportY = link.range.end.y - top;
+        this.hoveredLinkTop = top;
+        if (this.renderer) {
+          if (link) {
+            const startViewportY = link.range.start.y - top;
+            const endViewportY = link.range.end.y - top;
 
-              // Only show underline if link is visible in viewport
-              if (startViewportY < this.rows && endViewportY >= 0) {
-                this.renderer.setHoveredLinkRange({
-                  startX: link.range.start.x,
-                  startY: Math.max(0, startViewportY),
-                  endX: link.range.end.x,
-                  endY: Math.min(this.rows - 1, endViewportY),
-                });
-              } else {
-                this.renderer.setHoveredLinkRange(null);
-              }
+            // Only show underline if link is visible in viewport. A wrapped
+            // link clipped by the viewport covers whole rows at the clipped edge.
+            if (startViewportY < this.rows && endViewportY >= 0) {
+              this.renderer.setHoveredLinkRange({
+                startX: startViewportY < 0 ? 0 : link.range.start.x,
+                startY: Math.max(0, startViewportY),
+                endX: endViewportY >= this.rows ? this.cols - 1 : link.range.end.x,
+                endY: Math.min(this.rows - 1, endViewportY),
+              });
             } else {
               this.renderer.setHoveredLinkRange(null);
             }
-            this.rendererThread?.wakeup();
+          } else {
+            this.renderer.setHoveredLinkRange(null);
           }
+          this.rendererThread?.wakeup();
         }
       })
       .catch((err) => {
