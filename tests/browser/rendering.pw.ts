@@ -168,6 +168,57 @@ test('a wide character advances two cells', async ({ harness }) => {
   ).toStrictEqual(true);
 });
 
+/**
+ * U+2460 (circled digit one) is missing from the primary DejaVu Sans Mono, so
+ * Chromium draws it from a font installed in the pinned image, wider than a
+ * cell. As a symbol it fits into one cell unless a blank cell follows it.
+ */
+test('a fallback symbol fits one cell before a character and may use a following space', async ({
+  harness,
+}) => {
+  const symbol = '\u2460';
+  const { family, sizePx, measuredAdvance } = harness.info.font;
+  const fontFamily = `${family}, monospace`;
+  const natural = await harness.page.evaluate(
+    ([text, font]) => {
+      const ctx = document.createElement('canvas').getContext('2d');
+      if (!ctx) throw new Error('no 2d context');
+      ctx.font = font;
+      const m = ctx.measureText(text);
+      return { ink: m.actualBoundingBoxLeft + m.actualBoundingBoxRight, advance: m.width };
+    },
+    [symbol, `${sizePx}px ${fontFamily}`] as const
+  );
+  const draw = async (next: string) => {
+    const term = await harness.create({ cols: 12, rows: 3, fontFamily, fontSize: sizePx });
+    await term.writeAndSettle(`${symbol}${next}${PARK_CURSOR}`);
+    const { width } = await term.cellMetrics();
+    const { image, grid } = await term.capture();
+    await term.dispose();
+    const ink = (col: number) => inkCount(image, cellInterior(grid, 0, col), THEME.background);
+    return { width, ink: [ink(0), ink(1), ink(2)] };
+  };
+  // A no-break space has no ink but is not blank, so only the symbol can draw in cell 1.
+  const beforeCharacter = await draw('\u00a0');
+  const beforeSpace = await draw(' ');
+  const { width } = beforeSpace;
+  expect(
+    {
+      fallback: natural.advance !== measuredAdvance,
+      overflowsOneCell: natural.ink > width,
+      fitsTwoCells: natural.ink < 2 * width,
+    },
+    'fallback-glyph-premise'
+  ).toStrictEqual({ fallback: true, overflowsOneCell: true, fitsTwoCells: true });
+  expect(
+    {
+      oneCell: beforeCharacter.ink.map((n) => n > 0),
+      twoCells: beforeSpace.ink.map((n) => n > 0),
+    },
+    'cells-with-symbol-ink'
+  ).toStrictEqual({ oneCell: [true, false, false], twoCells: [true, true, false] });
+});
+
 test('a combining mark renders as one cluster, like the precomposed form', async ({ harness }) => {
   const combined = await harness.create({ cols: 12, rows: 3 });
   await combined.writeAndSettle(`e\u0301${PARK_CURSOR}`);
