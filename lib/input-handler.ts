@@ -979,13 +979,15 @@ export class InputHandler {
     this.clearCommittedInput(event.target);
 
     const data = event.data;
-    if (data && data.length > 0 && !cancelled) {
-      if (this.shouldIgnoreCompositionEnd(data)) {
-        this.cleanupCompositionTextNodes();
-        return;
+    if (data && data.length > 0) {
+      if (cancelled) {
+        // Recorded but not sent, so the IME's trailing beforeinput repeat of
+        // the discarded commit is discarded too.
+        this.recordCompositionData(data);
+      } else if (!this.shouldIgnoreCompositionEnd(data)) {
+        this.onDataCallback(data);
+        this.recordCompositionData(data);
       }
-      this.onDataCallback(data);
-      this.recordCompositionData(data);
     }
 
     this.cleanupCompositionTextNodes();

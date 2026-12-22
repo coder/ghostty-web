@@ -276,6 +276,8 @@ function alignedX(
 }
 
 function inRanges(ranges: readonly number[], stride: number, cp: number): number {
+  // Only integers are codepoints; a fraction inside a run would match it.
+  if (!Number.isInteger(cp)) return -1;
   let lo = 0;
   let hi = ranges.length / stride - 1;
   while (lo <= hi) {
