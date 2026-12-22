@@ -337,9 +337,8 @@ export class CanvasRenderer {
     string,
     { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean }
   >();
-  // Only stroked sprites whose ends cross the cell's top and bottom edges
-  // (light diagonals, outlined Powerline angles and half circles) are replayed
-  // in the band below.
+  // Replay only strokes that cross the bottom edge, such as light diagonals
+  // and outlined Powerline angles.
   private readonly downwardSprites = new Map<number, number[]>();
 
   // Selection manager (for rendering selection)
@@ -1159,9 +1158,8 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
-    // A sprite reaches up only where its geometry does: the stroke ends of the
-    // light diagonals and outlined Powerline angles and half circles overshoot
-    // the cell's top edge into the row above, as upstream draws them.
+    // Diagonals and outlined Powerline angles can extend above the cell.
+    // Clipped strokes such as the half circles stay within their clip.
     if (this.isSpriteCell(cell)) return this.cellSprite(cell, x, y).inkTop < 0;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
