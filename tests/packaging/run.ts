@@ -47,6 +47,7 @@ const expectedExports = [
   'SearchAddon',
   'SelectionManager',
   'Terminal',
+  'UnderlineStyle',
   'UrlRegexProvider',
   'getGhostty',
   'init',

@@ -12,6 +12,14 @@
 
 import type { ITheme } from './interfaces';
 import {
+  type DecorationBox,
+  type DecorationMetrics,
+  deriveDecorationMetrics,
+  drawOverline,
+  drawStrikethrough,
+  drawUnderline,
+} from './renderer/decorations';
+import {
   type ConstraintMetrics,
   type GlyphPlacement,
   constraintWidth,
@@ -21,10 +29,22 @@ import {
 import { readState } from './renderer/state';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink } from './types';
-import { CellFlags } from './types';
+import { CellFlags, UnderlineStyle } from './types';
 import type { NativeScrollState } from './vt/types';
 
 const BLINK_MS = 530;
+
+/** Ghostty's default `faint-opacity`, for faint glyphs and their decorations. */
+const FAINT_OPACITY = 0.5;
+
+/** Underline color of a hovered link (this renderer's own link affordance). */
+const LINK_UNDERLINE_COLOR = '#4A90E2';
+
+/** A cell's underline variant; renderables without one report only the flag. */
+function cellUnderline(cell: GhosttyCell): UnderlineStyle {
+  if (!(cell.flags & CellFlags.UNDERLINE)) return UnderlineStyle.NONE;
+  return cell.underline_style || UnderlineStyle.SINGLE;
+}
 
 // Interface for objects that can be rendered
 export interface IRenderable {
@@ -147,6 +167,8 @@ export class CanvasRenderer {
   private devicePixelRatio: number;
   private readonly followsWindowDevicePixelRatio: boolean;
   private metrics: FontMetrics;
+  private decoration?: DecorationMetrics;
+  private decorationKey = '';
   private palette: string[];
 
   // Cursor blinking state
@@ -975,7 +997,6 @@ export class CanvasRenderer {
   ): void {
     const cellX = x * this.metrics.width;
     const cellY = y * this.metrics.height;
-    const cellWidth = this.metrics.width * cell.width;
 
     // Skip rendering if invisible
     if (cell.flags & CellFlags.INVISIBLE) {
@@ -990,29 +1011,63 @@ export class CanvasRenderer {
     this.ctx.font = font;
 
     // Set text color - use override, selection foreground, or normal color
+    let textColor: string;
     if (colorOverride) {
-      this.ctx.fillStyle = colorOverride;
+      textColor = colorOverride;
     } else if (isSelected) {
-      this.ctx.fillStyle = this.theme.selectionForeground;
+      textColor = this.theme.selectionForeground;
+    } else if (cell.flags & CellFlags.INVERSE) {
+      // When inverted, foreground becomes background
+      textColor = this.rgbToCSS(cell.bg_r, cell.bg_g, cell.bg_b);
     } else {
-      // Extract colors and handle inverse
-      let fg_r = cell.fg_r,
-        fg_g = cell.fg_g,
-        fg_b = cell.fg_b;
-
-      if (cell.flags & CellFlags.INVERSE) {
-        // When inverted, foreground becomes background
-        fg_r = cell.bg_r;
-        fg_g = cell.bg_g;
-        fg_b = cell.bg_b;
-      }
-
-      this.ctx.fillStyle = this.rgbToCSS(fg_r, fg_g, fg_b);
+      textColor = this.rgbToCSS(cell.fg_r, cell.fg_g, cell.fg_b);
     }
 
-    // Apply faint effect
+    // Decoration policy from Ghostty (ghostty-org/ghostty @ 58deb5f),
+    // src/renderer/generic.zig rebuildRow (3192-3369): faint alpha for glyph and
+    // decorations, no decorations on invisible cells, hovered links single- (or
+    // over a single underline, double-) underlined, underline colored by SGR 58
+    // or else the final text color, and the per-cell order underline, overline,
+    // glyph, strikethrough.
+    let underline = cellUnderline(cell);
+    const hoveredLink = this.isHoveredLink(cell, x, y);
+    if (hoveredLink) {
+      underline =
+        underline === UnderlineStyle.SINGLE ? UnderlineStyle.DOUBLE : UnderlineStyle.SINGLE;
+    }
+    // The SGR 58 color survives selection and inverse; an override (the
+    // block cursor's accent) recolors the whole cell, as Ghostty's shader does.
+    const underlineColor = colorOverride
+      ? colorOverride
+      : hoveredLink
+        ? LINK_UNDERLINE_COLOR
+        : cell.underline_color !== undefined && cell.underline_color >= 0
+          ? this.rgbToCSS(
+              (cell.underline_color >> 16) & 0xff,
+              (cell.underline_color >> 8) & 0xff,
+              cell.underline_color & 0xff
+            )
+          : textColor;
+
+    // Faint applies to the glyph and every decoration (faint-opacity).
     if (cell.flags & CellFlags.FAINT) {
-      this.ctx.globalAlpha = 0.5;
+      this.ctx.globalAlpha = FAINT_OPACITY;
+    }
+
+    // Underline and overline beneath the glyph, strikethrough over it.
+    const overline = (cell.flags & CellFlags.OVERLINE) !== 0;
+    if (underline !== UnderlineStyle.NONE || overline) {
+      this.drawDecorations(cell, x, y, (ctx, box, metrics) => {
+        if (underline !== UnderlineStyle.NONE) {
+          ctx.fillStyle = underlineColor;
+          ctx.strokeStyle = underlineColor;
+          drawUnderline(ctx, underline, box, metrics);
+        }
+        if (overline) {
+          ctx.fillStyle = textColor;
+          drawOverline(ctx, box, metrics);
+        }
+      });
     }
 
     // Draw text
@@ -1020,6 +1075,7 @@ export class CanvasRenderer {
     const textY = cellY + this.metrics.baseline;
 
     // Get the character to render - use grapheme lookup for complex scripts
+    this.ctx.fillStyle = textColor;
     const text = this.cellText(cell, x, y);
     const placement = this.constrainedGlyph(cell, x, line, font, text);
     if (placement) {
@@ -1040,67 +1096,67 @@ export class CanvasRenderer {
       this.ctx.fillText(text, textX, textY);
     }
 
+    if (cell.flags & CellFlags.STRIKETHROUGH) {
+      this.drawDecorations(cell, x, y, (ctx, box, metrics) => {
+        ctx.fillStyle = textColor;
+        drawStrikethrough(ctx, box, metrics);
+      });
+    }
+
     // Reset alpha
     if (cell.flags & CellFlags.FAINT) {
       this.ctx.globalAlpha = 1.0;
     }
+  }
 
-    // Draw underline
-    if (cell.flags & CellFlags.UNDERLINE) {
-      const underlineY = cellY + this.metrics.baseline + 2;
-      this.ctx.strokeStyle = this.ctx.fillStyle;
-      this.ctx.lineWidth = 1;
-      this.ctx.beginPath();
-      this.ctx.moveTo(cellX, underlineY);
-      this.ctx.lineTo(cellX + cellWidth, underlineY);
-      this.ctx.stroke();
+  /** Whether a cell belongs to the hovered OSC 8 hyperlink or regex link range. */
+  private isHoveredLink(cell: GhosttyCell, x: number, y: number): boolean {
+    if (cell.hyperlink_id > 0 && cell.hyperlink_id === this.hoveredHyperlinkId) return true;
+    const range = this.hoveredLinkRange;
+    if (!range) return false;
+    return (
+      (y === range.startY && x >= range.startX && (y < range.endY || x <= range.endX)) ||
+      (y > range.startY && y < range.endY) ||
+      (y === range.endY && x <= range.endX && (y > range.startY || x >= range.startX))
+    );
+  }
+
+  /** Decoration geometry for the current font and devicePixelRatio. */
+  private decorationMetrics(): DecorationMetrics {
+    const key = `${this.metrics.baseline}|${this.fontSize}|${this.devicePixelRatio}`;
+    if (this.decorationKey !== key) {
+      this.decorationKey = key;
+      this.decoration = deriveDecorationMetrics(
+        this.metrics.baseline,
+        this.fontSize,
+        this.devicePixelRatio
+      );
     }
+    return this.decoration!;
+  }
 
-    // Draw strikethrough
-    if (cell.flags & CellFlags.STRIKETHROUGH) {
-      const strikeY = cellY + this.metrics.height / 2;
-      this.ctx.strokeStyle = this.ctx.fillStyle;
-      this.ctx.lineWidth = 1;
-      this.ctx.beginPath();
-      this.ctx.moveTo(cellX, strikeY);
-      this.ctx.lineTo(cellX + cellWidth, strikeY);
-      this.ctx.stroke();
-    }
-
-    // Draw hyperlink underline (for OSC8 hyperlinks)
-    if (cell.hyperlink_id > 0) {
-      const isHovered = cell.hyperlink_id === this.hoveredHyperlinkId;
-
-      // Only show underline when hovered (cleaner look)
-      if (isHovered) {
-        const underlineY = cellY + this.metrics.baseline + 2;
-        this.ctx.strokeStyle = '#4A90E2'; // Blue underline on hover
-        this.ctx.lineWidth = 1;
-        this.ctx.beginPath();
-        this.ctx.moveTo(cellX, underlineY);
-        this.ctx.lineTo(cellX + cellWidth, underlineY);
-        this.ctx.stroke();
+  /**
+   * Run `draw` once per column of a cell, in device pixels on the shared
+   * rounded cell edges, like Ghostty's one-cell decoration sprites.
+   */
+  private drawDecorations(
+    cell: GhosttyCell,
+    x: number,
+    y: number,
+    draw: (ctx: CanvasRenderingContext2D, box: DecorationBox, metrics: DecorationMetrics) => void
+  ): void {
+    const metrics = this.decorationMetrics();
+    const top = this.deviceY(y);
+    const height = this.deviceY(y + 1) - top;
+    this.ctx.save();
+    try {
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+      for (let col = x; col < x + Math.max(1, cell.width); col++) {
+        const left = this.deviceX(col);
+        draw(this.ctx, { left, top, width: this.deviceX(col + 1) - left, height }, metrics);
       }
-    }
-
-    // Draw regex link underline (for plain text URLs)
-    if (this.hoveredLinkRange) {
-      const range = this.hoveredLinkRange;
-      // Check if this cell is within the hovered link range
-      const isInRange =
-        (y === range.startY && x >= range.startX && (y < range.endY || x <= range.endX)) ||
-        (y > range.startY && y < range.endY) ||
-        (y === range.endY && x <= range.endX && (y > range.startY || x >= range.startX));
-
-      if (isInRange) {
-        const underlineY = cellY + this.metrics.baseline + 2;
-        this.ctx.strokeStyle = '#4A90E2'; // Blue underline on hover
-        this.ctx.lineWidth = 1;
-        this.ctx.beginPath();
-        this.ctx.moveTo(cellX, underlineY);
-        this.ctx.lineTo(cellX + cellWidth, underlineY);
-        this.ctx.stroke();
-      }
+    } finally {
+      this.ctx.restore();
     }
   }
 

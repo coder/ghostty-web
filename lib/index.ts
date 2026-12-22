@@ -82,7 +82,7 @@ export {
   DirtyState,
   KeyEncoderOption,
 } from './ghostty';
-export { Key, KeyAction, Mods } from './types';
+export { Key, KeyAction, Mods, UnderlineStyle } from './types';
 export type { KeyEvent, GhosttyCell, RGB, Cursor, TerminalHandle } from './types';
 
 // Low-level components (for custom integrations)

@@ -436,7 +436,7 @@ export interface GhosttyCell {
   bg_r: number; // u8 (background red)
   bg_g: number; // u8 (background green)
   bg_b: number; // u8 (background blue)
-  flags: number; // u8 (style flags bitfield)
+  flags: number; // style flags bitfield (CellFlags)
   width: number; // u8 (character width: 1=normal, 2=wide, etc.)
   hyperlink_id: number; // 0 = no link; >0 = opaque link id, equal on cells with the same URI
   grapheme_len: number; // u8 (number of extra codepoints beyond first)
@@ -445,6 +445,25 @@ export interface GhosttyCell {
   bg_default?: boolean;
   /** No native RGB background: leave the canvas theme (including its alpha) visible. */
   bg_use_theme?: boolean;
+  /**
+   * SGR 4:x variant: 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed.
+   * When absent, CellFlags.UNDERLINE denotes a single underline.
+   */
+  underline_style?: UnderlineStyle;
+  /** Underline color (SGR 58) as 0xRRGGBB; -1 or absent: the text color. */
+  underline_color?: number;
+}
+
+/**
+ * Underline variants, numbered like upstream GhosttySgrUnderline.
+ */
+export enum UnderlineStyle {
+  NONE = 0,
+  SINGLE = 1,
+  DOUBLE = 2,
+  CURLY = 3,
+  DOTTED = 4,
+  DASHED = 5,
 }
 
 /**
@@ -468,6 +487,7 @@ export enum CellFlags {
   INVISIBLE = 1 << 5,
   BLINK = 1 << 6,
   FAINT = 1 << 7,
+  OVERLINE = 1 << 8,
 }
 
 /**
