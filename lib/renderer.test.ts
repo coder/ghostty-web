@@ -1536,6 +1536,44 @@ describe('cursor', () => {
   });
 });
 
+describe('IME preedit', () => {
+  const FG: RGB = [10, 200, 30];
+  const BG: RGB = [40, 50, 60];
+  const colors = (background: RGB | null): RenderViewColors => ({
+    foreground: { r: FG[0], g: FG[1], b: FG[2] },
+    background: background && { r: background[0], g: background[1], b: background[2] },
+    cursor: null,
+  });
+
+  test("is drawn in the terminal's default colors and its tall ink reaches the row above", () => {
+    for (const background of [BG, null]) {
+      const { renderer, model, screen } = setup(1, 3, 2);
+      try {
+        // A native screen after OSC 10/11: every cell paints the default background.
+        Object.assign(screen, { getColors: () => colors(background) });
+        for (const row of [0, 1]) screen.put(row, 0, '   ', background ? { bg: background } : {});
+        screen.cursor = { x: 0, y: 1, visible: true };
+        renderer.render(screen, true);
+        renderer.setPreedit(Preedit.fromClusters('É', [{ text: 'É', width: 1 }]));
+        expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+        const shown = background ?? BACKGROUND;
+        expect({
+          cell: model.colorAt(0, METRICS.height),
+          ink: model.colorAt(4, METRICS.height + 5),
+          // 'É' reaches 3.6 px above its row (GLYPH_EXTENTS).
+          above: model.colorAt(4, METRICS.height - 2),
+        }).toEqual({ cell: shown, ink: FG, above: FG });
+
+        renderer.setPreedit(null);
+        expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+        expect(model.colorAt(4, METRICS.height - 2)).toEqual(shown);
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+});
+
 describe('bad cells', () => {
   const cell = (codepoint: number, grapheme_len = 0): GhosttyCell => ({
     ...BLANK,
