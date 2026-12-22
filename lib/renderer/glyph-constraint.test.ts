@@ -8,10 +8,12 @@ import { describe, expect, test } from 'bun:test';
 import {
   type ConstraintCell,
   type ConstraintMetrics,
+  EMOJI_CONSTRAINT,
   type GlyphConstraint,
   type GlyphSize,
   constrain,
   constraintWidth,
+  faceOffsetX,
   getConstraint,
   glyphConstraint,
   isSymbol,
@@ -59,13 +61,7 @@ describe('constrain (Glyph.zig "Constraints")', () => {
   });
 
   test('emoji cover: covers two cells with padding, centered', () => {
-    const cover: GlyphConstraint = {
-      size: 'cover',
-      alignHorizontal: 'center',
-      alignVertical: 'center',
-      padLeft: 0.025,
-      padRight: 0.025,
-    };
+    const cover = EMOJI_CONSTRAINT;
     const glyph1F978 = { width: 20, height: 20, x: 0.46, y: 1 };
     expectApprox(constrain(cover, glyph1F978, METRICS, 2), {
       width: 18.72,
@@ -175,16 +171,42 @@ describe('constraintWidth (cell.zig "Cell constraint widths")', () => {
 });
 
 describe('glyphConstraint', () => {
+  const text = (cp: number) => String.fromCodePoint(cp);
+
   test('uses the Nerd Font rule, else fit for symbols, else nothing', () => {
-    expect(glyphConstraint(0xea61)).toBe(getConstraint(0xea61));
-    expect(glyphConstraint(0x2190)).toEqual({ size: 'fit' }); // arrow without a Nerd rule
-    expect(glyphConstraint(0x41)).toBeNull();
+    expect(glyphConstraint(text(0xea61))).toBe(getConstraint(0xea61));
+    expect(glyphConstraint(text(0x2190))).toEqual({ size: 'fit' }); // arrow without a Nerd rule
+    expect(glyphConstraint('A')).toBeNull();
+    expect(glyphConstraint('')).toBeNull();
   });
 
-  test('leaves sprites and default-emoji-presentation codepoints to their own paths', () => {
-    expect(glyphConstraint(0x2500)).toBeNull(); // box drawing
-    expect(glyphConstraint(0xe0b0)).toBeNull(); // Powerline sprite
-    expect(glyphConstraint(0x1f600)).toBeNull(); // emoji presentation
+  test('leaves sprites and other grapheme clusters unconstrained', () => {
+    expect(glyphConstraint(text(0x2500))).toBeNull(); // box drawing
+    expect(glyphConstraint(text(0xe0b0))).toBeNull(); // Powerline sprite
+    expect(glyphConstraint('\u2190\u20dd')).toBeNull(); // symbol with a combining mark
+  });
+
+  test('emoji presentation (shaper/run.zig) selects the SharedGrid.zig emoji constraint', () => {
+    for (const emoji of [
+      '\u{1F600}', // default emoji presentation
+      '\u2764\uFE0F', // VS16 on a text-default symbol
+      '#\uFE0F\u20E3', // keycap
+      '\u261D\u{1F3FD}', // skin tone modifier on a text-default symbol
+      '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}', // ZWJ sequence
+    ]) {
+      expect(glyphConstraint(emoji)).toBe(EMOJI_CONSTRAINT);
+    }
+    // VS15 asks for text; without a selector the default presentation wins,
+    // so U+2764 is a plain symbol.
+    expect(glyphConstraint('\u{1F600}\uFE0E')).toBeNull();
+    expect(glyphConstraint('\u2764')).toEqual({ size: 'fit' });
+  });
+});
+
+describe('faceOffsetX', () => {
+  test('centers the face in a wider cell and keeps only the fraction in a narrower one', () => {
+    expect(faceOffsetX(METRICS)).toBeCloseTo(0.2, 12);
+    expect(faceOffsetX({ cellWidth: 9, faceWidth: 11.5 })).toBeCloseTo(-0.25, 12);
   });
 });
 

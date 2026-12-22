@@ -881,6 +881,7 @@ function deviceCell(dpr: number): CellMetrics {
     baseline,
     faceWidth: width,
     faceHeight: height,
+    faceY: 0,
     ...deriveMetrics(width, height, baseline),
   };
 }
@@ -1148,7 +1149,7 @@ describe('incremental frames', () => {
 
 describe('text decorations', () => {
   const GREEN: RGB = [13, 188, 121];
-  const LINK: RGB = [0x4a, 0x90, 0xe2];
+
   const hex = (rgb: RGB) => (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
 
   /**
@@ -1329,10 +1330,14 @@ describe('text decorations', () => {
         const columns = Array.from({ length: w }, (_, dx) => inked(dx));
         if (underline === UnderlineStyle.CURLY) {
           // One continuous wave, peaking at the center, one amplitude above the
-          // edges, raised as needed to end inside the cell (no sprite padding).
+          // edges. Without sprite padding it ends inside the cell: flattened
+          // to at most half height, then raised.
           expect(columns.every((ys) => ys.length > 0)).toBe(true);
-          const amplitude = w / Math.PI;
           const h = rows.length;
+          const amplitude = Math.min(
+            w / Math.PI,
+            Math.max(h - t - m.underlinePosition, w / Math.PI / 2)
+          );
           const waveTop = Math.min(m.underlinePosition, h - amplitude - t);
           const peak = Math.min(...columns[Math.floor(w / 2)]);
           const edgeTop = Math.min(...columns[0]);
@@ -1364,12 +1369,38 @@ describe('text decorations', () => {
     }
   });
 
+  test('a curly underline that would leave the cell flattens instead of rising into the text', () => {
+    const dpr = 2;
+    const { renderer, model, screen } = setup(dpr, 1, 1);
+    try {
+      const cell = deviceCell(dpr);
+      const w = cell.width;
+      const t = cell.underlineThickness;
+      // Room below the underline for a half-height wave but not a full one.
+      const underlinePosition = Math.ceil(cell.height - t - (0.75 * w) / Math.PI);
+      (renderer as unknown as { cell: CellMetrics }).cell = { ...cell, underlinePosition };
+      screen.cursor.visible = false;
+      screen.put(0, 0, ' ', { fg: RED, underline: UnderlineStyle.CURLY });
+      renderer.render(screen, true);
+      const rows = mask(model, 0, 0, dpr, RED);
+      const firstInked = rows.findIndex((line) => /[^.]/.test(line));
+      // The stroke's top half-thickness may reach above the position, no more.
+      expect(firstInked).toBeGreaterThanOrEqual(Math.floor(underlinePosition - t / 2));
+    } finally {
+      renderer.dispose();
+    }
+  });
+
   test('a hovered link is single-underlined, or double-underlined over a single underline', () => {
     const { renderer, model, screen } = setup(1, 3, 1);
     try {
       screen.cursor.visible = false;
       screen.put(0, 0, ' ', { fg: RED });
-      screen.put(0, 1, ' ', { fg: RED, underline: UnderlineStyle.SINGLE });
+      screen.put(0, 1, ' ', {
+        fg: RED,
+        underline: UnderlineStyle.SINGLE,
+        underlineColor: hex(GREEN),
+      });
       screen.put(0, 2, ' ', { fg: RED, underline: UnderlineStyle.CURLY });
       for (const cell of screen.cells[0]) cell.hyperlink_id = 7;
       renderer.setHoveredHyperlinkId(7);
@@ -1381,7 +1412,7 @@ describe('text decorations', () => {
         const y = Math.max(t, Math.min(m.underlinePosition, h - 2 * t));
         return within(dy, y - t, t) || within(dy, y + t, t);
       };
-      expect([0, 1, 2].map((col) => mask(model, col, 0, 1, LINK))).toEqual([
+      expect([RED, GREEN, RED].map((color, col) => mask(model, col, 0, 1, color))).toEqual([
         expected(0, 0, 1, single),
         expected(1, 0, 1, double),
         expected(2, 0, 1, single),
@@ -1536,6 +1567,44 @@ describe('cursor', () => {
   });
 });
 
+describe('IME preedit', () => {
+  const FG: RGB = [10, 200, 30];
+  const BG: RGB = [40, 50, 60];
+  const colors = (background: RGB | null): RenderViewColors => ({
+    foreground: { r: FG[0], g: FG[1], b: FG[2] },
+    background: background && { r: background[0], g: background[1], b: background[2] },
+    cursor: null,
+  });
+
+  test("is drawn in the terminal's default colors and its tall ink reaches the row above", () => {
+    for (const background of [BG, null]) {
+      const { renderer, model, screen } = setup(1, 3, 2);
+      try {
+        // A native screen after OSC 10/11: every cell paints the default background.
+        Object.assign(screen, { getColors: () => colors(background) });
+        for (const row of [0, 1]) screen.put(row, 0, '   ', background ? { bg: background } : {});
+        screen.cursor = { x: 0, y: 1, visible: true };
+        renderer.render(screen, true);
+        renderer.setPreedit(Preedit.fromClusters('É', [{ text: 'É', width: 1 }]));
+        expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+        const shown = background ?? BACKGROUND;
+        expect({
+          cell: model.colorAt(0, METRICS.height),
+          ink: model.colorAt(4, METRICS.height + 5),
+          // 'É' reaches 3.6 px above its row (GLYPH_EXTENTS).
+          above: model.colorAt(4, METRICS.height - 2),
+        }).toEqual({ cell: shown, ink: FG, above: FG });
+
+        renderer.setPreedit(null);
+        expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+        expect(model.colorAt(4, METRICS.height - 2)).toEqual(shown);
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+});
+
 describe('bad cells', () => {
   const cell = (codepoint: number, grapheme_len = 0): GhosttyCell => ({
     ...BLANK,
@@ -1653,6 +1722,7 @@ describe('symbol and icon constraints', () => {
       baseline: 15 * dpr,
       faceWidth: 10 * dpr,
       faceHeight: 20 * dpr,
+      faceY: 0,
       ...deriveMetrics(10 * dpr, 20 * dpr, 15 * dpr, { capHeight: 7 * dpr }),
       ...metrics,
     };
@@ -1731,23 +1801,67 @@ describe('symbol and icon constraints', () => {
     }
   });
 
-  test('sprites bypass font drawing; emoji, grapheme clusters and text stay unscaled', () => {
+  test('sprites bypass font drawing; other grapheme clusters and text stay unscaled', () => {
     const cluster = `${ARROW}\u20dd`;
-    const glyphs = Object.fromEntries(
-      ['\u2500', '\u{1F600}', 'A', cluster].map((text) => [text, WIDE_ARROW])
-    );
+    const glyphs = Object.fromEntries(['\u2500', 'A', cluster].map((text) => [text, WIDE_ARROW]));
     const { renderer, drawn } = constrainedRenderer(glyphs);
     try {
-      const emoji = { ...cell('\u{1F600}'), width: 2 };
-      const row = [cell('\u2500'), emoji, { ...BLANK, width: 0 }, cell('A'), cell(ARROW, 1)];
+      const row = [cell('\u2500'), cell('A'), cell(ARROW, 1)];
       render(renderer, [row], { getGraphemeString: () => cluster });
-      expect(drawn.map((d) => d.text)).toEqual(['\u{1F600}', 'A', cluster]);
+      expect(drawn.map((d) => d.text)).toEqual(['A', cluster]);
       for (const [i, box] of drawn.entries()) {
         expect(box.scaled).toBe(false);
-        expect(box.x0).toBe([10, 30, 40][i]);
+        expect(box.x0).toBe([10, 20][i]);
       }
     } finally {
       renderer.dispose();
+    }
+  });
+
+  test('emoji cover their cells, centered on the face, including clusters', () => {
+    // The face is 18 px tall and sits 0.5 px above the cell bottom, so it
+    // spans 1.5..19.5 from the top. The 18x14 ink covers 1.95 cells of width
+    // (scale 19.5 / 18) before it fills the face height.
+    const thumbsUp = '\u{1F44D}\u{1F3FD}';
+    const glyphs = { '\u{1F600}': WIDE_ARROW, [thumbsUp]: WIDE_ARROW };
+    const { renderer, drawn } = constrainedRenderer(glyphs, { faceHeight: 18, faceY: 0.5 });
+    try {
+      const wide = (text: string, grapheme_len = 0) => [
+        { ...cell(text, grapheme_len), width: 2 },
+        { ...BLANK, width: 0 },
+      ];
+      render(renderer, [[...wide('\u{1F600}'), ...wide(thumbsUp, 1)]], {
+        getGraphemeString: () => thumbsUp,
+      });
+      expect(drawn.map((d) => d.text)).toEqual(['\u{1F600}', thumbsUp]);
+      const height = (14 * 19.5) / 18;
+      for (const [i, box] of drawn.entries()) {
+        expect(box.x0).toBeCloseTo(20 * i + 0.25, 9);
+        expect(box.x1).toBeCloseTo(20 * i + 19.75, 9);
+        expect(box.y0).toBeCloseTo(1.5 + (18 - height) / 2, 9);
+        expect(box.y1).toBeCloseTo(19.5 - (18 - height) / 2, 9);
+      }
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('plain text is centered in a cell wider than its face', () => {
+    // A 9.6 px advance in a 10 px cell starts 0.2 px in, at every ratio.
+    for (const dpr of [1, 2]) {
+      const { renderer, drawn } = constrainedRenderer(
+        { A: WIDE_ARROW },
+        { faceWidth: 9.6 * dpr },
+        dpr
+      );
+      try {
+        render(renderer, [[cell('z'), cell('A')]]);
+        expect(drawn).toHaveLength(1);
+        expect(drawn[0].x0).toBeCloseTo(10.2, 9);
+        expect(drawn[0].scaled).toBe(false);
+      } finally {
+        renderer.dispose();
+      }
     }
   });
 

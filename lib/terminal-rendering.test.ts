@@ -533,3 +533,28 @@ test('late link results cannot activate or repopulate the cache after output cha
   expect(activations).toBe(0);
   expect(scans).toBe(2);
 });
+
+test('the IME anchor stays on the cursor a synchronized-output hold shows', async () => {
+  const { term, host, frame, renderer } = await open();
+  const canvas = renderer.getCanvas();
+  const anchors = () =>
+    [host.querySelector('textarea')!, host.querySelector('span[aria-hidden="true"]')!].map((el) => [
+      (el as HTMLElement).style.left,
+      (el as HTMLElement).style.top,
+    ]);
+  const at = (col: number, row: number) => {
+    const cell = [
+      `${canvas.offsetLeft + col * renderer.charWidth}px`,
+      `${canvas.offsetTop + row * renderer.charHeight}px`,
+    ];
+    return [cell, cell];
+  };
+  term.write('ab');
+  frame(16);
+  term.write('\x1b[?2026h\x1b[3;9Hxyz');
+  frame(32);
+  expect(anchors()).toEqual(at(2, 0));
+  term.write('\x1b[?2026l');
+  frame(48);
+  expect(anchors()).toEqual(at(11, 2));
+});

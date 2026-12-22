@@ -11,6 +11,7 @@
  */
 
 import { type CellMetrics, type DecorationMetrics, measureCellMetrics } from './font/metrics';
+import { spriteBounds } from './font/sprite/canvas';
 import { type SpriteOp, drawSprite, hasSprite, renderSprite } from './font/sprite/face';
 import type { ITheme } from './interfaces';
 import { type CursorStyle, cursorRects, cursorStyle as cursorStyleFor } from './renderer/cursor';
@@ -25,10 +26,11 @@ import {
   type ConstraintMetrics,
   type GlyphPlacement,
   constraintWidth,
+  faceOffsetX,
   glyphConstraint,
   placeGlyph,
 } from './renderer/glyph-constraint';
-import type { Preedit } from './renderer/preedit';
+import type { Preedit, PreeditRange } from './renderer/preedit';
 import { readState } from './renderer/state';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink, RGB } from './types';
@@ -39,9 +41,6 @@ const BLINK_MS = 530;
 
 /** Ghostty's default `faint-opacity`, for faint glyphs and their decorations. */
 const FAINT_OPACITY = 0.5;
-
-/** Underline color of a hovered link (this renderer's own link affordance). */
-const LINK_UNDERLINE_COLOR = '#4A90E2';
 
 /** A cell's underline variant; renderables without one report only the flag. */
 function cellUnderline(cell: GhosttyCell): UnderlineStyle {
@@ -134,6 +133,15 @@ export interface FontMetrics {
   width: number; // Character cell width in CSS pixels
   height: number; // Character cell height in CSS pixels
   baseline: number; // Distance from top to text baseline
+}
+
+/** Where a frame draws the preedit, and in which colors. */
+interface PreeditPlacement extends PreeditRange {
+  y: number;
+  /** CSS color of the text and underline: the terminal's default foreground. */
+  fg: string;
+  /** CSS color of the covered cells, or null when the row's theme fill shows. */
+  bg: string | null;
 }
 
 /** The cursor drawn by a frame: its first cell, cell count, style and colors. */
@@ -241,9 +249,11 @@ export class CanvasRenderer {
   // IME preedit drawn over the cursor row (see setPreedit)
   private preedit: Preedit | null = null;
   // Placement in the frame being drawn, and the row it was last drawn on
-  private preeditRange: { y: number; start: number; end: number; cellOffset: number } | null = null;
+  private preeditRange: PreeditPlacement | null = null;
   private lastPreeditKey = '';
   private lastPreeditRow = -1;
+  // Cursor cell of the last frame (see getFrameCursorCell)
+  private frameCursorCell: { x: number; y: number } | null = null;
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -267,8 +277,14 @@ export class CanvasRenderer {
   // size or remeasure) also drops glyphPlacements (see constraintMetrics)
   private glyphMetrics?: { source: CellMetrics; value: ConstraintMetrics };
 
-  // Sprite drawing operations per codepoint and device-pixel cell size
-  private sprites = new Map<string, readonly SpriteOp[]>();
+  // Sprite drawing operations per codepoint and device-pixel cell size, with
+  // their overflow at the top and bottom of the cell.
+  private sprites = new Map<
+    string,
+    { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean }
+  >();
+  // Only diagonal and curved joins need to be replayed in the band below.
+  private readonly downwardSprites = new Map<number, number[]>();
 
   // Selection manager (for rendering selection)
   private selectionManager?: SelectionManager;
@@ -568,15 +584,19 @@ export class CanvasRenderer {
       : viewportY === 0
         ? { x: cursor.x, y: cursor.y }
         : null;
-    const preeditRange =
+    // The input method anchors on the cursor this frame shows, which is the
+    // held one during synchronized output.
+    this.frameCursorCell = cursorCell ?? { x: cursor.x, y: -1 };
+    const preeditRange: PreeditPlacement | null =
       this.preedit && cursorCell && cursorCell.y < dims.rows && dims.cols > 0
         ? {
             y: cursorCell.y,
             ...this.preedit.range(Math.min(cursorCell.x, dims.cols - 1), dims.cols - 1),
+            ...this.preeditColors(buffer),
           }
         : null;
     const preeditKey = preeditRange
-      ? `${preeditRange.y}:${preeditRange.start}:${preeditRange.end}:${preeditRange.cellOffset}:${this.preedit!.text}`
+      ? `${preeditRange.y}:${preeditRange.start}:${preeditRange.end}:${preeditRange.cellOffset}:${preeditRange.fg}:${preeditRange.bg}:${this.preedit!.text}`
       : '';
     const preeditRows: number[] = [];
     if (preeditKey !== this.lastPreeditKey) {
@@ -699,11 +719,9 @@ export class CanvasRenderer {
       this.previousHoveredLinkRange = this.hoveredLinkRange;
     }
 
-    // Determine which row bands to repaint. A band's pixels depend only on its
-    // own row and on the row below it, whose tall glyphs (accents, Devanagari
-    // vowel signs, box drawing) overflow upward into it (see renderLine). So a
-    // changed row repaints its own band and the band above it; untouched bands
-    // already hold exactly what a full redraw would paint.
+    // Tall text overflows upward. Sprite joins can also extend down into the
+    // next band, which we invalidate as we paint rows from top to bottom.
+    if (forceAll) this.downwardSprites.clear();
     const repaint: boolean[] = new Array(dims.rows).fill(false);
     for (let y = 0; y < dims.rows; y++) {
       // When scrolled, always force render all lines since we're showing scrollback
@@ -721,8 +739,8 @@ export class CanvasRenderer {
     for (const y of cursorRows) {
       if (y >= 0 && y < dims.rows) repaint[y] = true;
     }
-    // The band above draws the upward overflow of the cells the preedit
-    // covers (pass 3), so it repaints with the preedit row.
+    // The band above draws the upward overflow of the preedit, and of the
+    // cells it covered (pass 3), so it repaints with the preedit row.
     for (const y of preeditRows) {
       if (y >= 0 && y < dims.rows) {
         repaint[y] = true;
@@ -738,7 +756,9 @@ export class CanvasRenderer {
       }
       const line = this.frameLine(y);
       if (line) {
+        const hadSpill = this.downwardSprites.delete(y);
         this.renderLine(line, y, dims.cols);
+        if (y + 1 < dims.rows && (hadSpill || this.downwardSprites.has(y))) repaint[y + 1] = true;
         if (painted) painted.end = y;
         else painted = { start: y, end: y };
       }
@@ -851,10 +871,25 @@ export class CanvasRenderer {
     // PASS 1: Draw all cell backgrounds first
     // This ensures all backgrounds are painted before any text, allowing text
     // to "bleed" across cell boundaries without being covered by adjacent backgrounds
+    const preeditBg = this.preeditRange?.y === y ? this.preeditRange.bg : null;
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
-      if (this.underPreedit(cell, x, y)) continue;
+      if (this.underPreedit(cell, x, y)) {
+        // Upstream draws no cell here, so the terminal's default background
+        // shows (OSC 11 or reverse video included).
+        if (preeditBg) {
+          const left = this.deviceX(x);
+          this.ctx.fillStyle = preeditBg;
+          this.ctx.fillRect(
+            left,
+            top,
+            this.deviceX(x + Math.max(1, cell.width)) - left,
+            bottom - top
+          );
+        }
+        continue;
+      }
       this.renderCellBackground(cell, x, y, top, bottom);
     }
 
@@ -875,13 +910,24 @@ export class CanvasRenderer {
     this.ctx.clip();
     this.ctx.setTransform(this.devicePixelRatio, 0, 0, this.devicePixelRatio, 0, 0);
 
+    // Restore the previous row's overhang after clearing this band's background.
+    const spill = this.downwardSprites.get(y - 1);
+    if (spill) {
+      const above = this.frameLine?.(y - 1);
+      if (above) {
+        for (const x of spill) {
+          this.renderCellText(above[x], x, y - 1, this.cursorTextColor(x, y - 1), above);
+        }
+      }
+    }
+
     // PASS 2: Draw all cell text and decorations
     // Now text can safely extend beyond cell boundaries (for complex scripts)
     this.renderLineText(line, y);
-    if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange);
+    if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange, true);
 
     // PASS 3: Tall glyphs of the row below that reach up into this band.
-    // (Downward overflow is not drawn: a top-to-bottom repaint always erased it.)
+    // Ordinary text, unlike diagonal sprites, never overflows downward.
     const below = this.frameLine?.(y + 1);
     if (below) {
       for (let x = 0; x < below.length; x++) {
@@ -890,6 +936,8 @@ export class CanvasRenderer {
         if (!this.mayReachRowAbove(cell, x, y + 1, below)) continue;
         this.renderCellText(cell, x, y + 1, this.cursorTextColor(x, y + 1), below);
       }
+      // Tall preedit text reaches up here like the text it previews.
+      if (this.preeditRange?.y === y + 1) this.renderPreedit(this.preeditRange, false);
     }
 
     if (cursor && cursor.style !== 'block') {
@@ -900,12 +948,17 @@ export class CanvasRenderer {
 
   /** Draw a line's text and decorations (pass 2), in CSS pixels. */
   private renderLineText(line: GhosttyCell[], y: number): void {
+    let spill: number[] | undefined;
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
       if (this.underPreedit(cell, x, y)) continue;
-      this.renderCellText(cell, x, y, this.cursorTextColor(x, y), line);
+      if (this.renderCellText(cell, x, y, this.cursorTextColor(x, y), line)) {
+        spill ??= [];
+        spill.push(x);
+      }
     }
+    if (spill) this.downwardSprites.set(y, spill);
   }
 
   /**
@@ -921,28 +974,36 @@ export class CanvasRenderer {
   }
 
   /**
-   * Draw the preedit in the theme foreground over the default background,
-   * underlined across every cell it covers (`addPreeditCell`,
-   * src/renderer/generic.zig:2895-2918, 3628-3671 @58deb5f). Units past the
-   * last column are not drawn.
+   * Draw the preedit in the terminal's default foreground, underlined across
+   * every cell it covers (`addPreeditCell`, src/renderer/generic.zig:2895-2918,
+   * 3628-3671 @58deb5f), into the band being painted: its own row's, or
+   * without the underline the band above, which shows its upward overflow.
+   * Units past the last column are not drawn.
    */
-  private renderPreedit(range: { y: number; start: number; cellOffset: number }): void {
+  private renderPreedit(placement: PreeditPlacement, underline: boolean): void {
     const preedit = this.preedit;
     if (!preedit) return;
     const cols = this.currentBuffer?.getDimensions().cols ?? 0;
     const font = `${this.fontSize}px ${this.fontFamily}`;
-    const cellY = this.deviceY(range.y) / this.devicePixelRatio;
+    const cellY = this.deviceY(placement.y) / this.devicePixelRatio;
+    const faceX = faceOffsetX(this.constraintMetrics());
     this.ctx.font = font;
-    this.ctx.fillStyle = this.theme.foreground;
-    let x = range.start;
-    for (const cell of preedit.cells.slice(range.cellOffset)) {
+    this.ctx.fillStyle = placement.fg;
+    let x = placement.start;
+    for (const cell of preedit.cells.slice(placement.cellOffset)) {
       const width = cell.wide ? 2 : 1;
       if (x + width > cols) break;
       const cellX = this.deviceX(x) / this.devicePixelRatio;
-      this.drawDecorations(width, x, range.y, (ctx, box, metrics) => {
-        drawUnderline(ctx, UnderlineStyle.SINGLE, box, metrics);
-      });
-      this.ctx.fillText(cell.text, cellX, cellY + this.cell.baseline / this.devicePixelRatio);
+      if (underline) {
+        this.drawDecorations(width, x, placement.y, (ctx, box, metrics) => {
+          drawUnderline(ctx, UnderlineStyle.SINGLE, box, metrics);
+        });
+      }
+      this.ctx.fillText(
+        cell.text,
+        cellX + faceX,
+        cellY + this.cell.baseline / this.devicePixelRatio
+      );
       x += width;
     }
   }
@@ -1004,8 +1065,9 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
-    // Sprites are drawn inside their own cell.
-    if (this.isSpriteCell(cell)) return false;
+    // A sprite reaches up only where its geometry does: the diagonals overshoot
+    // the cell's corners, into the row above as upstream draws them.
+    if (this.isSpriteCell(cell)) return this.cellSprite(cell, x, y).inkTop < 0;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
     const text = this.cellText(cell, x, y);
@@ -1035,7 +1097,7 @@ export class CanvasRenderer {
       cellHeight: m.height / dpr,
       faceWidth: m.faceWidth / dpr,
       faceHeight: m.faceHeight / dpr,
-      faceY: (m.height - m.faceHeight) / (2 * dpr),
+      faceY: m.faceY / dpr,
       iconHeight: m.iconHeight / dpr,
       iconHeightSingle: m.iconHeightSingle / dpr,
     };
@@ -1045,10 +1107,10 @@ export class CanvasRenderer {
   }
 
   /**
-   * Placement of a single-codepoint symbol or Nerd Font icon scaled and
-   * aligned into its cell(s) from its measured ink (glyph-constraint.ts), or
-   * null to draw the cell's text unchanged. Without its row the glyph is
-   * limited to its own cells.
+   * Placement of an emoji, or of a single-codepoint symbol or Nerd Font icon,
+   * scaled and aligned into its cell(s) from its measured ink
+   * (glyph-constraint.ts), or null to draw the cell's text unchanged. Without
+   * its row the glyph is limited to its own cells.
    */
   private constrainedGlyph(
     cell: GhosttyCell,
@@ -1057,8 +1119,7 @@ export class CanvasRenderer {
     font: string,
     text: string
   ): GlyphPlacement | null {
-    if (cell.grapheme_len > 0) return null;
-    const constraint = glyphConstraint(cell.codepoint);
+    const constraint = glyphConstraint(text);
     if (!constraint) return null;
     const cells = line ? constraintWidth(line, x, line.length) : cell.width > 1 ? 2 : 1;
     const metrics = this.constraintMetrics();
@@ -1125,7 +1186,7 @@ export class CanvasRenderer {
   }
 
   /**
-   * Render a cell's text and decorations (Pass 2 of two-pass rendering)
+   * Draw a cell and return whether its sprite extends into the next band.
    * Selection foreground color is applied here to match the selection background.
    */
   private renderCellText(
@@ -1134,14 +1195,14 @@ export class CanvasRenderer {
     y: number,
     colorOverride?: string,
     line?: readonly GhosttyCell[]
-  ): void {
+  ): boolean {
     const metrics = this.metrics;
     const cellX = this.deviceX(x) / this.devicePixelRatio;
     const cellY = this.deviceY(y) / this.devicePixelRatio;
 
     // Skip rendering if invisible
     if (cell.flags & CellFlags.INVISIBLE) {
-      return;
+      return false;
     }
 
     // Check if this cell is selected
@@ -1171,8 +1232,7 @@ export class CanvasRenderer {
     // or else the final text color, and the per-cell order underline, overline,
     // glyph, strikethrough.
     let underline = cellUnderline(cell);
-    const hoveredLink = this.isHoveredLink(cell, x, y);
-    if (hoveredLink) {
+    if (this.isHoveredLink(cell, x, y)) {
       underline =
         underline === UnderlineStyle.SINGLE ? UnderlineStyle.DOUBLE : UnderlineStyle.SINGLE;
     }
@@ -1180,15 +1240,13 @@ export class CanvasRenderer {
     // block cursor's accent) recolors the whole cell, as Ghostty's shader does.
     const underlineColor = colorOverride
       ? colorOverride
-      : hoveredLink
-        ? LINK_UNDERLINE_COLOR
-        : cell.underline_color !== undefined && cell.underline_color >= 0
-          ? this.rgbToCSS(
-              (cell.underline_color >> 16) & 0xff,
-              (cell.underline_color >> 8) & 0xff,
-              cell.underline_color & 0xff
-            )
-          : textColor;
+      : cell.underline_color !== undefined && cell.underline_color >= 0
+        ? this.rgbToCSS(
+            (cell.underline_color >> 16) & 0xff,
+            (cell.underline_color >> 8) & 0xff,
+            cell.underline_color & 0xff
+          )
+        : textColor;
 
     // The block cursor recolors the glyph and its decorations at full opacity.
     const faint = (cell.flags & CellFlags.FAINT) !== 0 && colorOverride === undefined;
@@ -1212,13 +1270,15 @@ export class CanvasRenderer {
       });
     }
 
-    // Draw text
-    const textX = cellX;
+    // Draw text: unconstrained glyphs keep their own size and baseline, with
+    // the face centered in the cell like constrained ones.
+    const textX = cellX + faceOffsetX(this.constraintMetrics());
     const textY = cellY + metrics.baseline;
 
     this.ctx.fillStyle = textColor;
+    let spillsBelow = false;
     if (this.isSpriteCell(cell)) {
-      this.renderCellSprite(cell, x, y);
+      spillsBelow = this.renderCellSprite(cell, x, y);
     } else {
       const text = this.cellText(cell, x, y);
       const placement = this.constrainedGlyph(cell, x, line, font, text);
@@ -1251,6 +1311,7 @@ export class CanvasRenderer {
     if (faint) {
       this.ctx.globalAlpha = 1.0;
     }
+    return spillsBelow;
   }
 
   /** Whether a cell belongs to the hovered OSC 8 hyperlink or regex link range. */
@@ -1302,7 +1363,24 @@ export class CanvasRenderer {
    * Draw a sprite cell in the current fill style and alpha, on the device-pixel
    * edges its background uses, so neighbouring sprites tile without seams.
    */
-  private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
+  private renderCellSprite(cell: GhosttyCell, x: number, y: number): boolean {
+    const { ops, left, top, spillsBelow } = this.cellSprite(cell, x, y);
+    this.ctx.save();
+    try {
+      this.ctx.setTransform(1, 0, 0, 1, left, top);
+      drawSprite(this.ctx, ops);
+      return spillsBelow;
+    } finally {
+      this.ctx.restore();
+    }
+  }
+
+  /** A sprite cell's cached operations and the device pixel of its top-left. */
+  private cellSprite(
+    cell: GhosttyCell,
+    x: number,
+    y: number
+  ): { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean; left: number; top: number } {
     const left = this.deviceX(x);
     const top = this.deviceY(y);
     const metrics = {
@@ -1312,19 +1390,15 @@ export class CanvasRenderer {
     };
     const width = this.deviceX(x + cell.width) - left;
     const key = `${cell.codepoint}:${metrics.width}:${width}:${metrics.height}:${metrics.boxThickness}`;
-    let ops = this.sprites.get(key);
-    if (ops === undefined) {
-      ops = renderSprite(cell.codepoint, metrics, width) ?? [];
+    let sprite = this.sprites.get(key);
+    if (sprite === undefined) {
+      const ops = renderSprite(cell.codepoint, metrics, width) ?? [];
+      const bounds = spriteBounds(ops);
+      sprite = { ops, inkTop: bounds?.y0 ?? 0, spillsBelow: (bounds?.y1 ?? 0) > metrics.height };
       if (this.sprites.size >= 4096) this.sprites.clear();
-      this.sprites.set(key, ops);
+      this.sprites.set(key, sprite);
     }
-    this.ctx.save();
-    try {
-      this.ctx.setTransform(1, 0, 0, 1, left, top);
-      drawSprite(this.ctx, ops);
-    } finally {
-      this.ctx.restore();
-    }
+    return { ...sprite, left, top };
   }
 
   /**
@@ -1361,6 +1435,20 @@ export class CanvasRenderer {
         (colors.background ? cssColor(colors.background) : this.theme.background);
     }
     return { x, y: cursor.y, cols, style, fill, text };
+  }
+
+  /**
+   * The preedit's colors: the terminal's default foreground and background
+   * (upstream `state.colors`, generic.zig:2900-2904 and 1676-1680 @58deb5f),
+   * which follow OSC 10/11 and reverse video, else the theme's.
+   */
+  private preeditColors(buffer: IRenderable): Pick<PreeditPlacement, 'fg' | 'bg'> {
+    const colors = buffer.getColors?.();
+    if (!colors) return { fg: this.theme.foreground, bg: null };
+    return {
+      fg: cssColor(colors.foreground),
+      bg: colors.background ? cssColor(colors.background) : null,
+    };
   }
 
   /** Text color of the cell at (x, y) under a block cursor, if it is under one. */
@@ -1573,6 +1661,16 @@ export class CanvasRenderer {
    */
   public getCellMetrics(): CellMetrics {
     return { ...this.cell };
+  }
+
+  /**
+   * @internal Viewport cell of the cursor the last frame showed (the held
+   * frame's during synchronized output), where a preedit is placed. While its
+   * row is not shown, `y` is -1 and `x` is the cursor's column. Null before
+   * the first frame.
+   */
+  public getFrameCursorCell(): { x: number; y: number } | null {
+    return this.frameCursorCell && { ...this.frameCursorCell };
   }
 
   /** @internal Device pixels per CSS pixel the cell was measured for. */

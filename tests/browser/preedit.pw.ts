@@ -162,6 +162,19 @@ test('a preedit at the right edge shifts left as upstream places it', async ({ h
   }
 });
 
+test('a preedit takes the default colors OSC 10 and 11 set', async ({ harness }) => {
+  const colors = '\x1b]10;rgb:c0/ff/ee\x1b\\\x1b]11;rgb:10/20/40\x1b\\';
+  const expected = await reference(harness, 8, 2, `${colors}ab\x1b[4m가\x1b[24m`);
+  const term = await harness.create({ cols: 8, rows: 2 });
+  await term.writeAndSettle(`${colors}ab`);
+  await focus(term, 'container');
+  await (await ime(harness.page)).compose('가');
+  await term.settle();
+  const actual = await term.capture();
+  await expectSameCells('osc-colors', actual.image, expected.image, actual.grid);
+  await term.dispose();
+});
+
 test('cancelling, blurring or resetting ends a composition from either focus target', async ({
   harness,
 }) => {

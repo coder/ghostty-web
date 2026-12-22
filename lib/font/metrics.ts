@@ -8,11 +8,25 @@
  * (58deb5fb92503433c9da25047f9e7932b0ef1a2c).
  *
  * Browser differences: Canvas 2D exposes no font tables, so the line gap is 0,
- * underline and strikethrough positions use Ghostty's estimates, and cap and
- * ex heights come from the ink of 'H' and 'x' (Ghostty's fallback when OS/2
- * lacks them). Unlike Ghostty, the cell also grows to fit printable ASCII ink
- * that leaves the font box, because each row band is clipped when painted.
+ * the underline (and so strikethrough, overline and box-drawing) thickness and
+ * the underline position are typical `post` table values in em (see
+ * TYPICAL_UNDERLINE), the strikethrough position uses Ghostty's estimate, and
+ * cap and ex heights come from the ink of 'H' and 'x' (Ghostty's fallback when
+ * OS/2 lacks them). Unlike Ghostty, the cell also grows to fit printable ASCII
+ * ink that leaves the font box, because each row band is clipped when painted.
  */
+
+/**
+ * Underline metrics of a typical monospace font, in em, standing in for the
+ * `post` table Ghostty reads natively (`face/freetype.zig` `getMetrics`).
+ * Monospace fonts use a stroke of about 0.05 em (exactly that in JetBrains
+ * Mono, Ghostty's default, and in Inconsolata, Geist Mono and Julia Mono;
+ * 0.041-0.044 in Liberation Mono and DejaVu Sans Mono) with its top about
+ * 0.1 em below the baseline (0.02 in DejaVu Sans Mono to 0.2 in Inconsolata).
+ * Ghostty's fallback for fonts without the table, 15% of the ex height, would
+ * double every line at common sizes.
+ */
+const TYPICAL_UNDERLINE = { thickness: 0.05, position: -0.1 } as const;
 
 /**
  * Measurements of one face at one pixel size, in device pixels. Vertical
@@ -62,6 +76,11 @@ export interface CellMetrics extends DecorationMetrics {
   faceWidth: number;
   /** Unrounded line height. */
   faceHeight: number;
+  /**
+   * Offset of the bottom of the face from the bottom of the cell (unrounded,
+   * +Y up): where the face sits after the baseline was rounded.
+   */
+  faceY: number;
 }
 
 /** Optional face values for deriveMetrics; missing ones use Ghostty's estimates. */
@@ -144,6 +163,7 @@ export function calcMetrics(face: FaceMetrics): CellMetrics {
     baseline,
     faceWidth: Math.max(1, faceWidth),
     faceHeight: Math.max(1, faceHeight),
+    faceY: baselineFromBottom - faceBaseline,
     ...deriveMetrics(width, height, baseline, { ...face, faceHeight }),
   };
 }
@@ -168,6 +188,8 @@ export function fitInk(cell: CellMetrics, ink: InkExtent): CellMetrics {
     ...cell,
     height: cell.height + above + below,
     baseline: cell.baseline + above,
+    // Relative to the bottom, so only the rows added below move the face.
+    faceY: cell.faceY + below,
     underlinePosition: cell.underlinePosition + above,
     strikethroughPosition: cell.strikethroughPosition + above,
     overlinePosition: cell.overlinePosition + above,
@@ -245,6 +267,8 @@ export function measureCellMetrics(
     lineGap,
     capHeight: inkHeight('H'),
     exHeight: inkHeight('x'),
+    underlinePosition: TYPICAL_UNDERLINE.position * sizePx,
+    underlineThickness: TYPICAL_UNDERLINE.thickness * sizePx,
   };
   return fitInk(calcMetrics(face), ink);
 }

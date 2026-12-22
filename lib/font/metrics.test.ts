@@ -39,6 +39,8 @@ describe('calcMetrics', () => {
     const descent = (-483 * 15) / 2048;
     const cell = calcMetrics({ cellWidth: (1233 * 15) / 2048, ascent, descent, lineGap: 0 });
     expect([cell.width, cell.height, cell.baseline]).toEqual([9, 17, 13]);
+    // The rounded baseline sits 0.46 px above the face's (Metrics.zig face_y).
+    expect(cell.faceY).toBeCloseTo(4 - (483 * 15) / 2048, 12);
   });
 
   test('puts half the line gap above and half below the face', () => {
@@ -61,6 +63,7 @@ describe('calcMetrics', () => {
       baseline: 14,
       faceWidth: 9,
       faceHeight: 18,
+      faceY: 0,
       ...deriveMetrics(9, 18, 14, {
         ascent: 14,
         capHeight: 11,
@@ -126,6 +129,8 @@ describe('fitInk', () => {
       ...cell,
       height: 20,
       baseline: 14,
+      // From the cell bottom, the face rises by the two rows added below.
+      faceY: 2,
       // Positions from the top move with the two rows added above.
       underlinePosition: cell.underlinePosition + 2,
       strikethroughPosition: cell.strikethroughPosition + 2,
@@ -202,4 +207,36 @@ describe('measureCellMetrics', () => {
     const cell = measureCellMetrics(context({}), 15, 'Mono');
     expect([cell.width, cell.height, cell.baseline]).toEqual([8, 17, 13]);
   });
+
+  test.each([
+    // 15 px: a 0.75 px stroke whose top is 1.5 px below the baseline.
+    [15, 1, 1, 16],
+    // 30 px (15 px at DPR 2): 1.5 px rounds up to 2, its top 3 px down.
+    [30, 2, 2, 31],
+  ])(
+    'at %p px, lines use a typical font stroke, not 15%% of the ex height',
+    (size, scale, thickness, underline) => {
+      // A 0.6 em x-height, which Ghostty's estimate would turn into 2 px at 15 px.
+      const glyphs = {
+        x: { ascent: 0.6 * size, descent: 0 },
+        H: { ascent: 0.75 * size, descent: 0 },
+      };
+      const box = { ascent: (14 / 15) * size, descent: (4 / 15) * size };
+      const cell = measureCellMetrics(context(glyphs, box), size, 'Mono', scale);
+      expect(cell.baseline).toBe(14 * scale);
+      expect({
+        underline: cell.underlineThickness,
+        strikethrough: cell.strikethroughThickness,
+        overline: cell.overlineThickness,
+        box: cell.boxThickness,
+        underlinePosition: cell.underlinePosition,
+      }).toEqual({
+        underline: thickness,
+        strikethrough: thickness,
+        overline: thickness,
+        box: thickness,
+        underlinePosition: underline,
+      });
+    }
+  );
 });
