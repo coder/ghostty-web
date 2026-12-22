@@ -207,6 +207,14 @@ test('the hidden textarea follows the cursor cell, including after a context men
   await page.locator('.host').evaluate((host) => {
     (host as HTMLElement).style.padding = '12px';
   });
+  // Composition can start before the next terminal paint.
+  await page.locator('.host textarea').evaluate((input) => {
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+  });
+  expect(await offset(), 'padded-before-paint').toStrictEqual({ x: 5 * width, y: 0 });
+  await page.locator('.host textarea').evaluate((input) => {
+    input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+  });
   await term.writeAndSettle('\r\n  ');
   expect(await offset(), 'padded-second-row').toStrictEqual({ x: 2 * width, y: height });
   const cell = await term.cellCenter(2, 10);

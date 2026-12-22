@@ -750,6 +750,8 @@ export class Terminal implements ITerminalCore {
         () => this.options.win32InputMode
       );
       this.inputHandler.setPreeditHandler((text) => this.showPreedit(text));
+      // Host layout can move the canvas without scheduling a terminal paint.
+      this.browserSurface.listen(parent, 'compositionstart', () => this.syncInputPosition());
       // After the input handler has taken the commit.
       this.browserSurface.listen(parent, 'compositionend', this.clearCompositionSink);
 
