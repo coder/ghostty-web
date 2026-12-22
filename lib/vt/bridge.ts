@@ -390,6 +390,7 @@ class Scratch {
   readonly pasteMimeText: number;
   readonly title: number;
   readonly selection: number;
+  readonly selectLine: number;
   readonly scrollViewport: number;
   readonly scrollbar: number;
   readonly clipboardReply: number;
@@ -422,6 +423,7 @@ class Scratch {
       pasteMimeText: take(TEXT_PLAIN.length),
       title: take(L.string.size),
       selection: take(L.selection.size),
+      selectLine: take(L.selectLine.size),
       scrollViewport: take(L.scrollViewport.size),
       scrollbar: take(L.scrollbar.size),
       clipboardReply: take(L.clipboardWrite.reply.size),
@@ -447,6 +449,7 @@ class Scratch {
     this.pasteMimeText = this.base + rel.pasteMimeText;
     this.title = this.base + rel.title;
     this.selection = this.base + rel.selection;
+    this.selectLine = this.base + rel.selectLine;
     this.scrollViewport = this.base + rel.scrollViewport;
     this.scrollbar = this.base + rel.scrollbar;
     this.clipboardReply = this.base + rel.clipboardReply;
@@ -1642,6 +1645,40 @@ export class NativeTerminal {
     return {
       start: this.screenPoint(s.selection + S.start),
       end: this.screenPoint(s.selection + S.end),
+    };
+  }
+
+  /**
+   * Bounds of the soft-wrapped logical line under a SCREEN point, as SCREEN
+   * points (both inclusive, `start` before `end`), from Ghostty's line
+   * selection (Screen.selectLine): semantic prompt state changes bound it and
+   * leading/trailing blanks are trimmed with the default whitespace set. The
+   * snapshot is never installed, so the terminal's selection is unchanged.
+   * Undefined for points outside the active screen or a blank line.
+   */
+  getLogicalLine(x: number, y: number): ScreenSelection | undefined {
+    const rows = this.getScrollbackLength() + this.rows;
+    if (!this.validCol(x) || !Number.isInteger(y) || y < 0 || y >= rows) return undefined;
+    const { abi, L } = this;
+    const s = this.scratch!;
+    const O = L.selectLine;
+    // Sized struct: the byte size is the leading field. Zeroed whitespace
+    // pointer and length select the native default set.
+    abi.bytes().fill(0, s.selectLine, s.selectLine + O.size);
+    const view = abi.view();
+    view.setUint32(s.selectLine, O.size, true);
+    view.setUint8(s.selectLine + O.semantic_prompt_boundary, 1);
+    this.refAt(L.pointTag.SCREEN, x, y, s.selectLine + O.ref);
+    const result = abi.exports.ghostty_terminal_select_line(
+      this.handle,
+      s.selectLine,
+      s.selection
+    ) as number;
+    if (result === L.result.NO_VALUE) return undefined;
+    abi.check(result, 'terminal_select_line');
+    return {
+      start: this.screenPoint(s.selection + L.selection.start),
+      end: this.screenPoint(s.selection + L.selection.end),
     };
   }
 

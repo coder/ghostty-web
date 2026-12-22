@@ -89,6 +89,17 @@ describe('links: plain-text URLs', () => {
       expect(await hover(1, 3)).toBe('text');
     }));
 
+  test('shell prompt and command links stay separate even on a shared wrapped row', () =>
+    withLinks({ cols: 24, rows: 4 }, async ({ term, activated, click }) => {
+      const prompt = 'https://prompt.test/';
+      const command = 'https://command.test/path';
+      term.write(`\x1b]133;A\x07${prompt}\x1b]133;B\x07${command}`);
+      await click(2, 0);
+      await click(22, 0);
+      await click(5, 1);
+      expect(activated).toEqual([prompt, command, command]);
+    }));
+
   test('a wrapped URL in scrollback keeps its native wrap flag; a clipped edge row underlines whole', () =>
     withLinks(
       { cols: 24, rows: 3, scrollback: 100 },
