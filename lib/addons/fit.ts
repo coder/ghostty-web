@@ -166,8 +166,6 @@ export class FitAddon implements ITerminalAddon {
       return undefined;
     }
 
-    // Get terminal element (container) dimensions
-    // Use clientWidth/clientHeight to get the INSIDE dimensions (excluding padding)
     const terminalElement = this._terminal.element;
 
     // Check if we have clientWidth/clientHeight (DOM element required)
@@ -178,13 +176,12 @@ export class FitAddon implements ITerminalAddon {
     const elementStyle = window.getComputedStyle(terminalElement);
 
     // Get the actual content area (inside padding)
-    const paddingTop = Number.parseInt(elementStyle.getPropertyValue('padding-top')) || 0;
-    const paddingBottom = Number.parseInt(elementStyle.getPropertyValue('padding-bottom')) || 0;
+    const paddingTop = Number.parseFloat(elementStyle.paddingTop) || 0;
+    const paddingBottom = Number.parseFloat(elementStyle.paddingBottom) || 0;
     const paddingLeft = Number.parseInt(elementStyle.getPropertyValue('padding-left')) || 0;
     const paddingRight = Number.parseInt(elementStyle.getPropertyValue('padding-right')) || 0;
 
-    // Use clientWidth/clientHeight which gives us the inside dimensions
-    // This is stable and doesn't grow with content
+    // Client dimensions include padding but exclude borders and scrollbars.
     const containerWidth = terminalElement.clientWidth;
     const containerHeight = terminalElement.clientHeight;
 
@@ -195,7 +192,35 @@ export class FitAddon implements ITerminalAddon {
 
     // Calculate available space (subtract padding since clientWidth includes padding)
     const availableWidth = containerWidth - paddingLeft - paddingRight - DEFAULT_SCROLLBAR_WIDTH;
-    const availableHeight = containerHeight - paddingTop - paddingBottom;
+    const padding = paddingTop + paddingBottom;
+    let availableHeight = containerHeight - padding;
+
+    // clientHeight rounds to an integer. When the host follows its canvas,
+    // losing a fraction of a CSS pixel can drop another row on every fit.
+    // Prefer the untransformed content height if it agrees with clientHeight
+    // to within rounding (a horizontal scrollbar can consume actual space).
+    let contentHeight = Number.parseFloat(elementStyle.height);
+    if (elementStyle.boxSizing === 'border-box') {
+      contentHeight -=
+        padding +
+        Number.parseFloat(elementStyle.borderTopWidth) +
+        Number.parseFloat(elementStyle.borderBottomWidth);
+    }
+    if (Math.abs(contentHeight - availableHeight) <= 0.5) {
+      availableHeight = contentHeight;
+      // Layout can quantize the canvas itself (403.2px becomes 403.1875px).
+      // Restore only the current grid, never round up to an extra row.
+      const gridHeight = metrics.height * terminal.rows;
+      const canvas = renderer.getCanvas?.();
+      if (
+        canvas &&
+        gridHeight > contentHeight &&
+        gridHeight - contentHeight < 0.5 &&
+        Number.parseFloat(window.getComputedStyle(canvas).height) <= contentHeight
+      ) {
+        availableHeight = gridHeight;
+      }
+    }
 
     // Calculate dimensions (enforce minimums). The renderer's cells are whole
     // device pixels: divide in device pixels, so a fractional CSS cell size

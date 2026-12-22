@@ -85,6 +85,37 @@ test('a display scale change resizes the canvas backing store once', async ({ ha
   }
 });
 
+test.describe('fractional layout height', () => {
+  test.use({ deviceScaleFactor: 1.25 });
+
+  test('repeated fits keep an auto-height grid but drop a row when space runs out', async ({
+    harness,
+  }) => {
+    const term = await harness.create({
+      cols: 80,
+      rows: 24,
+      fontFamily: 'monospace',
+      fontSize: 13,
+    });
+    const result = await harness.page.evaluate((id) => {
+      const api = window.__ghosttyHarness;
+      const host = document.querySelector<HTMLElement>('.host')!;
+      host.style.cssText =
+        'width: 800px; height: auto; box-sizing: border-box; border: 1px solid; padding: 2px';
+      const height = host.getBoundingClientRect().height;
+      const roundedDown = host.clientHeight < height - 2;
+      const fit = () => {
+        api.fit(id);
+        return api.viewport(id).rows;
+      };
+      const auto = [fit(), fit(), fit()];
+      host.style.height = `${height - 0.25}px`;
+      return { roundedDown, auto, shorter: fit() };
+    }, term.id);
+    expect(result).toEqual({ roundedDown: true, auto: [24, 24, 24], shorter: 23 });
+  });
+});
+
 for (const dpr of [1, 1.25, 2]) {
   test.describe(`at DPR ${dpr}`, () => {
     test.use({ deviceScaleFactor: dpr });
