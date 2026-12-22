@@ -233,6 +233,7 @@ export class Terminal implements ITerminalCore {
       disableStdin: options.disableStdin ?? false,
       win32InputMode: options.win32InputMode ?? false,
       onLinkActivate: options.onLinkActivate,
+      copyOnSelect: options.copyOnSelect ?? true,
       autoFocus: options.autoFocus ?? true,
       smoothScrollDuration: options.smoothScrollDuration ?? 0, // Deprecated: native-parity scrolling is immediate
     };
@@ -280,7 +281,8 @@ export class Terminal implements ITerminalCore {
       case 'disableStdin':
       case 'win32InputMode':
       case 'onLinkActivate':
-        // Input handler and link providers check these options dynamically
+      case 'copyOnSelect':
+        // Input handler, link providers and selection manager check these options dynamically
         // No action needed
         break;
 
