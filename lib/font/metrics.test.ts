@@ -39,6 +39,8 @@ describe('calcMetrics', () => {
     const descent = (-483 * 15) / 2048;
     const cell = calcMetrics({ cellWidth: (1233 * 15) / 2048, ascent, descent, lineGap: 0 });
     expect([cell.width, cell.height, cell.baseline]).toEqual([9, 17, 13]);
+    // The rounded baseline sits 0.46 px above the face's (Metrics.zig face_y).
+    expect(cell.faceY).toBeCloseTo(4 - (483 * 15) / 2048, 12);
   });
 
   test('puts half the line gap above and half below the face', () => {
@@ -61,6 +63,7 @@ describe('calcMetrics', () => {
       baseline: 14,
       faceWidth: 9,
       faceHeight: 18,
+      faceY: 0,
       ...deriveMetrics(9, 18, 14, {
         ascent: 14,
         capHeight: 11,
@@ -126,6 +129,8 @@ describe('fitInk', () => {
       ...cell,
       height: 20,
       baseline: 14,
+      // From the cell bottom, the face rises by the two rows added below.
+      faceY: 2,
       // Positions from the top move with the two rows added above.
       underlinePosition: cell.underlinePosition + 2,
       strikethroughPosition: cell.strikethroughPosition + 2,

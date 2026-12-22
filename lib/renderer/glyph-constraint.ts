@@ -6,7 +6,8 @@
  *   src/font/Glyph.zig (scale_factors, aligned_x, aligned_y).
  * - `constraintWidth` and `isSymbol` are src/renderer/cell.zig, with the symbol
  *   set of `IsSymbolComponent` in src/build/uucode_config.zig.
- * - `glyphConstraint` is the selection in src/renderer/generic.zig `addGlyph`.
+ * - `glyphConstraint` is the selection in src/renderer/generic.zig `addGlyph`,
+ *   with the emoji override of src/font/SharedGrid.zig `renderGlyph`.
  * - `placeGlyph` applies the result the way src/font/face/coretext.zig
  *   `renderGlyph` does, from the glyph's measured ink bounds.
  *
@@ -64,6 +65,18 @@ export interface ConstraintMetrics {
 
 /** Symbols without a Nerd Font rule only shrink to fit (generic.zig addGlyph). */
 const SYMBOL_FIT: GlyphConstraint = { size: 'fit' };
+
+/**
+ * Every emoji glyph (SharedGrid.zig renderGlyph): as large as its cells allow
+ * at its aspect ratio, centered, with a little padding at the sides.
+ */
+export const EMOJI_CONSTRAINT: GlyphConstraint = {
+  size: 'cover',
+  alignHorizontal: 'center',
+  alignVertical: 'center',
+  padLeft: 0.025,
+  padRight: 0.025,
+};
 
 function doesAnything(c: GlyphConstraint): boolean {
   return (
@@ -350,24 +363,39 @@ export function constraintWidth(row: ArrayLike<ConstraintCell>, x: number, cols:
   return 1;
 }
 
-const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u;
+const EMOJI_PRESENTATION = /^\p{Emoji_Presentation}/u;
 
 /**
- * Constraint for a single-codepoint cell (generic.zig addGlyph): its Nerd
- * Font rule, else `fit` for symbols. Null when the glyph is drawn unchanged,
- * and for codepoints outside this path: sprites, which have their own
- * renderer, and default-emoji-presentation codepoints, which Ghostty draws
- * from the color atlas.
+ * Whether a cell's text asks for emoji presentation (shaper/run.zig): the
+ * codepoint after the base decides (VS15 text, VS16 or a skin tone modifier
+ * emoji), else the base's default presentation. Ghostty then draws it as
+ * emoji only if the resolved glyph is in color. Canvas does not expose the
+ * resolved font, so a monochrome fallback can also receive emoji sizing.
  */
-export function glyphConstraint(cp: number): GlyphConstraint | null {
-  // Keep ordinary text out of the two range-table searches on every paint.
-  // Only codepoints have glyphs: anything else (a fraction, NaN or a value
-  // past U+10FFFF) is drawn unchanged rather than thrown on.
-  if (!(cp >= 0x2190 && cp <= 0x10ffff) || !Number.isInteger(cp) || isSprite(cp)) return null;
+function isEmojiPresentation(text: string, base: number): boolean {
+  const next = text.codePointAt(base > 0xffff ? 2 : 1);
+  if (next === 0xfe0e) return false;
+  if (next === 0xfe0f || (next !== undefined && next >= 0x1f3fb && next <= 0x1f3ff)) return true;
+  return EMOJI_PRESENTATION.test(text);
+}
+
+/**
+ * Constraint for the text of a cell: EMOJI_CONSTRAINT for emoji, else for a
+ * single codepoint its Nerd Font rule (generic.zig addGlyph), else `fit` for
+ * symbols. Null when the glyph is drawn unchanged: ordinary text, other
+ * grapheme clusters, and sprites, which have their own renderer.
+ */
+export function glyphConstraint(text: string): GlyphConstraint | null {
+  // Keep ordinary text out of the property and range-table searches on every
+  // paint: nothing below U+2190 is constrained on its own (an emoji keycap
+  // such as #\uFE0F\u20E3 is a cluster).
+  if (text.length === 1 && text.charCodeAt(0) < 0x2190) return null;
+  const cp = text.codePointAt(0);
+  if (cp === undefined) return null;
+  if (isEmojiPresentation(text, cp)) return EMOJI_CONSTRAINT;
+  if (text.length > (cp > 0xffff ? 2 : 1) || isSprite(cp)) return null;
   const constraint = getConstraint(cp) ?? (isSymbol(cp) ? SYMBOL_FIT : null);
-  if (!constraint || !doesAnything(constraint)) return null;
-  if (EMOJI_PRESENTATION.test(String.fromCodePoint(cp))) return null;
-  return constraint;
+  return constraint && doesAnything(constraint) ? constraint : null;
 }
 
 /** Canvas `measureText` ink bounds of a glyph drawn at its pen origin. */
@@ -380,6 +408,17 @@ export interface InkBounds {
   ascent: number;
   /** actualBoundingBoxDescent: distance below the baseline. */
   descent: number;
+}
+
+/**
+ * Horizontal offset of the face within its cell, added to every glyph that is
+ * not stretched (coretext.zig renderGlyph): half the difference centers it in
+ * a cell wider than the face; in a narrower cell only the fractional part is
+ * kept, for consistent subpixel positioning.
+ */
+export function faceOffsetX(metrics: Pick<ConstraintMetrics, 'cellWidth' | 'faceWidth'>): number {
+  const dx = (metrics.cellWidth - metrics.faceWidth) / 2;
+  return dx < 0 ? dx - Math.trunc(dx) : dx;
 }
 
 /** Where and how to draw a constrained glyph with `fillText(text, 0, 0)`. */
@@ -417,15 +456,8 @@ export function placeGlyph(
     cells
   );
 
-  let x = size.x;
-  if (constraint.size !== 'stretch') {
-    // Center the face in a cell wider than it; when the cell is narrower,
-    // keep only the fractional part (coretext.zig renderGlyph).
-    const dx = (metrics.cellWidth - metrics.faceWidth) / 2;
-    x += dx;
-    if (dx < 0) x -= Math.trunc(dx);
-  }
-
+  // Stretched glyphs are already placed against the cell rather than the face.
+  const x = size.x + (constraint.size === 'stretch' ? 0 : faceOffsetX(metrics));
   const scaleX = size.width / width;
   const scaleY = size.height / height;
   return {
