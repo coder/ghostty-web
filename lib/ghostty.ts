@@ -248,15 +248,12 @@ function abbreviate(value: string): string {
  */
 function decodeBase64DataUrl(url: string): Uint8Array<ArrayBuffer> | undefined {
   const comma = url.indexOf(',');
-  if (!url.startsWith('data:') || !url.slice(0, comma).endsWith(';base64')) return undefined;
+  if (comma < 0 || !/^data:/i.test(url) || !/;base64$/i.test(url.slice(0, comma))) return undefined;
   let binary: string;
   try {
-    const body = url
-      .slice(comma + 1)
-      .replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) =>
-        String.fromCharCode(Number.parseInt(hex, 16))
-      );
-    binary = atob(body);
+    const fragment = url.indexOf('#', comma + 1);
+    const body = url.slice(comma + 1, fragment < 0 ? undefined : fragment);
+    binary = atob(decodeURIComponent(body));
   } catch (e) {
     const message = abbreviate(e instanceof Error ? e.message : String(e));
     throw new Error(`Invalid base64 WASM URL ${abbreviate(url)}: ${message}`);
