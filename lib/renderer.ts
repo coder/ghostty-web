@@ -243,7 +243,8 @@ export class CanvasRenderer {
   // Host state of the cursor policy (renderer/cursor.ts). A renderer starts
   // focused, like upstream's.
   private focused = true;
-
+  // Last theme background made opaque for a block cursor's default text color
+  private opaqueBackground?: { color: string; opaque: string };
   // Cursor drawn by the frame being rendered, and by the last frame.
   private frameCursor: FrameCursor | null = null;
   private lastCursor: FrameCursor | null = null;
@@ -1087,13 +1088,15 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
-    // Sprites are drawn inside their own cell.
+    // Sprites are not redrawn into the row above: for now each sprite's ink is
+    // clipped to its own row's band, which trims a diagonal's corner overshoot
+    // (see renderCellSprite).
     if (this.isSpriteCell(cell)) return false;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
     const text = this.cellText(cell, x, y);
     const margin = 1 / this.devicePixelRatio + this.fontSize / 16;
-    const placement = this.constrainedGlyph(cell, x, line, font, text);
+    const placement = this.constrainedGlyph(x, line, font, text);
     if (placement) return placement.inkTop < margin;
     const key = `${font}\n${text}`;
     let ascent = this.inkAscents.get(key);
@@ -1128,21 +1131,18 @@ export class CanvasRenderer {
   }
 
   /**
-   * Placement of an emoji, or of a single-codepoint symbol or Nerd Font icon,
-   * scaled and aligned into its cell(s) from its measured ink
-   * (glyph-constraint.ts), or null to draw the cell's text unchanged. Without
-   * its row the glyph is limited to its own cells.
+   * Place an emoji, symbol or icon using the same neighboring cells in every
+   * paint pass. Return null for unconstrained text.
    */
   private constrainedGlyph(
-    cell: GhosttyCell,
     x: number,
-    line: readonly GhosttyCell[] | undefined,
+    line: readonly GhosttyCell[],
     font: string,
     text: string
   ): GlyphPlacement | null {
     const constraint = glyphConstraint(text);
     if (!constraint) return null;
-    const cells = line ? constraintWidth(line, x, line.length) : cell.width > 1 ? 2 : 1;
+    const cells = constraintWidth(line, x, line.length);
     return this.placeConstrained(constraint, font, text, cells);
   }
 
@@ -1247,8 +1247,8 @@ export class CanvasRenderer {
     cell: GhosttyCell,
     x: number,
     y: number,
-    colorOverride?: string,
-    line?: readonly GhosttyCell[]
+    colorOverride: string | undefined,
+    line: readonly GhosttyCell[]
   ): void {
     const metrics = this.metrics;
     const cellX = this.deviceX(x) / this.devicePixelRatio;
@@ -1334,7 +1334,7 @@ export class CanvasRenderer {
       this.renderCellSprite(cell, x, y);
     } else {
       const text = this.cellText(cell, x, y);
-      const placement = this.constrainedGlyph(cell, x, line, font, text);
+      const placement = this.constrainedGlyph(x, line, font, text);
       if (placement) {
         this.fillPlaced(text, placement, cellX, cellY);
       } else {
@@ -1402,6 +1402,12 @@ export class CanvasRenderer {
   /**
    * Draw a sprite cell in the current fill style and alpha, on the device-pixel
    * edges its background uses, so neighbouring sprites tile without seams.
+   *
+   * Temporary limitation: the sprite is drawn under its row's band clip (see
+   * renderLineBand), so ink outside the row is dropped. Solid Powerline shapes
+   * stay inside the cell and are unaffected; the light diagonals lose the
+   * slight overshoot past the cell corners that Ghostty draws into the rows
+   * above and below, and only meet the next row's diagonal at the shared edge.
    */
   private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
     const left = this.deviceX(x);
@@ -1453,13 +1459,14 @@ export class CanvasRenderer {
       // The terminal's cursor color (an opaque theme cursor or OSC 12), then a
       // theme cursor the terminal could not take (e.g. translucent), then the
       // foreground. The text under a block cursor is the theme's cursorAccent
-      // (cursor-text) or the background.
+      // (cursor-text) or the background, which upstream draws at full opacity
+      // whatever the background opacity.
       fill = colors.cursor
         ? cssColor(colors.cursor)
         : (input.cursor ?? cssColor(colors.foreground));
       text =
         input.cursorAccent ??
-        (colors.background ? cssColor(colors.background) : this.theme.background);
+        (colors.background ? cssColor(colors.background) : this.opaqueColor(this.theme.background));
     }
     return { x, y: cursor.y, cols, style, fill, text };
   }
@@ -1476,6 +1483,28 @@ export class CanvasRenderer {
       fg: cssColor(colors.foreground),
       bg: colors.background ? cssColor(colors.background) : null,
     };
+  }
+
+  /**
+   * `color` with its alpha dropped, resolved by the canvas like any fill.
+   * Opaque and invalid colors are returned unchanged.
+   */
+  private opaqueColor(color: string): string {
+    if (this.opaqueBackground?.color === color) return this.opaqueBackground.opaque;
+    const previous = this.ctx.fillStyle;
+    this.ctx.fillStyle = '#000000';
+    this.ctx.fillStyle = color;
+    const resolved = String(this.ctx.fillStyle);
+    this.ctx.fillStyle = previous;
+    // Canvas serializes a translucent sRGB color as rgba(); other color spaces
+    // keep their CSS form with a trailing "/ alpha".
+    const rgba = /^rgba\((\d+),\s*(\d+),\s*(\d+),\s*[\d.e+-]+\)$/.exec(resolved);
+    const opaque = rgba
+      ? `rgb(${rgba[1]}, ${rgba[2]}, ${rgba[3]})`
+      : resolved.replace(/\s*\/\s*[^\s/)]+\)$/, ')');
+    const result = opaque === resolved ? color : opaque;
+    this.opaqueBackground = { color, opaque: result };
+    return result;
   }
 
   /** Text color of the cell at (x, y) under a block cursor, if it is under one. */
