@@ -42,6 +42,7 @@ import type {
   ScreenPoint,
   ScreenSelection,
 } from './vt/types';
+import type { PreeditCluster } from './vt/unicode';
 
 // Re-export types for convenience
 export {
@@ -592,6 +593,16 @@ export class GhosttyTerminal {
   encodePaste(text: string): Uint8Array {
     this.assertLive();
     return this.impl.encodePaste(new TextEncoder().encode(text));
+  }
+
+  /**
+   * @internal Split `text` into the clusters it would print as now, with the
+   * cell width of each, under the live mode 2027 (grapheme clustering). For
+   * laying out an IME preedit; the terminal is unchanged.
+   */
+  measurePreedit(text: string): PreeditCluster[] {
+    this.assertLive();
+    return this.impl.measurePreedit(text);
   }
 
   /** @internal Encode a focus change for live mode 1004. */

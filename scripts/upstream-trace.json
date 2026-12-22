@@ -3,6 +3,13 @@
   "mappings": [
     {
       "kind": "native",
+      "upstream": "include/ghostty/vt/unicode.h",
+      "symbol": "size_t ghostty_unicode_grapheme_width(",
+      "target": "lib/vt/unicode.ts",
+      "targetSymbol": "function measureClusters("
+    },
+    {
+      "kind": "native",
       "upstream": "src/terminal/SelectionGesture.zig",
       "symbol": "pub fn drag(",
       "target": "lib/vt/bridge.ts",
