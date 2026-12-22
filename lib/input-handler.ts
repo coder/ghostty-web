@@ -540,8 +540,10 @@ export class InputHandler {
   private handleKeyDown(event: KeyboardEvent): void {
     if (this.isDisposed) return;
     if (!event.repeat) this.forwardedNativeKeys.delete(event.code || event.key);
-    // Text after another key is new input, never a duplicate of the last commit.
+    // A key press (keyCode 229 for an IME) starts new input: text after it is
+    // never a duplicate of an earlier commit, even when identical (Korean 가가).
     this.lastCompositionData = null;
+    this.lastBeforeInputData = null;
 
     // Ignore keydown events during composition
     // Note: Some browsers send keyCode 229 for all keys during composition
@@ -949,9 +951,10 @@ export class InputHandler {
     this.isComposing = true;
     this.compositionTarget = event.target;
     this.compositionCancelled = this.isInputEnabled?.() === false;
-    // Text before a new composition cannot duplicate what it commits.
+    // Text before a new composition is not repeated after it. lastBeforeInputData
+    // is kept: an IME may send its text as beforeinput and then commit the same
+    // text as a composition, with no key press between them.
     this.lastCompositionData = null;
-    this.lastBeforeInputData = null;
   }
 
   /**
@@ -973,13 +976,15 @@ export class InputHandler {
     this.endComposition();
 
     const data = event.data;
-    if (data && data.length > 0 && !cancelled) {
-      if (this.shouldIgnoreCompositionEnd(data)) {
-        this.cleanupCompositionTextNodes();
-        return;
+    if (data && data.length > 0) {
+      if (cancelled) {
+        // Recorded but not sent, so the IME's trailing beforeinput repeat of
+        // the discarded commit is discarded too.
+        this.recordCompositionData(data);
+      } else if (!this.shouldIgnoreCompositionEnd(data)) {
+        this.onDataCallback(data);
+        this.recordCompositionData(data);
       }
-      this.onDataCallback(data);
-      this.recordCompositionData(data);
     }
 
     this.cleanupCompositionTextNodes();

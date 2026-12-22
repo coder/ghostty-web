@@ -206,6 +206,16 @@ describe('URL Detection', () => {
     ]);
   });
 
+  test('Unicode letters continue a URL until a separator, including adjacent prose', async () => {
+    const urls = [
+      'https://例え.jp/ページ',
+      'https://example.com/docsを参照',
+      'https://example.com查看',
+    ];
+    const links = await getLinks(urls.join(' '));
+    expect(links?.map((link) => link.text)).toEqual(urls);
+  });
+
   test('detects an IPv4-mapped IPv6 host', async () => {
     const url = 'http://[::ffff:127.0.0.1]:8080/';
     const links = await getLinks(`Serving ${url}`);
