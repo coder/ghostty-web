@@ -436,6 +436,7 @@ describe('InputHandler', () => {
         inputElement as any
       );
 
+      container.dispatchEvent(createCompositionEvent('compositionstart', ''));
       container.dispatchEvent(createCompositionEvent('compositionend', '你好'));
       inputElement.dispatchEvent(createBeforeInputEvent('insertText', '你好'));
 
@@ -459,9 +460,86 @@ describe('InputHandler', () => {
       );
 
       inputElement.dispatchEvent(createBeforeInputEvent('insertText', '你好'));
+      container.dispatchEvent(createCompositionEvent('compositionstart', ''));
       container.dispatchEvent(createCompositionEvent('compositionend', '你好'));
 
       expect(dataReceived).toEqual(['你好']);
+    });
+
+    test('identical commits separated by a key press are each sent', () => {
+      const inputElement = createMockContainer();
+      new InputHandler(
+        ghostty,
+        container as any,
+        (data) => dataReceived.push(data),
+        () => {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        inputElement as any
+      );
+      // Chromium's Korean IME: a keyCode 229 keydown precedes each commit.
+      const imeKey = () =>
+        simulateKey(container, { ...createKeyEvent('', 'Unidentified'), keyCode: 229 } as any);
+      const compose = (text: string) => {
+        imeKey();
+        container.dispatchEvent(createCompositionEvent('compositionstart', ''));
+        container.dispatchEvent(createCompositionEvent('compositionupdate', text));
+      };
+      const commitComposition = (text: string) => {
+        imeKey();
+        container.dispatchEvent(createCompositionEvent('compositionend', text));
+      };
+
+      compose('가');
+      commitComposition('가');
+      imeKey();
+      inputElement.dispatchEvent(createBeforeInputEvent('insertText', '가'));
+      compose('가');
+      commitComposition('가');
+
+      expect(dataReceived).toEqual(['가', '가', '가']);
+    });
+
+    test('committed composition text is cleared from the input element after the composition', async () => {
+      const inputElement = Object.assign(createMockContainer(), { value: '' });
+      new InputHandler(
+        ghostty,
+        container as any,
+        (data) => dataReceived.push(data),
+        () => {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        inputElement as any
+      );
+      const composition = (type: 'compositionstart' | 'compositionend', data: string) =>
+        container.dispatchEvent({ ...createCompositionEvent(type, data), target: inputElement });
+      const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+      composition('compositionstart', '');
+      inputElement.value = '안';
+      composition('compositionend', '안');
+      await nextTask();
+      expect(inputElement.value).toBe('');
+
+      // A composition that starts before the clear keeps its text until it ends.
+      composition('compositionstart', '');
+      inputElement.value = '녕';
+      composition('compositionend', '녕');
+      composition('compositionstart', '');
+      inputElement.value = '녕하';
+      await nextTask();
+      expect(inputElement.value).toBe('녕하');
+      composition('compositionend', '하');
+
+      // Text placed by someone else (the context menu's copy text) is kept.
+      inputElement.value = 'selected';
+      await nextTask();
+      expect(inputElement.value).toBe('selected');
+      expect(dataReceived).toEqual(['안', '녕', '하']);
     });
 
     test('focus leaving a composition without compositionend clears it and later keys are sent', () => {
