@@ -182,6 +182,17 @@ describe('URL Detection', () => {
     ]);
   });
 
+  test('matches a bracketed IPv6 literal only as the host', async () => {
+    const links = await getLinks(
+      'http://example.com/page[1] http://host[::1]:80/x http://[::1]/a[::2]'
+    );
+    expect(links?.map((link) => [link.text, link.range.start.x, link.range.end.x])).toEqual([
+      ['http://example.com/page', 0, 22],
+      ['http://host', 27, 37],
+      ['http://[::1]/a', 49, 62],
+    ]);
+  });
+
   test('detects magnet: URLs', async () => {
     const links = await getLinks('Download magnet:?xt=urn:btih:abc123');
     expect(links).toBeDefined();

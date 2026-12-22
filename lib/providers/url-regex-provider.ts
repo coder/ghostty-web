@@ -36,13 +36,14 @@ interface TextCell {
 export class UrlRegexProvider implements ILinkProvider {
   /**
    * URL regex pattern
-   * Matches common protocols followed by valid URL characters or a bracketed
-   * IPv6 host with an optional port. Word characters are Unicode-aware, like
-   * `\w` in Ghostty's native URL matcher (src/config/url.zig).
+   * Matches common protocols followed by valid URL characters. A bracketed
+   * IPv6 host with an optional port may only directly follow the scheme.
+   * Word characters are Unicode-aware, like `\w` in Ghostty's native URL
+   * matcher (src/config/url.zig).
    * Excludes file paths (no ./ or ../ or bare /)
    */
   private static readonly URL_REGEX =
-    /(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)(?:\[[:0-9a-f]+\](?::[0-9]+)?|[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%])+/giu;
+    /(?:(?:https?|ftp|ssh|git|gemini|gopher):\/\/(?:\[[0-9a-f]*:[:0-9a-f]+\])?|(?:mailto|tel|magnet|news):)[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%]*/giu;
 
   /**
    * Characters to strip from end of URLs
@@ -91,7 +92,7 @@ export class UrlRegexProvider implements ILinkProvider {
         (clippedStart && UrlRegexProvider.URL_RUN.test(text.slice(0, match.index)));
 
       // Skip if URL is too short (e.g., just "http://")
-      if (url.length > 8 && !clipped) {
+      if (url.length > 8 && !/^[a-z]+:\/\/$/i.test(url) && !clipped) {
         const first = cells[owners[match.index]];
         const last = cells[owners[match.index + url.length - 1]];
         const start: IBufferCellPosition = { x: first.x, y: first.y };
@@ -119,7 +120,9 @@ export class UrlRegexProvider implements ILinkProvider {
    * Text of the soft-wrapped rows around `y`, with the index of the cell that
    * owns each UTF-16 code unit. A cell's text is its whole grapheme cluster;
    * wide-glyph spacers contribute none. `clippedStart` / `clippedEnd` report
-   * that MAX_WRAPPED_CELLS stopped the scan inside an unbroken wrapped run.
+   * that the scan stopped inside an unbroken wrapped run: at MAX_WRAPPED_CELLS,
+   * or (start only) at a continuation row whose previous row is gone, such as
+   * one pruned from scrollback.
    */
   private wrappedText(
     y: number,
@@ -143,7 +146,10 @@ export class UrlRegexProvider implements ILinkProvider {
         break;
       }
       const prev = buffer.getLine(rows[0].y - 1);
-      if (!prev) break;
+      if (!prev) {
+        clippedStart = true;
+        break;
+      }
       rows.unshift({ y: rows[0].y - 1, line: prev });
       budget -= prev.length;
       if (this.hasBlank(prev)) break;
