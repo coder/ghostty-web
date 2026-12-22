@@ -159,6 +159,52 @@ describe('keyboard: text, layouts and composition', () => {
       expect(data).toEqual(['é']);
     }));
 
+  test('a cancelled composition drops its trailing beforeinput; later repeats are sent', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      const textarea = container.querySelector('textarea')!;
+      const imeKey = () => key(container, { key: 'Unidentified', code: '', keyCode: 229 });
+      const insertText = (text: string) =>
+        textarea.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: text,
+          })
+        );
+      const composition = (type: 'compositionstart' | 'compositionend', text: string) => {
+        // This Happy DOM version aliases CompositionEvent to Event and drops data.
+        const event = new Event(type, { bubbles: true });
+        Object.defineProperty(event, 'data', { value: text });
+        container.dispatchEvent(event);
+      };
+      const cancels = {
+        reset: () => term.reset(),
+        reenable: () => {
+          term.options.disableStdin = true;
+          term.options.disableStdin = false;
+        },
+      };
+      for (const [name, cancel] of Object.entries(cancels)) {
+        imeKey();
+        composition('compositionstart', '');
+        cancel();
+        imeKey();
+        composition('compositionend', '가');
+        // Android IMEs repeat a commit as beforeinput text after compositionend.
+        insertText('가');
+        expect(data, name).toEqual([]);
+      }
+      // A key press starts new input: the same syllable typed again is sent.
+      imeKey();
+      insertText('가');
+      imeKey();
+      composition('compositionstart', '');
+      imeKey();
+      composition('compositionend', '가');
+      expect(data).toEqual(['가', '가']);
+    }));
+
   test('a printable keydown and its beforeinput send the text once', () =>
     withTerminal({}, ({ container, data }) => {
       key(container, { key: 'a', code: 'KeyA' });

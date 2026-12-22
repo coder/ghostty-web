@@ -7,8 +7,8 @@
 
 import { hasSprite, renderSprite } from '../../lib/font/sprite/face';
 import { UPSTREAM_METRICS, atlasSlot, upstreamAtlas } from '../../lib/font/sprite/testdata/atlas';
-import { THEME, expect, expectProbe, test } from './support/fixture';
-import { hexAt } from './support/pixels';
+import { THEME, expect, expectProbe, expectSameCells, test } from './support/fixture';
+import { type Image, type Rect, hexAt, inkCount, parseHex, uniformColor } from './support/pixels';
 
 interface GlyphDiff {
   cp: string;
@@ -138,6 +138,26 @@ test('a Powerline sprite fills its cell on device-pixel edges in the foreground 
   );
 });
 
+test('faint corners, crosses and quadrants have uniform coverage at intersections', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 5, rows: 2 });
+  await term.writeAndSettle('\x1b[?25l\x1b[2;31m┌┼▛');
+  const { image, grid } = await term.capture();
+  for (let col = 0; col < 3; col++) {
+    const colors = new Set<string>();
+    for (let y = 0; y < Math.round(grid.cellH); y++) {
+      for (let x = Math.round(col * grid.cellW); x < Math.round((col + 1) * grid.cellW); x++) {
+        colors.add(hexAt(image, x, y));
+      }
+    }
+    // One foreground shade throughout, even where the stroke rectangles overlap.
+    expect(colors.delete(THEME.background)).toBe(true);
+    expect(colors.size).toBe(1);
+    expect(colors.has(THEME.red)).toBe(false);
+  }
+});
+
 test('Claude Code logo quadrants tile exact device pixels in the terminal', async ({ harness }) => {
   const logo = [
     '\u2590\u259b\u2588\u2588\u2588\u259c\u258c',
@@ -197,3 +217,147 @@ test('Claude Code logo quadrants tile exact device pixels in the terminal', asyn
     `cell widths ${[...widths]}`
   ).toBe(true);
 });
+
+/** Pixels in `rect` that are neither `a`, `b` nor a blend of the two, within `tolerance` per channel. */
+function offBlend(image: Image, rect: Rect, a: string, b: string, tolerance = 3): string[] {
+  const from = parseHex(a);
+  const to = parseHex(b);
+  // Blend weights come from the channel where the two colours differ most.
+  const ch = [0, 1, 2].reduce((best, c) =>
+    Math.abs(to[c] - from[c]) > Math.abs(to[best] - from[best]) ? c : best
+  );
+  const off: string[] = [];
+  for (let y = rect.y0; y < rect.y1; y++) {
+    for (let x = rect.x0; x < rect.x1; x++) {
+      const i = (y * image.width + x) * 4;
+      const t = Math.min(1, Math.max(0, (image.data[i + ch] - from[ch]) / (to[ch] - from[ch])));
+      const blended = [0, 1, 2].every(
+        (c) => Math.abs(image.data[i + c] - (from[c] + t * (to[c] - from[c]))) <= tolerance
+      );
+      if (!blended) off.push(`${x},${y}:${hexAt(image, x, y)}`);
+    }
+  }
+  return off;
+}
+
+for (const dpr of [1.25, 1.5]) {
+  test.describe(`at fractional DPR ${dpr}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+
+    test('a Powerline wedge meets its coloured neighbours on shared device-pixel edges', async ({
+      harness,
+    }) => {
+      expect(harness.info.dpr, 'page-dpr').toStrictEqual(dpr);
+      const term = await harness.create({ cols: 8, rows: 2 });
+      // A prompt segment change: a red segment, the wedge in red on the blue
+      // segment's background, then the blue segment.
+      await term.writeAndSettle('\x1b[?25l\x1b[1;2H\x1b[41m  \x1b[31;44m\ue0b0\x1b[0;44m  \x1b[0m');
+      const { image, grid } = await term.capture();
+      const edge = (col: number) => Math.round(col * grid.cellW);
+      const bottom = Math.round(grid.cellH);
+      const left = edge(3);
+      const right = edge(4);
+      // Rows where the wedge's slanted edges stay clear of its first column.
+      const slant = Math.ceil(bottom / (2 * (right - left))) + 1;
+      const column = (x: number, y0: number, y1: number) =>
+        uniformColor(image, { x0: x, x1: x + 1, y0, y1 });
+      await expectProbe(
+        'wedge-pixels',
+        {
+          redSegmentLastColumn: column(left - 1, 0, bottom),
+          wedgeFirstColumn: column(left, slant, bottom - slant),
+          wedgeCentre: hexAt(image, left + Math.floor((right - left) / 2), Math.floor(bottom / 2)),
+          wedgeTopRight: hexAt(image, right - 1, 0),
+          wedgeBottomRight: hexAt(image, right - 1, bottom - 1),
+          blueSegmentFirstColumn: column(right, 0, bottom),
+          rowBelow: uniformColor(image, { x0: left, x1: right, y0: bottom, y1: bottom + 1 }),
+        },
+        {
+          redSegmentLastColumn: THEME.red,
+          wedgeFirstColumn: THEME.red,
+          wedgeCentre: THEME.red,
+          wedgeTopRight: THEME.blue,
+          wedgeBottomRight: THEME.blue,
+          blueSegmentFirstColumn: THEME.blue,
+          rowBelow: THEME.background,
+        },
+        image
+      );
+      // No seam or default-background gap anywhere across the segments: every
+      // pixel is red, blue or an anti-aliased blend of the two.
+      await expectProbe(
+        'segments-red-blue-only',
+        offBlend(
+          image,
+          { x0: edge(1), x1: edge(6), y0: 0, y1: bottom },
+          THEME.red,
+          THEME.blue
+        ).slice(0, 8),
+        [],
+        image
+      );
+    });
+
+    test('diagonals in adjacent rows meet at the shared row edge and repaint per row', async ({
+      harness,
+    }) => {
+      expect(harness.info.dpr, 'page-dpr').toStrictEqual(dpr);
+      const term = await harness.create({ cols: 9, rows: 4 });
+      // A backslash continued one column right in the next row, and a slash
+      // continued one column left: each pair joins at a shared cell corner.
+      await term.writeAndSettle(
+        '\x1b[?25l\x1b[31m\x1b[2;2H\ue0b9\x1b[3;3H\ue0b9\x1b[2;7H\ue0bb\x1b[3;6H\ue0bb\x1b[0m'
+      );
+      await term.park();
+      await term.render(true);
+      const first = await term.capture();
+      const { grid } = first;
+      const edgeX = (col: number) => Math.round(col * grid.cellW);
+      const join = Math.round(2 * grid.cellH);
+      // Ink in the last device row above the join and the first row below it,
+      // on the side of the corner each diagonal arrives from.
+      const joins = (image: Image) => {
+        const ink = (x0: number, y0: number) =>
+          inkCount(image, { x0, x1: x0 + 2, y0, y1: y0 + 1 }, THEME.background) > 0;
+        const back = edgeX(2);
+        const slash = edgeX(6);
+        return {
+          backslashAbove: ink(back - 2, join - 1),
+          backslashBelow: ink(back, join),
+          slashAbove: ink(slash, join - 1),
+          slashBelow: ink(slash - 2, join),
+        };
+      };
+      const joined = {
+        backslashAbove: true,
+        backslashBelow: true,
+        slashAbove: true,
+        slashBelow: true,
+      };
+      await expectProbe('diagonal-joins', joins(first.image), joined, first.image);
+      // Repainting either row alone keeps both halves of each join.
+      for (const [label, change] of [
+        ['upper', '\x1b[2;9HX'],
+        ['lower', '\x1b[3;9HX'],
+      ] as const) {
+        await term.write(`${change}\x1b[1;1H`);
+        await term.render(false);
+        const incremental = await term.capture();
+        await term.render(true);
+        const full = await term.capture();
+        await expectSameCells(
+          `${label}-incremental-equals-full`,
+          incremental.image,
+          full.image,
+          full.grid
+        );
+        await expectProbe(
+          `${label}-diagonal-joins`,
+          joins(incremental.image),
+          joined,
+          incremental.image
+        );
+      }
+    });
+  });
+}

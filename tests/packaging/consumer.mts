@@ -1,14 +1,19 @@
 // Compiled against the extracted npm tarball, not the source tree.
 import {
   FitAddon,
+  type GhosttyCell,
   type IDisposable,
   type ITerminalOptions,
   type ProgramStatus,
   SearchAddon,
   Terminal,
+  UnderlineStyle,
   type VTWriteResult,
   init,
 } from 'ghostty-web';
+
+const underline: GhosttyCell['underline_style'] = UnderlineStyle.CURLY;
+console.log(underline);
 
 const options: ITerminalOptions = { cols: 80, rows: 24, cursorBlink: false };
 await init();
