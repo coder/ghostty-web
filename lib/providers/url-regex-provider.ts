@@ -43,7 +43,7 @@ export class UrlRegexProvider implements ILinkProvider {
    * Excludes file paths (no ./ or ../ or bare /)
    */
   private static readonly URL_REGEX =
-    /(?:https?:\/\/|mailto:|ftp:\/\/|ssh:\/\/|git:\/\/|tel:|magnet:|gemini:\/\/|gopher:\/\/|news:)(?:\[[:0-9a-f]+\](?::[0-9]+)?[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%]*|[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%]+)/giu;
+    /(?:(?:https?|ftp|ssh|git|gemini|gopher):\/\/(?:\[[0-9a-f]*:[:0-9a-f]+\])?|(?:mailto|tel|magnet|news):)[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%]*/giu;
 
   /**
    * Characters to strip from end of URLs
@@ -92,7 +92,7 @@ export class UrlRegexProvider implements ILinkProvider {
         (clippedStart && UrlRegexProvider.URL_RUN.test(text.slice(0, match.index)));
 
       // Skip if URL is too short (e.g., just "http://")
-      if (url.length > 8 && !clipped) {
+      if (url.length > 8 && !/^[a-z]+:\/\/$/i.test(url) && !clipped) {
         const first = cells[owners[match.index]];
         const last = cells[owners[match.index + url.length - 1]];
         const start: IBufferCellPosition = { x: first.x, y: first.y };

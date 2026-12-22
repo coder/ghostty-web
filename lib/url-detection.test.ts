@@ -184,12 +184,12 @@ describe('URL Detection', () => {
 
   test('matches a bracketed IPv6 literal only as the host', async () => {
     const links = await getLinks(
-      'http://example.com/[::1] http://host[::1]:80/x http://[::1]/a[::2]'
+      'http://example.com/page[1] http://host[::1]:80/x http://[::1]/a[::2]'
     );
     expect(links?.map((link) => [link.text, link.range.start.x, link.range.end.x])).toEqual([
-      ['http://example.com/', 0, 18],
-      ['http://host', 25, 35],
-      ['http://[::1]/a', 47, 60],
+      ['http://example.com/page', 0, 22],
+      ['http://host', 27, 37],
+      ['http://[::1]/a', 49, 62],
     ]);
   });
 

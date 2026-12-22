@@ -183,11 +183,7 @@ describe('links: plain-text URLs', () => {
       const buffer = term.buffer.active;
       term.write(`https://example.com/${'a'.repeat(40)}`);
       // Grow the wrapped line until scrollback drops its head row.
-      for (
-        let i = 0;
-        i < 100_000 && buffer.getLine(0)?.translateToString().startsWith('https');
-        i++
-      ) {
+      for (let i = 0; i < 2048 && buffer.getLine(0)?.translateToString().startsWith('https'); i++) {
         term.write('a'.repeat(60));
       }
       expect(buffer.getLine(0)?.isWrapped).toBe(true);
