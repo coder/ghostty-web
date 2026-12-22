@@ -110,17 +110,6 @@ export interface FontMetrics {
   width: number; // Character cell width in CSS pixels
   height: number; // Character cell height in CSS pixels
   baseline: number; // Distance from top to text baseline
-  /**
-   * Primary face metrics that size symbols and Nerd Font icons (Ghostty
-   * Metrics.zig face_width, face_height, face_y, icon_height and
-   * icon_height_single), in CSS pixels. When absent the cell box stands in
-   * for the face and icon heights follow Ghostty's defaults.
-   */
-  faceWidth?: number;
-  faceHeight?: number;
-  faceY?: number;
-  iconHeight?: number;
-  iconHeightSingle?: number;
 }
 
 // ============================================================================
@@ -897,23 +886,18 @@ export class CanvasRenderer {
   private constraintMetrics(): ConstraintMetrics {
     const m = this.metrics;
     if (this.glyphMetrics?.source === m) return this.glyphMetrics.value;
-    const faceHeight = m.faceHeight ?? m.height;
-    let iconHeightSingle = m.iconHeightSingle;
-    if (iconHeightSingle === undefined) {
-      const font = this.ctx.font;
-      this.ctx.font = `${this.fontSize}px ${this.fontFamily}`;
-      const cap = this.ctx.measureText('H').actualBoundingBoxAscent;
-      this.ctx.font = font;
-      iconHeightSingle = Number.isFinite(cap) && cap > 0 ? (2 * cap + faceHeight) / 3 : faceHeight;
-    }
+    const font = this.ctx.font;
+    this.ctx.font = `${this.fontSize}px ${this.fontFamily}`;
+    const cap = this.ctx.measureText('H').actualBoundingBoxAscent;
+    this.ctx.font = font;
     const value: ConstraintMetrics = {
       cellWidth: m.width,
       cellHeight: m.height,
-      faceWidth: m.faceWidth ?? m.width,
-      faceHeight,
-      faceY: m.faceY ?? 0,
-      iconHeight: m.iconHeight ?? faceHeight,
-      iconHeightSingle,
+      faceWidth: m.width,
+      faceHeight: m.height,
+      faceY: 0,
+      iconHeight: m.height,
+      iconHeightSingle: Number.isFinite(cap) && cap > 0 ? (2 * cap + m.height) / 3 : m.height,
     };
     this.glyphMetrics = { source: m, value };
     this.glyphPlacements.clear();
