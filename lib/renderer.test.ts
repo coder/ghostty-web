@@ -1331,10 +1331,14 @@ describe('text decorations', () => {
         const columns = Array.from({ length: w }, (_, dx) => inked(dx));
         if (underline === UnderlineStyle.CURLY) {
           // One continuous wave, peaking at the center, one amplitude above the
-          // edges, raised as needed to end inside the cell (no sprite padding).
+          // edges. Without sprite padding it ends inside the cell: flattened
+          // to at most half height, then raised.
           expect(columns.every((ys) => ys.length > 0)).toBe(true);
-          const amplitude = w / Math.PI;
           const h = rows.length;
+          const amplitude = Math.min(
+            w / Math.PI,
+            Math.max(h - t - m.underlinePosition, w / Math.PI / 2)
+          );
           const waveTop = Math.min(m.underlinePosition, h - amplitude - t);
           const peak = Math.min(...columns[Math.floor(w / 2)]);
           const edgeTop = Math.min(...columns[0]);
@@ -1363,6 +1367,28 @@ describe('text decorations', () => {
       } finally {
         renderer.dispose();
       }
+    }
+  });
+
+  test('a curly underline that would leave the cell flattens instead of rising into the text', () => {
+    const dpr = 2;
+    const { renderer, model, screen } = setup(dpr, 1, 1);
+    try {
+      const cell = deviceCell(dpr);
+      const w = cell.width;
+      const t = cell.underlineThickness;
+      // Room below the underline for a half-height wave but not a full one.
+      const underlinePosition = Math.ceil(cell.height - t - (0.75 * w) / Math.PI);
+      (renderer as unknown as { cell: CellMetrics }).cell = { ...cell, underlinePosition };
+      screen.cursor.visible = false;
+      screen.put(0, 0, ' ', { fg: RED, underline: UnderlineStyle.CURLY });
+      renderer.render(screen, true);
+      const rows = mask(model, 0, 0, dpr, RED);
+      const firstInked = rows.findIndex((line) => /[^.]/.test(line));
+      // The stroke's top half-thickness may reach above the position, no more.
+      expect(firstInked).toBeGreaterThanOrEqual(Math.floor(underlinePosition - t / 2));
+    } finally {
+      renderer.dispose();
     }
   });
 
