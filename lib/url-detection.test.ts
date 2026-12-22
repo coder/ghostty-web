@@ -45,6 +45,30 @@ function getLinks(lineText: string): Promise<ILink[] | undefined> {
 }
 
 describe('URL Detection', () => {
+  test('standalone providers follow continuation flags without a native terminal', () => {
+    const lines = ['https://exam', 'ple.com/path', 'not-part'];
+    const provider = new UrlRegexProvider({
+      buffer: {
+        active: {
+          getLine(y) {
+            const row = lines[y];
+            if (!row) return undefined;
+            return {
+              length: row.length,
+              isWrapped: y === 1,
+              getCell: (x) => ({ getCodepoint: () => row.charCodeAt(x) }),
+            };
+          },
+        },
+      },
+    });
+    for (const y of [0, 1]) {
+      provider.provideLinks(y, (links) =>
+        expect(links?.map((link) => link.text)).toEqual(['https://example.com/path'])
+      );
+    }
+  });
+
   test('detects HTTPS URLs', async () => {
     const links = await getLinks('Visit https://github.com for code');
     expect(links).toBeDefined();
@@ -169,6 +193,34 @@ describe('URL Detection', () => {
     expect(links).toBeDefined();
     expect(links?.length).toBe(1);
     expect(links?.[0].text).toBe('tel:+1234567890');
+  });
+
+  test('detects bracketed IPv6 hosts with ports, paths and trailing punctuation', async () => {
+    const links = await getLinks(
+      'Serving (http://[::]:8000/) at https://[2001:db8::1]/api?q=1. or http://[::1]'
+    );
+    expect(links?.map((link) => [link.text, link.range.start.x, link.range.end.x])).toEqual([
+      ['http://[::]:8000/', 9, 25],
+      ['https://[2001:db8::1]/api?q=1', 31, 59],
+      ['http://[::1]', 65, 76],
+    ]);
+  });
+
+  test('detects an IPv4-mapped IPv6 host', async () => {
+    const url = 'http://[::ffff:127.0.0.1]:8080/';
+    const links = await getLinks(`Serving ${url}`);
+    expect(links?.map((link) => link.text)).toEqual([url]);
+  });
+
+  test('matches a bracketed IPv6 literal only as the host', async () => {
+    const links = await getLinks(
+      'http://example.com/page[1] http://host[::1]:80/x http://[::1]/a[::2]'
+    );
+    expect(links?.map((link) => [link.text, link.range.start.x, link.range.end.x])).toEqual([
+      ['http://example.com/page', 0, 22],
+      ['http://host', 27, 37],
+      ['http://[::1]/a', 49, 62],
+    ]);
   });
 
   test('detects magnet: URLs', async () => {

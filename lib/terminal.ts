@@ -34,6 +34,7 @@ import type {
   IUnicodeVersionProvider,
 } from './interfaces';
 import { LinkDetector } from './link-detector';
+import { isBuiltInLink } from './providers/link-activation';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
 import { CanvasRenderer, DEFAULT_THEME } from './renderer';
@@ -96,10 +97,11 @@ export class Terminal implements ITerminalCore {
   // Link detection system
   private linkDetector?: LinkDetector;
   private currentHoveredLink?: ILink;
+  private hoveredLinkTop = 0;
   private mouseMoveThrottleTimeout?: number;
   private pendingMouseMove?: MouseEvent;
   private hoverGeneration = 0;
-  private linkPress?: { revision: number; top: number } | null;
+  private linkPress?: { x: number; y: number; revision: number; top: number } | null;
 
   // Event emitters
   private dataEmitter = new EventEmitter<string>();
@@ -242,7 +244,9 @@ export class Terminal implements ITerminalCore {
       convertEol: options.convertEol ?? false,
       disableStdin: options.disableStdin ?? false,
       win32InputMode: options.win32InputMode ?? false,
+      linkActivation: options.linkActivation ?? 'modifier',
       onLinkActivate: options.onLinkActivate,
+      copyOnSelect: options.copyOnSelect ?? true,
       autoFocus: options.autoFocus ?? true,
       smoothScrollDuration: options.smoothScrollDuration ?? 0, // Deprecated: native-parity scrolling is immediate
     };
@@ -291,8 +295,10 @@ export class Terminal implements ITerminalCore {
         if (newValue) this.inputHandler?.cancelComposition();
         break;
       case 'win32InputMode':
+      case 'linkActivation':
       case 'onLinkActivate':
-        // Input handler and link providers check these options dynamically
+      case 'copyOnSelect':
+        // Input handler, link providers and selection manager check these options dynamically
         // No action needed
         break;
 
@@ -1853,7 +1859,10 @@ export class Terminal implements ITerminalCore {
       .then((link) => {
         if (generation !== this.hoverGeneration || !this.linkFrameIsCurrent(position)) return;
         // Update hover state for cursor changes and click handling
-        if (link !== this.currentHoveredLink) {
+        if (link === this.currentHoveredLink) {
+          // A cached link can move within the viewport without changing identity.
+          if (!link || top === this.hoveredLinkTop) return;
+        } else {
           // Notify old link we're leaving
           this.currentHoveredLink?.hover?.(false);
 
@@ -1871,29 +1880,30 @@ export class Terminal implements ITerminalCore {
           if (this.canvas) {
             this.canvas.style.cursor = cursorStyle;
           }
+        }
 
-          // Update renderer for underline (for regex URLs without hyperlink_id)
-          if (this.renderer) {
-            if (link) {
-              const startViewportY = link.range.start.y - top;
-              const endViewportY = link.range.end.y - top;
+        this.hoveredLinkTop = top;
+        if (this.renderer) {
+          if (link) {
+            const startViewportY = link.range.start.y - top;
+            const endViewportY = link.range.end.y - top;
 
-              // Only show underline if link is visible in viewport
-              if (startViewportY < this.rows && endViewportY >= 0) {
-                this.renderer.setHoveredLinkRange({
-                  startX: link.range.start.x,
-                  startY: Math.max(0, startViewportY),
-                  endX: link.range.end.x,
-                  endY: Math.min(this.rows - 1, endViewportY),
-                });
-              } else {
-                this.renderer.setHoveredLinkRange(null);
-              }
+            // Only show underline if link is visible in viewport. A wrapped
+            // link clipped by the viewport covers whole rows at the clipped edge.
+            if (startViewportY < this.rows && endViewportY >= 0) {
+              this.renderer.setHoveredLinkRange({
+                startX: startViewportY < 0 ? 0 : link.range.start.x,
+                startY: Math.max(0, startViewportY),
+                endX: endViewportY >= this.rows ? this.cols - 1 : link.range.end.x,
+                endY: Math.min(this.rows - 1, endViewportY),
+              });
             } else {
               this.renderer.setHoveredLinkRange(null);
             }
-            this.rendererThread?.wakeup();
+          } else {
+            this.renderer.setHoveredLinkRange(null);
           }
+          this.rendererThread?.wakeup();
         }
       })
       .catch((err) => {
@@ -1953,8 +1963,16 @@ export class Terminal implements ITerminalCore {
 
     const position = this.linkPosition(e);
     if (!position || !this.linkDetector) return;
+    // A plain click opens a built-in link only if it is a click in place: a
+    // press seen on this frame and cell, and no text selected by it.
+    const inPlace =
+      press?.x === position.x &&
+      press.y === position.y &&
+      press.top === position.top &&
+      !this.hasSelection();
     const link = await this.linkDetector.getLinkAt(position.x, position.top + position.y);
     if (link && this.linkFrameIsCurrent(position)) {
+      if (isBuiltInLink(link) && !e.ctrlKey && !e.metaKey && !inPlace) return;
       // Activate link
       link.activate(e);
 

@@ -7,7 +7,7 @@
  * de-duplicated per cell, Shift reserved for local selection by default, and a single
  * tracking mode where any reset turns reporting off.
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { SearchAddon, type Terminal } from '../../lib/index';
 import { measureFontAs, setWindowDpr } from '../../lib/test-helpers';
 import { trackTimers, withTerminal } from './support/terminal';
@@ -396,6 +396,44 @@ describe('mouse: drag ownership', () => {
     }));
 });
 
+describe('mouse: copy on select', () => {
+  test('copyOnSelect gates only the copy on release, not events, explicit copy or OSC 52', () =>
+    session(async ({ term, mouse }) => {
+      const copied: Promise<string>[] = [];
+      const write = spyOn(navigator.clipboard, 'write').mockImplementation(async (items) => {
+        copied.push(items[0].getType('text/plain').then((blob) => blob.text()));
+      });
+      try {
+        const selections: string[] = [];
+        const osc52: string[] = [];
+        term.onSelectionChange(() => selections.push(term.getSelection()));
+        term.onClipboardWrite((text) => osc52.push(text));
+        term.write('alpha\r\nbravo\r\ncharlie');
+        // Separate rows keep consecutive presses from counting as a multi-click.
+        const drag = (row: number) => {
+          mouse('mousedown', 1, row, { buttons: 1 });
+          mouse('mousemove', 4, row, { buttons: 1 });
+          mouse('mouseup', 4, row);
+        };
+
+        expect(term.options.copyOnSelect).toBe(true);
+        drag(1);
+        term.options.copyOnSelect = false;
+        drag(2);
+        expect(term.copySelection()).toBe(true);
+        term.write(`\x1b]52;c;${btoa('osc')}\x07`);
+        term.options.copyOnSelect = true;
+        drag(3);
+
+        expect(selections).toEqual(['alp', 'bra', 'cha']);
+        expect(await Promise.all(copied)).toEqual(['alp', 'bra', 'cha']);
+        expect(osc52).toEqual(['osc']);
+      } finally {
+        write.mockRestore();
+      }
+    }));
+});
+
 describe('mouse: X10 reports and onBinary', () => {
   test('UTF-8 (1005) reports are text; raw X10 bytes are withheld without a binary subscriber', () =>
     session(
@@ -560,6 +598,7 @@ describe('mouse: link activation', () => {
       opened: unknown[][];
       activated: [string, string][];
       click: (col: number, row: number, init?: MouseEventInit) => Promise<void>;
+      mouse: Session['mouse'];
     }) => Promise<void>
   ): Promise<void> {
     const originalOpen = window.open;
@@ -580,7 +619,7 @@ describe('mouse: link activation', () => {
           mouse('click', col, row, { button: 0, ...init });
           await new Promise<void>((resolve) => setImmediate(resolve));
         };
-        await body({ term, data, opened, activated, click });
+        await body({ term, data, opened, activated, click, mouse });
       });
     } finally {
       window.open = originalOpen;
@@ -623,5 +662,100 @@ describe('mouse: link activation', () => {
       await click(10, 1, { ctrlKey: true, shiftKey: true });
       expect(data).toEqual([]);
       expect(activated).toEqual([['https://example.com/a', 'ctrl']]);
+    }));
+
+  test("linkActivation 'click' opens allowed built-in links on a plain click", () =>
+    withLinks(async ({ term, opened, activated, click }) => {
+      expect(term.options.linkActivation).toBe('modifier');
+      term.options.linkActivation = 'click';
+      await click(10, 1);
+      await click(2, 2);
+      await click(2, 3);
+      await click(10, 1, { shiftKey: true });
+      await click(10, 1, { altKey: true });
+      await click(10, 1, { metaKey: true });
+      expect(activated).toEqual([
+        ['https://example.com/a', 'none'],
+        ['https://example.com/b', 'none'],
+        ['https://example.com/a', 'meta'],
+      ]);
+
+      term.options.onLinkActivate = undefined;
+      await click(2, 2);
+      term.options.linkActivation = 'modifier';
+      await click(10, 1);
+      expect(opened).toEqual([['https://example.com/b', '_blank', 'noopener,noreferrer']]);
+    }));
+
+  test("linkActivation 'click' ignores drags, selections, stale clicks and tracked mice", () =>
+    withLinks(async ({ term, data, activated, click, mouse }) => {
+      term.options.linkActivation = 'click';
+      const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+      // A drag that selects text and ends on the link.
+      mouse('mousedown', 6, 1, { button: 0, buttons: 1 });
+      mouse('mousemove', 12, 1, { buttons: 1 });
+      mouse('mouseup', 12, 1, { button: 0 });
+      mouse('click', 12, 1, { button: 0 });
+      await settle();
+      expect(term.hasSelection()).toBe(true);
+      // Pressed on one link, released on another.
+      mouse('mousedown', 10, 1, { button: 0, buttons: 1 });
+      mouse('mouseup', 2, 2, { button: 0 });
+      mouse('click', 2, 2, { button: 0 });
+      // A click without a press on this terminal.
+      mouse('click', 10, 1, { button: 0 });
+      await settle();
+      expect(activated).toEqual([]);
+      // The second click of a double-click selects a word and does not open again.
+      await click(20, 1);
+      await click(20, 1);
+      expect(term.hasSelection()).toBe(true);
+      expect(activated).toEqual([['https://example.com/a', 'none']]);
+
+      activated.length = 0;
+      // Ctrl/Cmd+click still opens after a drag, as with 'modifier'.
+      mouse('mousedown', 6, 1, { button: 0, buttons: 1, ctrlKey: true });
+      mouse('mousemove', 12, 1, { buttons: 1, ctrlKey: true });
+      mouse('mouseup', 12, 1, { button: 0, ctrlKey: true });
+      mouse('click', 12, 1, { button: 0, ctrlKey: true });
+      await settle();
+      expect(activated).toEqual([['https://example.com/a', 'ctrl']]);
+
+      activated.length = 0;
+      term.write(SGR);
+      await click(10, 1);
+      await click(10, 1, { shiftKey: true });
+      expect(data).toEqual(['\x1b[<0;10;1M', '\x1b[<0;10;1m']);
+      expect(activated).toEqual([]);
+    }));
+
+  test("linkActivation 'click' leaves custom provider activation unchanged", () =>
+    withLinks(async ({ term, activated, mouse }) => {
+      term.options.linkActivation = 'click';
+      const custom: MouseEvent[] = [];
+      term.registerLinkProvider({
+        provideLinks: (y, done) =>
+          done(
+            y === 3
+              ? [
+                  {
+                    text: 'custom',
+                    range: { start: { x: 10, y }, end: { x: 19, y } },
+                    activate: (event) => custom.push(event),
+                  },
+                ]
+              : undefined
+          ),
+      });
+      term.write('\r\n          custom');
+      mouse('mousedown', 11, 4, { button: 0, buttons: 1 });
+      mouse('mousemove', 16, 4, { buttons: 1 });
+      mouse('mouseup', 16, 4, { button: 0 });
+      mouse('click', 16, 4, { button: 0 });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(term.hasSelection()).toBe(true);
+      expect(custom).toHaveLength(1);
+      expect(activated).toEqual([]);
     }));
 });

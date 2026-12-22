@@ -99,6 +99,7 @@ const REQUIRED_EXPORTS = {
   ghostty_selection_gesture_event_free: 1,
   ghostty_selection_gesture_event_set: 3,
   ghostty_selection_gesture_event: 4,
+  ghostty_terminal_select_line: 3,
   ghostty_search_new: 3,
   ghostty_search_free: 1,
   ghostty_search_set: 3,
@@ -292,6 +293,7 @@ function resolveLayout(r: Resolver) {
     'GhosttyPaste',
     'GhosttyTerminalWriteStop',
     'GhosttyClipboardWriteReply',
+    'GhosttyTerminalSelectLineOptions',
   ]) {
     r.sized(t);
   }
@@ -494,6 +496,15 @@ function resolveLayout(r: Resolver) {
     selection: {
       size: r.size('GhosttySelection'),
       ...r.struct('GhosttySelection', { start: gridRefSize, end: gridRefSize, rectangle: 1 }),
+    },
+    selectLine: {
+      size: r.size('GhosttyTerminalSelectLineOptions'),
+      ...r.struct('GhosttyTerminalSelectLineOptions', {
+        ref: gridRefSize,
+        whitespace: 4,
+        whitespace_len: 4,
+        semantic_prompt_boundary: 1,
+      }),
     },
     gestureType: r.enums('GhosttySelectionGestureEventType', [
       'PRESS',
