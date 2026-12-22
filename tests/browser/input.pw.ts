@@ -183,6 +183,8 @@ test('soft-keyboard commits and IME compositions reach the application once from
         .evaluate((host) => Array.from(host.childNodes).filter((n) => n.nodeType === 3).length),
       `${target}-text-nodes`
     ).toBe(0);
+    // Nor in the hidden textarea, where an IME could recompose and resend it.
+    await expect(page.locator('.host textarea'), `${target}-textarea-value`).toHaveValue('');
   }
 });
 
