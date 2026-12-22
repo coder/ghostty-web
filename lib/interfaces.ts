@@ -80,7 +80,10 @@ export interface ITheme {
    * terminal's foreground color.
    */
   cursor?: string;
-  /** Color of the text under a block cursor. Unset, the terminal's background color. */
+  /**
+   * Color of the text under a block cursor. Unset, the terminal's background
+   * color at full opacity.
+   */
   cursorAccent?: string;
   selectionBackground?: string;
   selectionForeground?: string;
