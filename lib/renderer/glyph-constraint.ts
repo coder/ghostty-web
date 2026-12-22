@@ -263,6 +263,8 @@ function alignedX(
 }
 
 function inRanges(ranges: readonly number[], stride: number, cp: number): number {
+  // Only integers are codepoints; a fraction inside a run would match it.
+  if (!Number.isInteger(cp)) return -1;
   let lo = 0;
   let hi = ranges.length / stride - 1;
   while (lo <= hi) {
@@ -359,7 +361,9 @@ const EMOJI_PRESENTATION = /\p{Emoji_Presentation}/u;
  */
 export function glyphConstraint(cp: number): GlyphConstraint | null {
   // Keep ordinary text out of the two range-table searches on every paint.
-  if (cp < 0x2190 || isSprite(cp)) return null;
+  // Only codepoints have glyphs: anything else (a fraction, NaN or a value
+  // past U+10FFFF) is drawn unchanged rather than thrown on.
+  if (!(cp >= 0x2190 && cp <= 0x10ffff) || !Number.isInteger(cp) || isSprite(cp)) return null;
   const constraint = getConstraint(cp) ?? (isSymbol(cp) ? SYMBOL_FIT : null);
   if (!constraint || !doesAnything(constraint)) return null;
   if (EMOJI_PRESENTATION.test(String.fromCodePoint(cp))) return null;

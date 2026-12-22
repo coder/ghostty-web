@@ -186,6 +186,13 @@ describe('glyphConstraint', () => {
     expect(glyphConstraint(0xe0b0)).toBeNull(); // Powerline sprite
     expect(glyphConstraint(0x1f600)).toBeNull(); // emoji presentation
   });
+
+  test('draws values that are not codepoints unchanged instead of throwing', () => {
+    for (const cp of [0x2190 + 0.5, 0xea61 + 0.5, Number.NaN, 0x110000, Number.POSITIVE_INFINITY]) {
+      expect(glyphConstraint(cp)).toBeNull();
+      expect(getConstraint(cp)).toBeNull();
+    }
+  });
 });
 
 describe('placeGlyph', () => {
