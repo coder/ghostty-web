@@ -233,13 +233,47 @@ function tracePath(ctx: Context2D, path: readonly PathCommand[]): void {
  * drawn at full opacity on a scratch surface and composited once, so strokes
  * that overlap (the centre of a cross) are not darker than the rest of the
  * glyph. Whole-pixel rects that share no pixel (braille dots) already give
- * that result when drawn directly, so they skip the scratch surface.
+ * that result when drawn directly. Overlapping opaque whole-pixel rects (box
+ * drawing) are filled once as one path. Neither needs the scratch surface.
  */
 export function drawSprite(ctx: CanvasRenderingContext2D, ops: readonly SpriteOp[]): void {
-  if (ctx.globalAlpha < 1 && ops.length > 1 && !isDisjointRects(ops) && drawComposited(ctx, ops)) {
-    return;
+  if (ctx.globalAlpha < 1 && ops.length > 1 && !isDisjointRects(ops)) {
+    const rects = opaqueRectPath(ops);
+    if (rects) {
+      ctx.fill(rects);
+      return;
+    }
+    if (drawComposited(ctx, ops)) return;
   }
   replay(ctx, ops);
+}
+
+const isWholePixelRect = (op: SpriteOp): op is Extract<SpriteOp, { kind: 'rect' }> =>
+  op.kind === 'rect' && [op.x, op.y, op.width, op.height].every(Number.isInteger);
+
+/** Per operation list (the renderer caches them), its opaque rects as one path. */
+const opaqueRectPaths = new WeakMap<readonly SpriteOp[], Path2D | null>();
+
+/**
+ * One path of every rect when all operations are opaque whole-pixel rects,
+ * else null (also without Path2D). Its nonzero fill covers each pixel once
+ * however the rects overlap, without anti-aliasing at whole-pixel edges.
+ */
+function opaqueRectPath(ops: readonly SpriteOp[]): Path2D | null {
+  let path = opaqueRectPaths.get(ops);
+  if (path !== undefined) return path;
+  path = null;
+  if (
+    typeof Path2D !== 'undefined' &&
+    ops.every((op) => isWholePixelRect(op) && op.alpha === 255)
+  ) {
+    path = new Path2D();
+    for (const op of ops as readonly Extract<SpriteOp, { kind: 'rect' }>[]) {
+      path.rect(op.x, op.y, op.width, op.height);
+    }
+  }
+  opaqueRectPaths.set(ops, path);
+  return path;
 }
 
 /** Per operation list (the renderer caches them), whether it is disjoint rects. */
@@ -254,8 +288,7 @@ function isDisjointRects(ops: readonly SpriteOp[]): boolean {
   if (disjoint !== undefined) return disjoint;
   disjoint = ops.every(
     (a, i) =>
-      a.kind === 'rect' &&
-      [a.x, a.y, a.width, a.height].every(Number.isInteger) &&
+      isWholePixelRect(a) &&
       ops
         .slice(0, i)
         .every(
