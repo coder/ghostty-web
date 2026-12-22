@@ -1,5 +1,3 @@
-/*! Ghostty ports: Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors. MIT licensed. */
-
 /**
  * Public API for @cmux/ghostty-terminal
  *
