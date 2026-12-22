@@ -1533,6 +1533,19 @@ describe('cursor', () => {
     ]);
     // No native background: the canvas theme's.
     expect(paint(plain, { ...colors, background: null })[1]).toEqual(BACKGROUND);
+    // A translucent or transparent theme background: its color at full opacity.
+    const unset = { ...colors, background: null };
+    expect(paint({ ...plain, background: 'rgba(32, 64, 96, 0.5)' }, unset)[1]).toEqual([
+      32, 64, 96,
+    ]);
+    expect(paint({ ...plain, background: 'rgba(0, 0, 0, 0)' }, unset)[1]).toEqual([0, 0, 0]);
+    // An explicit translucent cursorAccent is drawn as given, over the cursor.
+    const translucent = {
+      ...plain,
+      background: 'rgba(0, 0, 0, 0)',
+      cursorAccent: 'rgba(255, 255, 255, 0.5)',
+    };
+    expect(paint(translucent, unset)[1]).toEqual([128, 128.5, 129]);
   });
 });
 

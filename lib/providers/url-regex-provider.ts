@@ -17,6 +17,8 @@ export class UrlRegexProvider implements ILinkProvider {
   /**
    * A bracketed IPv6 host may only directly follow the scheme. Word characters
    * are Unicode-aware, like `\w` in Ghostty's native matcher (src/config/url.zig).
+   * This supports internationalized URLs but also includes adjacent prose when
+   * there is no separator. Use OSC 8 to specify an exact destination.
    */
   private static readonly URL_REGEX =
     /(?:(?:https?|ftp|ssh|git|gemini|gopher):\/\/(?:\[[0-9a-f]*:[:.0-9a-f]+\])?|(?:mailto|tel|magnet|news):)[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\-.~:/?#@!$&*+,;=%]*/giu;
