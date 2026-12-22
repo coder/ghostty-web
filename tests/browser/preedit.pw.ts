@@ -240,6 +240,34 @@ test('cancelling, blurring or resetting ends a composition from either focus tar
   }
 });
 
+test('a terminal in a shadow root takes the caret from a page selection and commits once', async ({
+  harness,
+}) => {
+  const page = harness.page;
+  const term = await harness.create({ cols: 8, rows: 2, shadowRoot: true });
+  await page.click('#outside');
+  await page.evaluate(() => getSelection()!.selectAllChildren(document.getElementById('outside')!));
+  await focus(term, 'container');
+  expect(
+    await page.locator('.host').evaluate((host) => {
+      const selection = getSelection()!;
+      const sink = host.querySelector('span[aria-hidden="true"]')!;
+      return {
+        inSink: selection.anchorNode === sink,
+        atEnd: selection.anchorOffset === sink.childNodes.length,
+        collapsed: selection.isCollapsed,
+      };
+    })
+  ).toEqual({ inSink: true, atEnd: true, collapsed: true });
+  await term.clearEvents();
+  const input = await ime(page);
+  await input.compose('가');
+  await input.commit('가');
+  await harness.frame();
+  expect((await term.events()).data).toEqual(['가']);
+  await term.dispose();
+});
+
 test('repeated identical commits are each sent', async ({ harness }) => {
   for (const target of TARGETS) {
     const term = await harness.create({ cols: 8, rows: 2 });

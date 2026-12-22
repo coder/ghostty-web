@@ -9,6 +9,7 @@
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { type CellMetrics, deriveMetrics } from './font/metrics';
+import { LOGO, blockInk } from './font/sprite/testdata/blocks';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import type { ITheme } from './interfaces';
 import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
@@ -1537,12 +1538,20 @@ describe('cursor', () => {
     ]);
     // No native background: the canvas theme's.
     expect(paint(plain, { ...colors, background: null })[1]).toEqual(BACKGROUND);
-    // A translucent or transparent theme background: its color at full opacity.
+    // A translucent theme background: its color at full opacity.
     const unset = { ...colors, background: null };
     expect(paint({ ...plain, background: 'rgba(32, 64, 96, 0.5)' }, unset)[1]).toEqual([
       32, 64, 96,
     ]);
-    expect(paint({ ...plain, background: 'rgba(0, 0, 0, 0)' }, unset)[1]).toEqual([0, 0, 0]);
+    // A transparent one has no color: black or white, whichever contrasts with
+    // the fill (here the dark foreground, with no cursor color set anywhere).
+    const clear = { ...plain, background: 'rgba(0, 0, 0, 0)' };
+    expect(paint(clear, unset)).toEqual([
+      [1, 2, 3],
+      [255, 255, 255],
+    ]);
+    expect(paint(clear, { ...unset, cursor: { r: 255, g: 0, b: 0 } })[1]).toEqual([0, 0, 0]);
+    expect(paint({ ...clear, cursor: 'rgba(255, 255, 255, 0.5)' }, unset)[1]).toEqual([0, 0, 0]);
     // An explicit translucent cursorAccent is drawn as given, over the cursor.
     const translucent = {
       ...plain,
@@ -1843,36 +1852,6 @@ describe('symbol and icon constraints', () => {
 });
 
 describe('sprites', () => {
-  // Claude Code's logo: half, full and quadrant blocks tiled as pixel art.
-  const LOGO = [
-    ' \u2590\u259b\u2588\u2588\u2588\u259c\u258c',
-    '\u259d\u259c\u2588\u2588\u2588\u2588\u2588\u259b\u2598',
-    '  \u2598\u2598 \u259d\u259d',
-  ];
-
-  /**
-   * Ink of a block or quadrant at a device pixel of a w x h cell, by Ghostty's
-   * rounding: the first half ends at round(size / 2) and the second starts at
-   * size - round(size / 2), so halves overlap by a pixel at odd sizes.
-   */
-  function blockInk(char: string, px: number, py: number, w: number, h: number): boolean {
-    const left = px < Math.round(w / 2);
-    const right = px >= w - Math.round(w / 2);
-    const top = py < Math.round(h / 2);
-    const bottom = py >= h - Math.round(h / 2);
-    const quads: Record<string, boolean> = {
-      ' ': false,
-      '\u2588': true,
-      '\u258c': left,
-      '\u2590': right,
-      '\u2598': left && top,
-      '\u259d': right && top,
-      '\u259b': (left && top) || (right && top) || (left && bottom),
-      '\u259c': (left && top) || (right && top) || (right && bottom),
-    };
-    return quads[char];
-  }
-
   test('block and quadrant pixel art fills exact device pixels at odd and fractional cell sizes', () => {
     for (const dpr of [1, 1.25, 1.5, 2]) {
       const { renderer, model, screen } = setup(dpr, 10, 4);
