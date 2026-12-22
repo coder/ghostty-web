@@ -654,6 +654,7 @@ export class Terminal implements ITerminalCore {
       // that an absolutely positioned textarea precedes, dropping its commit.
       parent.insertBefore(this.compositionSink, this.canvas);
       this.browserSurface.listen(parent, 'focus', this.handleContainerFocus);
+      this.browserSurface.listen(parent, 'mousedown', this.handleContainerPress);
 
       // Focus textarea on interaction - preventDefault before focus
       // Desktop: mousedown
@@ -1464,6 +1465,19 @@ export class Terminal implements ITerminalCore {
   /** Put the focused container's caret in the composition sink. */
   private handleContainerFocus = (e: Event): void => {
     if (e.target === this.element) this.placeContainerCaret();
+  };
+
+  /**
+   * A press on the container itself (its padding, not a child) would put the
+   * caret at the press point, outside the composition sink, where an IME
+   * inserts its text into the container's layout. Focus it with the caret in
+   * the sink instead, whether or not it already has focus.
+   */
+  private handleContainerPress = (e: Event): void => {
+    if (e.target !== this.element) return;
+    e.preventDefault();
+    if (this.activeElement() === this.element) this.placeContainerCaret();
+    else this.element.focus();
   };
 
   private placeContainerCaret(): void {
