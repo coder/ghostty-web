@@ -150,6 +150,111 @@ test('a wide character advances two cells', async ({ harness }) => {
   ).toStrictEqual(true);
 });
 
+/**
+ * U+2460 (circled digit one) is missing from the primary DejaVu Sans Mono, so
+ * Chromium draws it from a font installed in the pinned image, wider than a
+ * cell. As a symbol it fits into one cell unless a blank cell follows it.
+ */
+test('a fallback symbol fits one cell before a character and may use a following space', async ({
+  harness,
+}) => {
+  const symbol = '\u2460';
+  const { family, sizePx, measuredAdvance } = harness.info.font;
+  const fontFamily = `${family}, monospace`;
+  const natural = await harness.page.evaluate(
+    ([text, font]) => {
+      const ctx = document.createElement('canvas').getContext('2d');
+      if (!ctx) throw new Error('no 2d context');
+      ctx.font = font;
+      const m = ctx.measureText(text);
+      return { ink: m.actualBoundingBoxLeft + m.actualBoundingBoxRight, advance: m.width };
+    },
+    [symbol, `${sizePx}px ${fontFamily}`] as const
+  );
+  const draw = async (next: string) => {
+    const term = await harness.create({ cols: 12, rows: 3, fontFamily, fontSize: sizePx });
+    await term.writeAndSettle(`${symbol}${next}${PARK_CURSOR}`);
+    const { width } = await term.cellMetrics();
+    const { image, grid } = await term.capture();
+    await term.dispose();
+    const ink = (col: number) => inkCount(image, cellInterior(grid, 0, col), THEME.background);
+    return { width, ink: [ink(0), ink(1), ink(2)] };
+  };
+  // A no-break space has no ink but is not blank, so only the symbol can draw in cell 1.
+  const beforeCharacter = await draw('\u00a0');
+  const beforeSpace = await draw(' ');
+  const { width } = beforeSpace;
+  expect(
+    {
+      fallback: natural.advance !== measuredAdvance,
+      overflowsOneCell: natural.ink > width,
+      fitsTwoCells: natural.ink < 2 * width,
+    },
+    'fallback-glyph-premise'
+  ).toStrictEqual({ fallback: true, overflowsOneCell: true, fitsTwoCells: true });
+  expect(
+    {
+      oneCell: beforeCharacter.ink.map((n) => n > 0),
+      twoCells: beforeSpace.ink.map((n) => n > 0),
+    },
+    'cells-with-symbol-ink'
+  ).toStrictEqual({ oneCell: [true, false, false], twoCells: [true, true, false] });
+});
+
+/**
+ * A face that loads after the first paint changes the ink of U+2460 while the
+ * font string and the cell size stay the same (the face covers only U+2460).
+ * The remeasure on `loadingdone` must place the symbol from its new ink, as a
+ * terminal created after the load does.
+ */
+test('a symbol face loaded after the first paint places the symbol from its new ink', async ({
+  harness,
+}) => {
+  const { family, sizePx } = harness.info.font;
+  const options = {
+    cols: 12,
+    rows: 3,
+    fontFamily: `GhosttyLateSymbol, ${family}, monospace`,
+    fontSize: sizePx,
+  };
+  const text = `\u2460\u00a0${PARK_CURSOR}`;
+  const term = await harness.create(options);
+  await term.writeAndSettle(text);
+  const before = await term.capture();
+  const cellBefore = await term.cellMetrics();
+  const status = await harness.page.evaluate(async () => {
+    // FreeSerif is installed in the pinned browser image.
+    const face = new FontFace('GhosttyLateSymbol', 'local("FreeSerif")', {
+      unicodeRange: 'U+2460',
+    });
+    const done = new Promise((resolve) => {
+      document.fonts.addEventListener('loadingdone', resolve, { once: true });
+    });
+    (document.fonts as unknown as { add(face: FontFace): void }).add(face);
+    await face.load();
+    await done;
+    return face.status;
+  });
+  await term.settle();
+  const after = await term.capture();
+  const reference = await harness.create(options);
+  await reference.writeAndSettle(text);
+  const expected = await reference.capture();
+  expect({ status, cell: await term.cellMetrics() }, 'late-face-keeps-cell').toStrictEqual({
+    status: 'loaded',
+    cell: cellBefore,
+  });
+  expect(
+    diffCells(before.image, expected.image, before.grid, {
+      channelTolerance: 0,
+      maxPixelsPerCell: 0,
+      cells: ['0:0'],
+    }),
+    'late-face-changes-ink'
+  ).toStrictEqual(['0:0']);
+  await expectSameCells('late-face-placed-from-new-ink', after.image, expected.image, after.grid);
+});
+
 test('a combining mark renders as one cluster, like the precomposed form', async ({ harness }) => {
   const combined = await harness.create({ cols: 12, rows: 3 });
   await combined.writeAndSettle(`e\u0301${PARK_CURSOR}`);
