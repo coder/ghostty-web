@@ -11,6 +11,7 @@
  */
 
 import { type CellMetrics, type DecorationMetrics, measureCellMetrics } from './font/metrics';
+import { spriteBounds } from './font/sprite/canvas';
 import { type SpriteOp, drawSprite, hasSprite, renderSprite } from './font/sprite/face';
 import type { ITheme } from './interfaces';
 import { type CursorStyle, cursorRects, cursorStyle as cursorStyleFor } from './renderer/cursor';
@@ -333,8 +334,9 @@ export class CanvasRenderer {
   // size or remeasure) also drops glyphPlacements (see constraintMetrics)
   private glyphMetrics?: { source: CellMetrics; value: ConstraintMetrics };
 
-  // Sprite drawing operations per codepoint and device-pixel cell size
-  private sprites = new Map<string, readonly SpriteOp[]>();
+  // Sprite drawing operations per codepoint and device-pixel cell size, with
+  // the top of their geometry relative to the cell
+  private sprites = new Map<string, { ops: readonly SpriteOp[]; inkTop: number }>();
 
   // Selection manager (for rendering selection)
   private selectionManager?: SelectionManager;
@@ -1141,10 +1143,9 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
-    // Sprites are not redrawn into the row above: for now each sprite's ink is
-    // clipped to its own row's band, which trims a diagonal's corner overshoot
-    // (see renderCellSprite).
-    if (this.isSpriteCell(cell)) return false;
+    // Diagonals and outlined Powerline angles can extend above the cell.
+    // Clipped strokes such as the half circles stay within their clip.
+    if (this.isSpriteCell(cell)) return this.cellSprite(cell, x, y).inkTop < 0;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
     const text = this.cellText(cell, x, y);
@@ -1455,13 +1456,24 @@ export class CanvasRenderer {
   /**
    * Draw a sprite cell in the current fill style and alpha, on the device-pixel
    * edges its background uses, so neighbouring sprites tile without seams.
-   *
-   * Temporary limitation: the sprite is drawn under its row's band clip (see
-   * renderLineBand), so ink outside the row is dropped. Solid Powerline shapes
-   * stay inside the cell. Light diagonals and outlined angles (U+E0B1 and
-   * U+E0B3) lose the stroke ends that extend past the top and bottom edges.
    */
   private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
+    const { ops, left, top } = this.cellSprite(cell, x, y);
+    this.ctx.save();
+    try {
+      this.ctx.setTransform(1, 0, 0, 1, left, top);
+      drawSprite(this.ctx, ops);
+    } finally {
+      this.ctx.restore();
+    }
+  }
+
+  /** A sprite cell's cached operations and the device pixel of its top-left. */
+  private cellSprite(
+    cell: GhosttyCell,
+    x: number,
+    y: number
+  ): { ops: readonly SpriteOp[]; inkTop: number; left: number; top: number } {
     const left = this.deviceX(x);
     const top = this.deviceY(y);
     const metrics = {
@@ -1471,19 +1483,14 @@ export class CanvasRenderer {
     };
     const width = this.deviceX(x + cell.width) - left;
     const key = `${cell.codepoint}:${metrics.width}:${width}:${metrics.height}:${metrics.boxThickness}`;
-    let ops = this.sprites.get(key);
-    if (ops === undefined) {
-      ops = renderSprite(cell.codepoint, metrics, width) ?? [];
+    let sprite = this.sprites.get(key);
+    if (sprite === undefined) {
+      const ops = renderSprite(cell.codepoint, metrics, width) ?? [];
+      sprite = { ops, inkTop: spriteBounds(ops)?.y0 ?? 0 };
       if (this.sprites.size >= 4096) this.sprites.clear();
-      this.sprites.set(key, ops);
+      this.sprites.set(key, sprite);
     }
-    this.ctx.save();
-    try {
-      this.ctx.setTransform(1, 0, 0, 1, left, top);
-      drawSprite(this.ctx, ops);
-    } finally {
-      this.ctx.restore();
-    }
+    return { ...sprite, left, top };
   }
 
   /**
