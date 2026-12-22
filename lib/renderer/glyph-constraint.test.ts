@@ -208,6 +208,12 @@ describe('faceOffsetX', () => {
     expect(faceOffsetX(METRICS)).toBeCloseTo(0.2, 12);
     expect(faceOffsetX({ cellWidth: 9, faceWidth: 11.5 })).toBeCloseTo(-0.25, 12);
   });
+
+  test('does not match invalid codepoints to a constraint table entry', () => {
+    for (const cp of [0x2190 + 0.5, 0xea61 + 0.5, Number.NaN, 0x110000, Number.POSITIVE_INFINITY]) {
+      expect(getConstraint(cp)).toBeNull();
+    }
+  });
 });
 
 describe('placeGlyph', () => {
