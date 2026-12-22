@@ -200,13 +200,17 @@ export class FitAddon implements ITerminalAddon {
     // Prefer the untransformed content height if it agrees with clientHeight
     // to within rounding (a horizontal scrollbar can consume actual space).
     let contentHeight = Number.parseFloat(elementStyle.height);
-    if (elementStyle.boxSizing === 'border-box') {
+    const borderBox = elementStyle.boxSizing === 'border-box';
+    if (borderBox) {
       contentHeight -=
         padding +
         Number.parseFloat(elementStyle.borderTopWidth) +
         Number.parseFloat(elementStyle.borderBottomWidth);
     }
-    if (Math.abs(contentHeight - availableHeight) <= 0.5) {
+    // Border-box height and both padding edges can each be quantized by
+    // a layout unit (1/60 or 1/64 CSS px) before style serialization.
+    const layoutError = borderBox ? 3 / 60 : 0;
+    if (Math.abs(contentHeight - availableHeight) <= 0.5 + layoutError) {
       availableHeight = contentHeight;
       // Layout can quantize the canvas itself (403.2px becomes 403.1875px).
       // Restore only the current grid, never round up to an extra row.
@@ -215,8 +219,8 @@ export class FitAddon implements ITerminalAddon {
       if (
         canvas &&
         gridHeight > contentHeight &&
-        gridHeight - contentHeight < 0.5 &&
-        Number.parseFloat(window.getComputedStyle(canvas).height) <= contentHeight
+        gridHeight - contentHeight <= 1 / 60 + layoutError &&
+        Number.parseFloat(window.getComputedStyle(canvas).height) <= contentHeight + layoutError
       ) {
         availableHeight = gridHeight;
       }

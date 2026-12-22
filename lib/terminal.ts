@@ -356,7 +356,7 @@ export class Terminal implements ITerminalCore {
    * Handle font changes (fontSize or fontFamily)
    * Updates canvas size to match new font metrics and forces a full re-render
    */
-  private handleFontChange(): void {
+  private handleFontChange(notifyMetrics = false): void {
     if (!this.renderer || !this.wasmTerm || !this.canvas) return;
 
     // Clear any active selection since pixel positions have changed
@@ -367,10 +367,15 @@ export class Terminal implements ITerminalCore {
     // The renderer sizes the canvas for the new metrics: CSS size, backing
     // store in device pixels and the matching context transform.
     this.renderer.resize(this.cols, this.rows);
-    this.syncNativeCellSize();
-
-    // Force full re-render with new font, keeping the scrollbar's current state
-    this.render(true);
+    this.syncNativeCellSize(false);
+    // Resizing cleared the canvas. A throwing mode 2048 listener must not
+    // leave it blank or suppress the refit after a web font loads.
+    try {
+      this.processTerminalResponses();
+    } finally {
+      this.render(true);
+      if (notifyMetrics) this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
+    }
   }
 
   /**
@@ -870,8 +875,7 @@ export class Terminal implements ITerminalCore {
       this.render(true);
       return;
     }
-    this.handleFontChange();
-    this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
+    this.handleFontChange(true);
   }
 
   /**
@@ -1478,7 +1482,7 @@ export class Terminal implements ITerminalCore {
   /** Focus the hidden textarea on canvas mousedown/touchend. */
   private handleCanvasPointerFocus = (e: Event): void => {
     e.preventDefault();
-    this.textarea?.focus();
+    this.textarea?.focus({ preventScroll: true });
   };
 
   /** Put the focused container's caret in the composition sink. */

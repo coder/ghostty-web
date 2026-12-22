@@ -610,6 +610,23 @@ test('a DPR change with the same device cell notifies layout without releasing a
   expect(changes).toBe(1);
 });
 
+test('a throwing resize-report listener does not suppress a font-load repaint or refit', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, frame, draws } = await open();
+  term.write('\x1b[?2048h');
+  frame();
+  draws.length = 0;
+  let changes = 0;
+  term.onFontMetricsChange(() => changes++);
+  term.onData(() => {
+    throw new Error('report failed');
+  });
+  cleanup.push(measureFontAs(0.8, 0.9, 0.3));
+  expect(() => term.remeasureFont()).toThrow('report failed');
+  expect({ changes, full: draws.map((draw) => draw.full) }).toEqual({ changes: 1, full: [true] });
+});
+
 test('a throwing resize-report listener does not suppress DPR notifications', async () => {
   cleanup.push(setWindowDpr(1));
   const { term, frame } = await open();

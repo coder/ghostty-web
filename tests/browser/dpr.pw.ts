@@ -85,6 +85,21 @@ test('a display scale change resizes the canvas backing store once', async ({ ha
   }
 });
 
+test('fractional border-box padding does not shrink an auto-height terminal', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 80, rows: 24 });
+  const rows = await harness.page.evaluate((id) => {
+    const host = document.querySelector<HTMLElement>('.host')!;
+    host.style.cssText = 'width: 800px; box-sizing: border-box; padding: 5.3px';
+    return Array.from({ length: 3 }, () => {
+      window.__ghosttyHarness.fit(id);
+      return window.__ghosttyHarness.viewport(id).rows;
+    });
+  }, term.id);
+  expect(rows).toEqual([24, 24, 24]);
+});
+
 test.describe('fractional layout height', () => {
   test.use({ deviceScaleFactor: 1.25 });
 
