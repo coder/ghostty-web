@@ -1103,6 +1103,9 @@ describe('incremental frames', () => {
         renderer.render(screen, false);
         return repainted.splice(0);
       };
+      // Clipped Powerline half circles do not spill into the next row.
+      screen.put(2, 1, '\ue0b5\ue0b7');
+      expect(frame()).toEqual([1, 2]);
       // A new diagonal's overhang reaches the band below.
       screen.put(2, 1, '\u2572');
       expect(frame()).toEqual([1, 2, 3]);
