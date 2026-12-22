@@ -278,8 +278,13 @@ export class CanvasRenderer {
   private glyphMetrics?: { source: CellMetrics; value: ConstraintMetrics };
 
   // Sprite drawing operations per codepoint and device-pixel cell size, with
-  // the top of their geometry relative to the cell
-  private sprites = new Map<string, { ops: readonly SpriteOp[]; inkTop: number }>();
+  // their overflow at the top and bottom of the cell.
+  private sprites = new Map<
+    string,
+    { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean }
+  >();
+  // Only diagonal and curved joins need to be replayed in the band below.
+  private readonly downwardSprites = new Map<number, number[]>();
 
   // Selection manager (for rendering selection)
   private selectionManager?: SelectionManager;
@@ -714,11 +719,9 @@ export class CanvasRenderer {
       this.previousHoveredLinkRange = this.hoveredLinkRange;
     }
 
-    // Determine which row bands to repaint. A band's pixels depend only on its
-    // own row and on the row below it, whose tall glyphs (accents, Devanagari
-    // vowel signs, box drawing) overflow upward into it (see renderLine). So a
-    // changed row repaints its own band and the band above it; untouched bands
-    // already hold exactly what a full redraw would paint.
+    // Tall text overflows upward. Sprite joins can also extend down into the
+    // next band, which we invalidate as we paint rows from top to bottom.
+    if (forceAll) this.downwardSprites.clear();
     const repaint: boolean[] = new Array(dims.rows).fill(false);
     for (let y = 0; y < dims.rows; y++) {
       // When scrolled, always force render all lines since we're showing scrollback
@@ -753,7 +756,9 @@ export class CanvasRenderer {
       }
       const line = this.frameLine(y);
       if (line) {
+        const hadSpill = this.downwardSprites.delete(y);
         this.renderLine(line, y, dims.cols);
+        if (y + 1 < dims.rows && (hadSpill || this.downwardSprites.has(y))) repaint[y + 1] = true;
         if (painted) painted.end = y;
         else painted = { start: y, end: y };
       }
@@ -905,13 +910,24 @@ export class CanvasRenderer {
     this.ctx.clip();
     this.ctx.setTransform(this.devicePixelRatio, 0, 0, this.devicePixelRatio, 0, 0);
 
+    // Restore the previous row's overhang after clearing this band's background.
+    const spill = this.downwardSprites.get(y - 1);
+    if (spill) {
+      const above = this.frameLine?.(y - 1);
+      if (above) {
+        for (const x of spill) {
+          this.renderCellText(above[x], x, y - 1, this.cursorTextColor(x, y - 1), above);
+        }
+      }
+    }
+
     // PASS 2: Draw all cell text and decorations
     // Now text can safely extend beyond cell boundaries (for complex scripts)
     this.renderLineText(line, y);
     if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange, true);
 
     // PASS 3: Tall glyphs of the row below that reach up into this band.
-    // (Downward overflow is not drawn: a top-to-bottom repaint always erased it.)
+    // Ordinary text, unlike diagonal sprites, never overflows downward.
     const below = this.frameLine?.(y + 1);
     if (below) {
       for (let x = 0; x < below.length; x++) {
@@ -932,12 +948,17 @@ export class CanvasRenderer {
 
   /** Draw a line's text and decorations (pass 2), in CSS pixels. */
   private renderLineText(line: GhosttyCell[], y: number): void {
+    let spill: number[] | undefined;
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
       if (this.underPreedit(cell, x, y)) continue;
-      this.renderCellText(cell, x, y, this.cursorTextColor(x, y), line);
+      if (this.renderCellText(cell, x, y, this.cursorTextColor(x, y), line)) {
+        spill ??= [];
+        spill.push(x);
+      }
     }
+    if (spill) this.downwardSprites.set(y, spill);
   }
 
   /**
@@ -1165,7 +1186,7 @@ export class CanvasRenderer {
   }
 
   /**
-   * Render a cell's text and decorations (Pass 2 of two-pass rendering)
+   * Draw a cell and return whether its sprite extends into the next band.
    * Selection foreground color is applied here to match the selection background.
    */
   private renderCellText(
@@ -1174,14 +1195,14 @@ export class CanvasRenderer {
     y: number,
     colorOverride?: string,
     line?: readonly GhosttyCell[]
-  ): void {
+  ): boolean {
     const metrics = this.metrics;
     const cellX = this.deviceX(x) / this.devicePixelRatio;
     const cellY = this.deviceY(y) / this.devicePixelRatio;
 
     // Skip rendering if invisible
     if (cell.flags & CellFlags.INVISIBLE) {
-      return;
+      return false;
     }
 
     // Check if this cell is selected
@@ -1255,8 +1276,9 @@ export class CanvasRenderer {
     const textY = cellY + metrics.baseline;
 
     this.ctx.fillStyle = textColor;
+    let spillsBelow = false;
     if (this.isSpriteCell(cell)) {
-      this.renderCellSprite(cell, x, y);
+      spillsBelow = this.renderCellSprite(cell, x, y);
     } else {
       const text = this.cellText(cell, x, y);
       const placement = this.constrainedGlyph(cell, x, line, font, text);
@@ -1289,6 +1311,7 @@ export class CanvasRenderer {
     if (faint) {
       this.ctx.globalAlpha = 1.0;
     }
+    return spillsBelow;
   }
 
   /** Whether a cell belongs to the hovered OSC 8 hyperlink or regex link range. */
@@ -1340,12 +1363,13 @@ export class CanvasRenderer {
    * Draw a sprite cell in the current fill style and alpha, on the device-pixel
    * edges its background uses, so neighbouring sprites tile without seams.
    */
-  private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
-    const { ops, left, top } = this.cellSprite(cell, x, y);
+  private renderCellSprite(cell: GhosttyCell, x: number, y: number): boolean {
+    const { ops, left, top, spillsBelow } = this.cellSprite(cell, x, y);
     this.ctx.save();
     try {
       this.ctx.setTransform(1, 0, 0, 1, left, top);
       drawSprite(this.ctx, ops);
+      return spillsBelow;
     } finally {
       this.ctx.restore();
     }
@@ -1356,7 +1380,7 @@ export class CanvasRenderer {
     cell: GhosttyCell,
     x: number,
     y: number
-  ): { ops: readonly SpriteOp[]; inkTop: number; left: number; top: number } {
+  ): { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean; left: number; top: number } {
     const left = this.deviceX(x);
     const top = this.deviceY(y);
     const metrics = {
@@ -1369,7 +1393,8 @@ export class CanvasRenderer {
     let sprite = this.sprites.get(key);
     if (sprite === undefined) {
       const ops = renderSprite(cell.codepoint, metrics, width) ?? [];
-      sprite = { ops, inkTop: spriteBounds(ops)?.y0 ?? 0 };
+      const bounds = spriteBounds(ops);
+      sprite = { ops, inkTop: bounds?.y0 ?? 0, spillsBelow: (bounds?.y1 ?? 0) > metrics.height };
       if (this.sprites.size >= 4096) this.sprites.clear();
       this.sprites.set(key, sprite);
     }

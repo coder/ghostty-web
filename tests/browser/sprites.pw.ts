@@ -269,31 +269,47 @@ for (const dpr of [1, 2]) {
   });
 }
 
-test("a diagonal's overshoot reaches the row above, as upstream draws it", async ({ harness }) => {
+test("a diagonal's overshoot reaches both neighboring rows", async ({ harness }) => {
   const term = await harness.create({ cols: 8, rows: 5 });
   await term.writeAndSettle('\x1b[?25l\x1b[3;2H\x1b[31m\u2572 \u2571 \u2573\x1b[0m\x1b[1;1H');
   await term.park();
   await term.render(true);
   const before = await term.capture();
   const { grid } = before;
-  // Bottom pixel row of row 1's band, across the diagonals' columns.
-  const seam = (image: typeof before.image) => {
-    const rect = cellRect(grid, 1, 1, image);
-    const right = cellRect(grid, 1, 6, image);
-    return inkCount(image, { ...rect, x1: right.x1, y0: rect.y1 - 1 }, THEME.background, 8);
-  };
-  await expectProbe('overshoot-ink-in-row-above', seam(before.image) > 0, true, before.image);
-  // The overshoot is redrawn whenever the band above repaints.
-  await term.write('\x1b[2;8HX\x1b[1;1H');
+  const seams = (image: typeof before.image) =>
+    [1, 3].map((row) => {
+      const rect = cellRect(grid, row, 1, image);
+      const right = cellRect(grid, row, 6, image);
+      const y0 = row === 1 ? rect.y1 - 1 : rect.y0;
+      return inkCount(image, { ...rect, x1: right.x1, y0, y1: y0 + 1 }, THEME.background, 8);
+    });
+  await expectProbe(
+    'overshoot-ink',
+    seams(before.image).every((n) => n > 0),
+    true,
+    before.image
+  );
+  // The overshoot is redrawn whenever either neighboring band repaints.
+  await term.write('\x1b[2;8HX\x1b[4;8HX\x1b[1;1H');
   await term.render(false);
   const incremental = await term.capture();
   await term.render(true);
   const full = await term.capture();
   await expectSameCells('incremental-equals-full', incremental.image, full.image, full.grid);
-  await expectProbe('overshoot-kept', seam(incremental.image) > 0, true, incremental.image);
+  await expectProbe(
+    'overshoot-kept',
+    seams(incremental.image).every((n) => n > 0),
+    true,
+    incremental.image
+  );
   // And leaves with the glyph.
   await term.write('\x1b[3;1H\x1b[K\x1b[1;1H');
   await term.render(false);
   const erased = await term.capture();
-  await expectProbe('overshoot-erased', seam(erased.image), 0, erased.image);
+  await expectProbe(
+    'overshoot-erased',
+    seams(erased.image).every((n) => n === 0),
+    true,
+    erased.image
+  );
 });
