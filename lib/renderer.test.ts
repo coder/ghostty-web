@@ -1532,12 +1532,20 @@ describe('cursor', () => {
     ]);
     // No native background: the canvas theme's.
     expect(paint(plain, { ...colors, background: null })[1]).toEqual(BACKGROUND);
-    // A translucent or transparent theme background: its color at full opacity.
+    // A translucent theme background: its color at full opacity.
     const unset = { ...colors, background: null };
     expect(paint({ ...plain, background: 'rgba(32, 64, 96, 0.5)' }, unset)[1]).toEqual([
       32, 64, 96,
     ]);
-    expect(paint({ ...plain, background: 'rgba(0, 0, 0, 0)' }, unset)[1]).toEqual([0, 0, 0]);
+    // A transparent one has no color: black or white, whichever contrasts with
+    // the fill (here the dark foreground, with no cursor color set anywhere).
+    const clear = { ...plain, background: 'rgba(0, 0, 0, 0)' };
+    expect(paint(clear, unset)).toEqual([
+      [1, 2, 3],
+      [255, 255, 255],
+    ]);
+    expect(paint(clear, { ...unset, cursor: { r: 255, g: 0, b: 0 } })[1]).toEqual([0, 0, 0]);
+    expect(paint({ ...clear, cursor: 'rgba(255, 255, 255, 0.5)' }, unset)[1]).toEqual([0, 0, 0]);
     // An explicit translucent cursorAccent is drawn as given, over the cursor.
     const translucent = {
       ...plain,

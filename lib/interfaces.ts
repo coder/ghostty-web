@@ -67,7 +67,8 @@ export interface ITheme {
   cursor?: string;
   /**
    * Color of the text under a block cursor. Unset, the terminal's background
-   * color at full opacity.
+   * color at full opacity, or black or white, whichever contrasts more with the
+   * cursor, when the background is fully transparent.
    */
   cursorAccent?: string;
   selectionBackground?: string;
