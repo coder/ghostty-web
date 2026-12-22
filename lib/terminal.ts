@@ -1496,7 +1496,7 @@ export class Terminal implements ITerminalCore {
     if (e.target !== this.element) return;
     e.preventDefault();
     if (this.activeElement() === this.element) this.placeContainerCaret();
-    else this.element.focus();
+    else this.element.focus({ preventScroll: true });
   };
 
   private placeContainerCaret(): void {
@@ -1548,6 +1548,14 @@ export class Terminal implements ITerminalCore {
     if (Number.isFinite(this.wasmTerm.renderHoldDeadline) && this.wasmTerm.isPresentationHeld()) {
       // Don't carry an old hover or a partially started drag into a held frame.
       this.selectionManager?.cancelGesture();
+      this.handleMouseLeave();
+      if (this.isDisposed) return;
+    } else if (
+      this.currentHoveredLink &&
+      this.hoveredLinkTop !== this.wasmTerm.getScrollState().offset
+    ) {
+      // Output can move the link away from a stationary pointer. Its old
+      // viewport-relative underline would otherwise decorate unrelated text.
       this.handleMouseLeave();
       if (this.isDisposed) return;
     }
@@ -1616,12 +1624,19 @@ export class Terminal implements ITerminalCore {
       this.cellSyncQueued = false;
       if (this.isDisposed || !this.renderer || !this.syncedCell) return;
       const before = this.syncedCell;
-      this.syncNativeCellSize();
+      this.syncNativeCellSize(false);
       const after = this.syncedCell;
       const deviceCellChanged = before.width !== after.width || before.height !== after.height;
       if (deviceCellChanged) this.rendererThread?.wakeup();
-      if (!deviceCellChanged && before.dpr === after.dpr) return;
-      this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
+      // The cell is already committed. A throwing mode 2048 listener must not
+      // strand layout at the previous size, since the next paint won't retry.
+      try {
+        this.processTerminalResponses();
+      } finally {
+        if (deviceCellChanged || before.dpr !== after.dpr) {
+          this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
+        }
+      }
     });
   }
 

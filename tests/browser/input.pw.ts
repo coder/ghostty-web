@@ -209,6 +209,8 @@ test('deletes after an IME commit clears the textarea are sent, then the next wo
     });
   const commit = (text: string) => cdp.send('Input.insertText', { text });
   // An input method's delete: a keyCode 229 keydown, then the edit as beforeinput.
+  // The beforeinput is synthetic: this tests that a delete is forwarded, not
+  // whether a physical input method emits one on an empty textarea.
   const imeDelete = async () => {
     await imeKey();
     await textarea.evaluate((node) =>

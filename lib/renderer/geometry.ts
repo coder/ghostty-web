@@ -47,7 +47,7 @@ export function cellAt(point: SurfacePoint, cell: CellSize): { col: number; row:
 const RATIO_RELATIVE_ERROR = 2 ** -23;
 
 /** Device pixels spanned by a CSS-pixel extent, snapped when within ratio error. */
-function deviceExtent(css: number, pixelRatio: number): number {
+export function deviceExtent(css: number, pixelRatio: number): number {
   const device = css * pixelRatio;
   const whole = Math.round(device);
   return Math.abs(device - whole) <= whole * RATIO_RELATIVE_ERROR ? whole : device;

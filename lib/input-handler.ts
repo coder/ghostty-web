@@ -438,8 +438,11 @@ export class InputHandler {
     }
 
     this.keyupListener = (event: KeyboardEvent) => {
+      // A press the application received is released to it even when a
+      // composition started before the key was let go (key rollover into a
+      // dead key or IME): its keyup reports isComposing but is not part of it.
       const forwarded = this.forwardedNativeKeys.delete(event.code || event.key);
-      if (!forwarded || this.isDisposed || this.isComposing || event.isComposing) return;
+      if (!forwarded || this.isDisposed) return;
       const terminal = this.nativeTerminal();
       if (terminal) {
         this.encodeNativeKey(event, KeyAction.RELEASE, terminal);

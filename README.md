@@ -73,6 +73,8 @@ For a comprehensive client <-> server example, refer to the [demo](./demo/index.
 
 Pixel sizes that the terminal reports to applications (XTWINOPS `14t`/`16t`, in-band resize mode 2048, SGR-pixel mouse) are device pixels, the size of the canvas backing store, not CSS pixels. They differ whenever `devicePixelRatio` is not 1. If your server sets the PTY's pixel size, send `term.renderer.getCanvas().width` and `.height` after `open()`, on `onResize`, on `onFontMetricsChange`, and after you change `fontSize` or `fontFamily`.
 
+If you construct `InputHandler` directly, supply `getCellDimensions` in whole device pixels (`canvas.width / term.cols` and `canvas.height / term.rows`) and `getPixelRatio` in device pixels per CSS pixel. Do not pass fractional `renderer.charWidth` or `renderer.charHeight` to the native mouse encoder. `Terminal` already supplies both callbacks.
+
 ## Development
 
 Bun downloads and verifies the official [libghostty-vt](https://github.com/ghostty-org/ghostty) WASM release pinned in [`ghostty-build.json`](./ghostty-build.json).

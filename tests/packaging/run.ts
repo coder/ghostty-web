@@ -64,6 +64,7 @@ try {
   assert.equal(packed.length, 1);
   const files = packed[0].files.map((file) => file.path);
   for (const required of [
+    'LICENSE-Ghostty',
     'ghostty-vt.wasm',
     'dist/ghostty-web.js',
     'dist/ghostty-web.umd.cjs',

@@ -21,7 +21,7 @@ import {
   drawStrikethrough,
   drawUnderline,
 } from './renderer/decorations';
-import { type SurfacePoint, toSurface } from './renderer/geometry';
+import { type SurfacePoint, deviceExtent, toSurface } from './renderer/geometry';
 import {
   type ConstraintCell,
   type ConstraintMetrics,
@@ -33,7 +33,7 @@ import {
   glyphConstraint,
   placeGlyph,
 } from './renderer/glyph-constraint';
-import type { Preedit, PreeditCell, PreeditRange } from './renderer/preedit';
+import type { Preedit, PreeditRange } from './renderer/preedit';
 import { readState } from './renderer/state';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink, RGB } from './types';
@@ -144,6 +144,8 @@ export interface FontMetrics {
 /** Where a frame draws the preedit, and in which colors. */
 interface PreeditPlacement extends PreeditRange {
   y: number;
+  /** Lazily shared by committed and composing glyphs for this frame only. */
+  constraintRow?: ConstraintCell[];
   /** CSS color of the text and underline: the terminal's default foreground. */
   fg: string;
   /** CSS color of the covered cells, or null when the row's theme fill shows. */
@@ -429,7 +431,7 @@ export class CanvasRenderer {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d')!;
     const dpr = this.devicePixelRatio;
-    return measureCellMetrics(ctx, this.fontSize * dpr, this.fontFamily, dpr);
+    return measureCellMetrics(ctx, deviceExtent(this.fontSize, dpr), this.fontFamily, dpr);
   }
 
   /** Cell size in CSS pixels (device pixels over the ratio). */
@@ -1048,7 +1050,6 @@ export class CanvasRenderer {
     this.ctx.font = font;
     this.ctx.fillStyle = placement.fg;
     const units = preedit.cells.slice(placement.cellOffset);
-    let row: ConstraintCell[] | undefined;
     let x = placement.start;
     for (const cell of units) {
       const width = cell.wide ? 2 : 1;
@@ -1061,8 +1062,7 @@ export class CanvasRenderer {
       }
       let glyph: GlyphPlacement | null = null;
       if (glyphConstraint(cell.text) === EMOJI_CONSTRAINT) {
-        row ??= this.preeditConstraintRow(placement, units, cols);
-        const cells = constraintWidth(row, x, cols);
+        const cells = constraintWidth(this.preeditConstraintRow(placement, cols), x, cols);
         glyph = this.placeConstrained(EMOJI_CONSTRAINT, font, cell.text, cells);
       }
       if (glyph) {
@@ -1083,11 +1083,9 @@ export class CanvasRenderer {
    * the drawn units in place of those they cover, so an emoji unit may grow
    * into a following blank cell exactly as the committed cell would.
    */
-  private preeditConstraintRow(
-    placement: PreeditPlacement,
-    units: readonly PreeditCell[],
-    cols: number
-  ): ConstraintCell[] {
+  private preeditConstraintRow(placement: PreeditPlacement, cols: number): ConstraintCell[] {
+    if (placement.constraintRow) return placement.constraintRow;
+    const units = this.preedit!.cells.slice(placement.cellOffset);
     const line = this.frameLine?.(placement.y);
     const row: ConstraintCell[] = Array.from(
       { length: cols },
@@ -1101,6 +1099,7 @@ export class CanvasRenderer {
       if (unit.wide) row[x + 1] = { codepoint: 0, width: 0 };
       x += width;
     }
+    placement.constraintRow = row;
     return row;
   }
 
@@ -1168,7 +1167,7 @@ export class CanvasRenderer {
     const font = this.cellFont(cell);
     const text = this.cellText(cell, x, y);
     const margin = 1 / this.devicePixelRatio + this.fontSize / 16;
-    const placement = this.constrainedGlyph(x, line, font, text);
+    const placement = this.constrainedGlyph(x, y, line, font, text);
     if (placement) return placement.inkTop < margin;
     const key = `${font}\n${text}`;
     let ascent = this.inkAscents.get(key);
@@ -1208,13 +1207,16 @@ export class CanvasRenderer {
    */
   private constrainedGlyph(
     x: number,
+    y: number,
     line: readonly GhosttyCell[],
     font: string,
     text: string
   ): GlyphPlacement | null {
     const constraint = glyphConstraint(text);
     if (!constraint) return null;
-    const cells = constraintWidth(line, x, line.length);
+    const row =
+      this.preeditRange?.y === y ? this.preeditConstraintRow(this.preeditRange, line.length) : line;
+    const cells = constraintWidth(row, x, row.length);
     return this.placeConstrained(constraint, font, text, cells);
   }
 
@@ -1407,7 +1409,7 @@ export class CanvasRenderer {
       spillsBelow = this.renderCellSprite(cell, x, y);
     } else {
       const text = this.cellText(cell, x, y);
-      const placement = this.constrainedGlyph(x, line, font, text);
+      const placement = this.constrainedGlyph(x, y, line, font, text);
       if (placement) {
         this.fillPlaced(text, placement, cellX, cellY);
       } else {

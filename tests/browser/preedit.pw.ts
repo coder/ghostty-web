@@ -335,9 +335,16 @@ test('a click on the host padding keeps the caret in the composition sink, focus
       const { host: size, canvas, textNodes } = await layout(page);
       return { size, canvas, textNodes };
     };
+    // Leave the caret visible but the lower row offscreen. Programmatic
+    // focus must not scroll the terminal into view when handling the press.
+    await host.evaluate((node) => {
+      const host = node as HTMLElement;
+      host.style.marginTop = `${innerHeight - host.getBoundingClientRect().top - 36}px`;
+    });
     const before = await frame();
     const box = (await host.boundingBox())!;
     await page.mouse.click(box.x + 4, box.y + 4);
+    expect(await frame(), `${state}-padding-scroll`).toEqual(before);
     expect(
       await host.evaluate((node) => {
         const selection = getSelection()!;

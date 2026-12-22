@@ -17,6 +17,7 @@
   "files": [
     "dist",
     "ghostty-vt.wasm",
+    "LICENSE-Ghostty",
     "README.md"
   ],
   "keywords": [

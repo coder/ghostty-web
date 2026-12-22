@@ -390,6 +390,21 @@ test('hovering and leaving a URL repaint a previously idle canvas', async () => 
   expect(renderer.getCanvas().style.cursor).toBe('text');
 });
 
+test('output scrolling a link out from under a stationary pointer clears hover', async () => {
+  const { term, host, frame, renderer } = await open();
+  term.write('a\r\nb\r\nhttps://example.com');
+  frame();
+  host.dispatchEvent(
+    new MouseEvent('mousemove', { clientX: 1, clientY: 2 * renderer.charHeight + 1 })
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  frame();
+  expect(renderer.getCanvas().style.cursor).toBe('pointer');
+  term.write('\r\nzzz');
+  frame();
+  expect(renderer.getCanvas().style.cursor).toBe('text');
+});
+
 test('DPR media changes re-arm at the new scale without an intersection observer', async () => {
   const { devicePixelRatio, matchMedia, IntersectionObserver } = window;
   cleanup.push(() => Object.assign(window, { devicePixelRatio, matchMedia, IntersectionObserver }));
@@ -576,6 +591,50 @@ test('a DPR change during a hold ends it and paints the live screen without wait
   expect(frames.size).toBe(1);
   frame();
   expect(presentingHeldFrame()).toBe(false);
+});
+
+test('a DPR change with the same device cell notifies layout without releasing a hold', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, frame, renderer } = await open();
+  const before = renderer.getCanvas().width;
+  let changes = 0;
+  term.onFontMetricsChange(() => changes++);
+  term.write('\x1b[?2026hheld');
+  cleanup.push(setWindowDpr(1.01));
+  window.dispatchEvent(new Event('resize'));
+  frame();
+  await Promise.resolve();
+  expect(renderer.getCanvas().width).toBe(before);
+  expect(term.wasmTerm!.isPresentationHeld()).toBe(true);
+  expect(changes).toBe(1);
+});
+
+test('a throwing resize-report listener does not suppress DPR notifications', async () => {
+  cleanup.push(setWindowDpr(1));
+  const { term, frame } = await open();
+  term.write('\x1b[?2048h');
+  let changes = 0;
+  term.onFontMetricsChange(() => changes++);
+  term.onData(() => {
+    throw new Error('report failed');
+  });
+  cleanup.push(setWindowDpr(2));
+  window.dispatchEvent(new Event('resize'));
+  const pending: VoidFunction[] = [];
+  const enqueue = globalThis.queueMicrotask;
+  try {
+    globalThis.queueMicrotask = (callback) => {
+      pending.push(callback);
+    };
+    frame();
+  } finally {
+    globalThis.queueMicrotask = enqueue;
+  }
+  expect(() => {
+    for (const callback of pending) callback();
+  }).toThrow('report failed');
+  expect(changes).toBe(1);
 });
 
 test('a DPR change that keeps the CSS cell still reports its new device-pixel cell', async () => {
