@@ -1148,7 +1148,7 @@ describe('incremental frames', () => {
 
 describe('text decorations', () => {
   const GREEN: RGB = [13, 188, 121];
-  const LINK: RGB = [0x4a, 0x90, 0xe2];
+
   const hex = (rgb: RGB) => (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
 
   /**
@@ -1369,7 +1369,11 @@ describe('text decorations', () => {
     try {
       screen.cursor.visible = false;
       screen.put(0, 0, ' ', { fg: RED });
-      screen.put(0, 1, ' ', { fg: RED, underline: UnderlineStyle.SINGLE });
+      screen.put(0, 1, ' ', {
+        fg: RED,
+        underline: UnderlineStyle.SINGLE,
+        underlineColor: hex(GREEN),
+      });
       screen.put(0, 2, ' ', { fg: RED, underline: UnderlineStyle.CURLY });
       for (const cell of screen.cells[0]) cell.hyperlink_id = 7;
       renderer.setHoveredHyperlinkId(7);
@@ -1381,7 +1385,7 @@ describe('text decorations', () => {
         const y = Math.max(t, Math.min(m.underlinePosition, h - 2 * t));
         return within(dy, y - t, t) || within(dy, y + t, t);
       };
-      expect([0, 1, 2].map((col) => mask(model, col, 0, 1, LINK))).toEqual([
+      expect([RED, GREEN, RED].map((color, col) => mask(model, col, 0, 1, color))).toEqual([
         expected(0, 0, 1, single),
         expected(1, 0, 1, double),
         expected(2, 0, 1, single),

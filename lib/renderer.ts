@@ -40,9 +40,6 @@ const BLINK_MS = 530;
 /** Ghostty's default `faint-opacity`, for faint glyphs and their decorations. */
 const FAINT_OPACITY = 0.5;
 
-/** Underline color of a hovered link (this renderer's own link affordance). */
-const LINK_UNDERLINE_COLOR = '#4A90E2';
-
 /** A cell's underline variant; renderables without one report only the flag. */
 function cellUnderline(cell: GhosttyCell): UnderlineStyle {
   if (!(cell.flags & CellFlags.UNDERLINE)) return UnderlineStyle.NONE;
@@ -1171,8 +1168,7 @@ export class CanvasRenderer {
     // or else the final text color, and the per-cell order underline, overline,
     // glyph, strikethrough.
     let underline = cellUnderline(cell);
-    const hoveredLink = this.isHoveredLink(cell, x, y);
-    if (hoveredLink) {
+    if (this.isHoveredLink(cell, x, y)) {
       underline =
         underline === UnderlineStyle.SINGLE ? UnderlineStyle.DOUBLE : UnderlineStyle.SINGLE;
     }
@@ -1180,15 +1176,13 @@ export class CanvasRenderer {
     // block cursor's accent) recolors the whole cell, as Ghostty's shader does.
     const underlineColor = colorOverride
       ? colorOverride
-      : hoveredLink
-        ? LINK_UNDERLINE_COLOR
-        : cell.underline_color !== undefined && cell.underline_color >= 0
-          ? this.rgbToCSS(
-              (cell.underline_color >> 16) & 0xff,
-              (cell.underline_color >> 8) & 0xff,
-              cell.underline_color & 0xff
-            )
-          : textColor;
+      : cell.underline_color !== undefined && cell.underline_color >= 0
+        ? this.rgbToCSS(
+            (cell.underline_color >> 16) & 0xff,
+            (cell.underline_color >> 8) & 0xff,
+            cell.underline_color & 0xff
+          )
+        : textColor;
 
     // The block cursor recolors the glyph and its decorations at full opacity.
     const faint = (cell.flags & CellFlags.FAINT) !== 0 && colorOverride === undefined;
