@@ -125,7 +125,10 @@ export interface RendererOptions {
 /**
  * Cell size in CSS pixels. The grid is laid out in whole device pixels, so at
  * a fractional devicePixelRatio (or an odd device size at DPR 2) these values
- * are fractions: device pixels divided by the ratio.
+ * are fractions: device pixels divided by the ratio. Use them for CSS layout.
+ * Pixel sizes reported to applications and the PTY are device pixels, the
+ * canvas backing store (`getCanvas().width` x `.height`), not these CSS
+ * values (see Terminal.onFontMetricsChange).
  */
 export interface FontMetrics {
   width: number; // Character cell width in CSS pixels
@@ -1351,9 +1354,8 @@ export class CanvasRenderer {
    *
    * Temporary limitation: the sprite is drawn under its row's band clip (see
    * renderLineBand), so ink outside the row is dropped. Solid Powerline shapes
-   * stay inside the cell and are unaffected; the light diagonals lose the
-   * slight overshoot past the cell corners that Ghostty draws into the rows
-   * above and below, and only meet the next row's diagonal at the shared edge.
+   * stay inside the cell. Light diagonals and outlined angles (U+E0B1 and
+   * U+E0B3) lose the stroke ends that extend past the top and bottom edges.
    */
   private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
     const left = this.deviceX(x);
@@ -1653,6 +1655,10 @@ export class CanvasRenderer {
     ctx.fillStyle = `rgba(128, 128, 128, ${baseOpacity * opacity})`;
     ctx.fillRect(scrollbarX, thumbY, scrollbarWidth, thumbHeight);
   }
+  /**
+   * Cell size in CSS pixels, for layout. Pixel sizes sent to the PTY use the
+   * device-pixel backing store instead (see FontMetrics).
+   */
   public getMetrics(): FontMetrics {
     return this.metrics;
   }

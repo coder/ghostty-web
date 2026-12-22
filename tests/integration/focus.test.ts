@@ -152,6 +152,32 @@ test('a focused container in a shadow root takes the caret where addRange ignore
     }
   }, true));
 
+test('a press on the container itself focuses it; its canvas and other children keep theirs', () =>
+  session(({ container, textarea }) => {
+    const child = container.appendChild(document.createElement('button'));
+    const names = new Map<Element, string>([
+      [container, 'container'],
+      [textarea, 'textarea'],
+    ]);
+    const press = (target: Element) => {
+      const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      target.dispatchEvent(event);
+      const active = document.activeElement;
+      return { prevented: event.defaultPrevented, focused: active && names.get(active) };
+    };
+    try {
+      textarea.focus();
+      expect(press(container)).toEqual({ prevented: true, focused: 'container' });
+      expect(press(child)).toEqual({ prevented: false, focused: 'container' });
+      expect(press(container.querySelector('canvas')!)).toEqual({
+        prevented: true,
+        focused: 'textarea',
+      });
+    } finally {
+      child.remove();
+    }
+  }));
+
 test('blur cancels a pending refocus; disposal stops focus reports without sending a loss', () =>
   session(async ({ term, container, data }) => {
     term.write(ON);
