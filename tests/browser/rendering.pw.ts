@@ -99,6 +99,32 @@ test('OSC 11 black overrides a transparent theme without losing its alpha on res
   expect(await backgroundPixel(term)).toEqual([18, 52, 86, 255]);
 });
 
+test('a translucent theme background is opaque under a block cursor; cursorAccent is kept', async ({
+  harness,
+}) => {
+  const cursor = '#e63946';
+  const cases: { theme: ThemeSpec; pixel: number[] }[] = [
+    // Fully transparent: black or white, whichever contrasts with the cursor.
+    { theme: { background: 'transparent', cursor }, pixel: [0, 0, 0, 255] },
+    { theme: { background: 'transparent', cursor: '#202020' }, pixel: [255, 255, 255, 255] },
+    { theme: { background: 'transparent', foreground: '#101010' }, pixel: [255, 255, 255, 255] },
+    { theme: { background: 'rgba(255, 255, 255, 0)', cursor }, pixel: [0, 0, 0, 255] },
+    { theme: { background: '#00ff0080', cursor }, pixel: [0, 255, 0, 255] },
+    { theme: { background: 'hsl(0 100% 50% / 0.25)', cursor }, pixel: [255, 0, 0, 255] },
+    { theme: { background: '#123456', cursor }, pixel: [18, 52, 86, 255] },
+    {
+      theme: { background: 'transparent', cursor: '#202020', cursorAccent: '#a8dadc' },
+      pixel: [168, 218, 220, 255],
+    },
+  ];
+  for (const { theme, pixel } of cases) {
+    const term = await harness.create({ cols: 4, rows: 1, theme });
+    await term.focus();
+    await term.writeAndSettle('\u2588\x1b[1;1H');
+    expect({ theme, pixel: await backgroundPixel(term, 0) }).toEqual({ theme, pixel });
+  }
+});
+
 test('cell colours paint exactly: truecolor, palette, 256-colour, explicit black, inverse', async ({
   harness,
 }) => {
@@ -262,8 +288,12 @@ test('a combining mark renders as one cluster, like the precomposed form', async
   await plain.writeAndSettle(`e${PARK_CURSOR}`);
   const precomposed = await harness.create({ cols: 12, rows: 3 });
   await precomposed.writeAndSettle(`\u00e9${PARK_CURSOR}`);
+  // Each is captured focused, so all draw the same cursor.
+  await combined.focus();
   const c = await combined.capture();
+  await plain.focus();
   const p = await plain.capture();
+  await precomposed.focus();
   const pre = await precomposed.capture();
   // The accent must be drawn (differs from a bare "e") ...
   expect(
@@ -327,7 +357,9 @@ test('a wide character wrapped at the margin renders the same whether or not row
     ),
     'cleared-spacer-width'
   ).toStrictEqual(1);
+  await term.focus();
   const actual = await term.capture();
+  await oracle.focus();
   const expected = await oracle.capture();
   await expectSameCells('read-timing-independent-frame', actual.image, expected.image, actual.grid);
 });

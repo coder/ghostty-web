@@ -20,7 +20,12 @@ export interface TermioHost {
   clipboardWrite(text: string): void;
   report(event: TerminalReport): void;
   focusReport(): void;
+  /** Output arrived: show a blinking cursor now (renderer `reset_cursor_blink`). */
+  resetCursorBlink?(): void;
 }
+
+/** Termio.zig processOutputLocked: at most one cursor blink reset per 500ms of output. */
+const CURSOR_RESET_INTERVAL_MS = 500;
 
 export class Termio {
   private queue: Effect[] = [];
@@ -28,6 +33,7 @@ export class Termio {
   private dispatching = false;
   private suspended = 0;
   private closed = false;
+  private lastCursorReset?: number;
 
   constructor(
     readonly terminal: GhosttyTerminal,
@@ -38,6 +44,7 @@ export class Termio {
     data: string | Uint8Array,
     boundaries?: readonly VTBoundary[]
   ): VTWriteResult | undefined {
+    if (data.length !== 0) this.cursorReset();
     const focusWasEnabled = this.terminal.hasFocusEvents();
     let stop: VTWriteResult | undefined;
     if (boundaries && typeof data !== 'string') stop = this.terminal.writeUntil(data, boundaries);
@@ -57,6 +64,20 @@ export class Termio {
 
   private collect(): void {
     for (const event of this.terminal.takeHostEvents()) this.queue.push(event);
+  }
+
+  /**
+   * Termio.zig processOutputLocked (vt-1.1.0 @ 58deb5fb, 719-735): keep the
+   * cursor in its visible blink phase while output arrives, throttled under
+   * heavy output.
+   */
+  private cursorReset(): void {
+    if (!this.host.resetCursorBlink) return;
+    const now = performance.now();
+    const last = this.lastCursorReset;
+    if (last !== undefined && now - last <= CURSOR_RESET_INTERVAL_MS) return;
+    this.lastCursorReset = now;
+    this.host.resetCursorBlink();
   }
 
   flush(): void {

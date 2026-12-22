@@ -595,6 +595,7 @@ export class Terminal implements ITerminalCore {
           }
         },
         focusReport: () => this.surface?.reportFocus(),
+        resetCursorBlink: () => this.renderer?.resetCursorBlink(),
       });
       const requestRender = () => this.rendererThread?.wakeup();
       this.surface = new Surface(this.wasmTerm, {
@@ -793,7 +794,11 @@ export class Terminal implements ITerminalCore {
       this.render(true);
 
       // Focus belongs to the whole terminal, not its internal textarea alone.
-      this.browserSurface.observeFocus(parent, (focused) => this.surface?.focusCallback(focused));
+      // The renderer draws an unfocused cursor as a hollow block.
+      this.browserSurface.observeFocus(parent, (focused) => {
+        if (this.renderer?.setFocus(focused)) this.rendererThread?.wakeup();
+        this.surface?.focusCallback(focused);
+      });
       // Focus input (auto-focus so user can start typing immediately)
       if (this.options.autoFocus) this.focus();
     } catch (error) {
@@ -1127,7 +1132,9 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Focus terminal input
+   * Focus terminal input. The focused terminal draws its cursor in its
+   * configured or DECSCUSR shape; regaining focus shows a blinking cursor at
+   * once and restarts its blink period.
    */
   focus(): void {
     if (this.isOpen && this.element) {
@@ -1139,7 +1146,8 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Blur terminal (remove focus)
+   * Blur terminal (remove focus). Unfocused, the cursor is a steady hollow
+   * block whatever its shape or blink setting.
    */
   blur(): void {
     if (this.isOpen && this.element) {

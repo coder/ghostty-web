@@ -11,12 +11,14 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { type CellMetrics, deriveMetrics } from './font/metrics';
 import { LOGO, blockInk } from './font/sprite/testdata/blocks';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
+import type { ITheme } from './interfaces';
 import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
 
 import type { SelectionManager } from './selection-manager';
 import { Terminal } from './terminal';
 import { measureFontAs, setWindowDpr } from './test-helpers';
 import { CellFlags, type GhosttyCell, UnderlineStyle } from './types';
+import type { RenderViewColors } from './vt/types';
 
 describe('CanvasRenderer', () => {
   describe('Default Theme', () => {
@@ -794,7 +796,11 @@ function makeCell(char: string, style: Style = {}): GhosttyCell {
 /** A screen with explicit dirty rows, like the WASM terminals expose. */
 class FakeScreen implements IRenderable {
   readonly cells: GhosttyCell[][];
-  cursor = { x: 0, y: 0, visible: true };
+  cursor: { x: number; y: number; visible: boolean; wideTail?: boolean } = {
+    x: 0,
+    y: 0,
+    visible: true,
+  };
   private readonly dirty = new Set<number>();
 
   constructor(
@@ -810,6 +816,14 @@ class FakeScreen implements IRenderable {
     [...text].forEach((char, i) => {
       if (col + i < this.cols) this.cells[row][col + i] = makeCell(char, style);
     });
+    this.dirty.add(row);
+  }
+
+  /** A wide character at `col` and its spacer tail. */
+  putWide(row: number, col: number, char: string, style: Style = {}): void {
+    if (col + 1 >= this.cols) return;
+    this.cells[row][col] = { ...makeCell(char, style), width: 2 };
+    this.cells[row][col + 1] = { ...makeCell(' ', style), width: 0 };
     this.dirty.add(row);
   }
 
@@ -842,10 +856,11 @@ function setup(
   dpr: number,
   cols: number,
   rows: number,
-  cursorStyle: 'block' | 'bar' | 'underline' = 'block'
+  cursorStyle: 'block' | 'bar' | 'underline' = 'block',
+  theme: ITheme = THEME
 ) {
   const { canvas, model } = modelCanvas();
-  const renderer = new CanvasRenderer(canvas, { devicePixelRatio: dpr, theme: THEME, cursorStyle });
+  const renderer = new CanvasRenderer(canvas, { devicePixelRatio: dpr, theme, cursorStyle });
   (renderer as unknown as { cell: CellMetrics }).cell = deviceCell(dpr);
   renderer.resize(cols, rows);
   return { renderer, model, screen: new FakeScreen(cols, rows) };
@@ -932,33 +947,55 @@ describe('device-pixel geometry', () => {
     }
   });
 
-  test('block, bar and underline cursors cover whole device pixels at DPR 1.25', () => {
+  test('cursor sprites follow upstream geometry in whole device pixels at DPR 1.25', () => {
     const dpr = 1.25;
-    for (const style of ['block', 'bar', 'underline'] as const) {
+    const x0 = edge(3, METRICS.width, dpr);
+    const x1 = edge(4, METRICS.width, dpr);
+    const y0 = edge(1, METRICS.height, dpr);
+    const y1 = edge(2, METRICS.height, dpr);
+    // special.zig: a full cell; a 1px ring (cursor_thickness); a 1px bar
+    // centered on the left edge, rounded left; a 1px line at the underline's top.
+    const underlineTop = y0 + deviceCell(dpr).underlinePosition;
+    const shapes = {
+      block: (x: number, y: number) => x >= x0 && x < x1 && y >= y0 && y < y1,
+      block_hollow: (x: number, y: number) =>
+        x >= x0 &&
+        x < x1 &&
+        y >= y0 &&
+        y < y1 &&
+        (x === x0 || x === x1 - 1 || y === y0 || y === y1 - 1),
+      bar: (x: number, y: number) => x === x0 - 1 && y >= y0 && y < y1,
+      underline: (x: number, y: number) => x >= x0 && x < x1 && y === underlineTop,
+    };
+    for (const [shape, inside] of Object.entries(shapes)) {
+      const style = shape === 'block_hollow' ? 'block' : (shape as 'block' | 'bar' | 'underline');
       const { renderer, model, screen } = setup(dpr, 8, 4, style);
       try {
+        renderer.setFocus(shape !== 'block_hollow');
         screen.cursor = { x: 3, y: 1, visible: true };
         renderer.render(screen, true);
-        // The cursor shapes are sized in CSS pixels of the device-pixel cell.
-        const { width, height } = renderer.getMetrics();
-        const x0 = edge(3, METRICS.width, dpr);
-        const x1 =
-          style === 'bar' ? Math.round((3 * width + 2) * dpr) : edge(4, METRICS.width, dpr);
-        const y0 =
-          style === 'underline' ? Math.round((2 * height - 2) * dpr) : edge(1, METRICS.height, dpr);
-        const y1 = edge(2, METRICS.height, dpr);
+
         const wrong: string[] = [];
         for (let y = 0; y < model.height; y++) {
           for (let x = 0; x < model.width; x++) {
-            const inside = x >= x0 && x < x1 && y >= y0 && y < y1;
             const color = JSON.stringify(model.colorAt(x, y));
-            if (color !== JSON.stringify(inside ? CURSOR : BACKGROUND)) wrong.push(`${x},${y}`);
+            if (color !== JSON.stringify(inside(x, y) ? CURSOR : BACKGROUND))
+              wrong.push(`${x},${y}`);
           }
         }
-        expect({ style, wrong: wrong.slice(0, 8) }).toEqual({ style, wrong: [] });
+        expect({ shape, wrong: wrong.slice(0, 8) }).toEqual({ shape, wrong: [] });
       } finally {
         renderer.dispose();
       }
+    }
+    // Without canvas padding, a bar in the first column starts at the grid's edge.
+    const { renderer, model, screen } = setup(dpr, 8, 4, 'bar');
+    try {
+      screen.cursor = { x: 0, y: 1, visible: true };
+      renderer.render(screen, true);
+      expect([model.colorAt(0, y0), model.colorAt(1, y0)]).toEqual([CURSOR, BACKGROUND]);
+    } finally {
+      renderer.dispose();
     }
   });
 });
@@ -1079,7 +1116,9 @@ describe('incremental frames', () => {
               const style: Style = { fg: pick(COLORS), ...pick(DECORATIONS) };
               if (random() < 0.3) style.bg = pick(COLORS);
               screen.put(row, col, text, style);
-            } else if (roll < 0.75) {
+            } else if (roll < 0.7) {
+              screen.putWide(row, col, '中', { fg: pick(COLORS) });
+            } else if (roll < 0.8) {
               screen.put(row, col, ' '.repeat(cols - col));
             }
             if (random() < 0.5) {
@@ -1089,6 +1128,8 @@ describe('incremental frames', () => {
                 y: Math.floor(random() * rows),
               };
             }
+            // Unfocused frames draw a hollow block.
+            if (random() < 0.2) renderer.setFocus(random() < 0.6);
             const diff = incrementalVsFull(renderer, model, screen);
             expect({ cursorStyle, seed, step, diff }).toEqual({
               cursorStyle,
@@ -1352,28 +1393,167 @@ describe('text decorations', () => {
 });
 
 describe('cursor', () => {
+  const ACCENT = '#a0a0ff';
+  const ACCENT_RGB: RGB = [0xa0, 0xa0, 0xff];
+  const FG: RGB = [0xd0, 0xd0, 0xd0];
+  /** A device pixel inside the ink of a glyph drawn in cell (x, y) at DPR 1. */
+  const ink = (x: number, y: number) => [x * METRICS.width + 4, y * METRICS.height + 6] as const;
+
   test('cursor blink follows the frame clock, not an independent timer', () => {
-    const renderer = new CanvasRenderer(document.createElement('canvas'), { cursorBlink: true });
-    const internal = renderer as unknown as { cursorBlinkSince: number; renderCursor(): void };
-    const start = internal.cursorBlinkSince;
-    let painted = 0;
-    internal.renderCursor = () => {
-      painted++;
-    };
-    const screen = cleanScreen(2, 2, { x: 0, y: 0, visible: true });
+    const { renderer, model, screen } = setup(1, 2, 2);
+    renderer.setCursorBlink(true);
+    const start = (renderer as unknown as { cursorBlinkSince: number }).cursorBlinkSince;
+    const shown = () => JSON.stringify(model.colorAt(4, 6)) === JSON.stringify(CURSOR);
     try {
-      renderer.render(screen, true, 0, undefined, 0, start);
-      expect(painted).toBe(1);
-      renderer.render(screen, false, 0, undefined, 0, start + 531);
-      expect(painted).toBe(1);
+      expect(renderer.render(screen, true, 0, undefined, 0, start)).toEqual({ start: 0, end: 1 });
+      expect(shown()).toBe(true);
+      expect(renderer.render(screen, false, 0, undefined, 0, start + 529)).toBeUndefined();
+      expect(renderer.render(screen, false, 0, undefined, 0, start + 531)).toEqual({
+        start: 0,
+        end: 0,
+      });
+      expect(shown()).toBe(false);
       renderer.render(screen, false, 0, undefined, 0, start + 1061);
-      expect(painted).toBe(2);
+      expect(shown()).toBe(true);
       renderer.setCursorBlink(false);
       renderer.render(screen, false, 0, undefined, 0, start + 1600);
-      expect(painted).toBe(3);
+      expect([shown(), renderer.nextCursorBlink]).toEqual([true, Number.POSITIVE_INFINITY]);
     } finally {
       renderer.dispose();
     }
+  });
+
+  test('unfocused it is a steady hollow block; focus restarts the blink; preedit hides it', () => {
+    const { renderer, model, screen } = setup(1, 2, 2);
+    renderer.setCursorBlink(true);
+    const start = (renderer as unknown as { cursorBlinkSince: number }).cursorBlinkSince;
+    const look = () => [model.colorAt(0, 0), model.colorAt(4, 6)];
+    const block = [CURSOR, CURSOR];
+    const hollow = [CURSOR, BACKGROUND];
+    const none = [BACKGROUND, BACKGROUND];
+    try {
+      renderer.setFocus(false);
+      renderer.render(screen, true, 0, undefined, 0, start + 531);
+      expect([look(), renderer.nextCursorBlink]).toEqual([hollow, Number.POSITIVE_INFINITY]);
+      // Hidden by DECTCEM, the unfocused cursor is not drawn either.
+      screen.cursor.visible = false;
+      renderer.render(screen, false, 0, undefined, 0, start + 540);
+      expect(look()).toEqual(none);
+      screen.cursor.visible = true;
+      renderer.setFocus(true, start + 600);
+      renderer.render(screen, false, 0, undefined, 0, start + 600);
+      expect([look(), renderer.nextCursorBlink]).toEqual([block, start + 1130]);
+      renderer.setPreedit(true);
+      renderer.render(screen, false, 0, undefined, 0, start + 610);
+      expect(look()).toEqual(none);
+      renderer.setPreedit(false);
+      renderer.render(screen, false, 0, undefined, 0, start + 1200);
+      expect(look()).toEqual(none); // blink phase off
+      renderer.resetCursorBlink(start + 1210);
+      renderer.render(screen, false, 0, undefined, 0, start + 1210);
+      expect(look()).toEqual(block);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('a block cursor is under the text: its own text takes the accent, others draw over it', () => {
+    const { renderer, model, screen } = setup(1, 4, 3, 'block', { ...THEME, cursorAccent: ACCENT });
+    try {
+      screen.put(1, 1, 'x', { fg: RED, flags: CellFlags.FAINT });
+      screen.put(2, 1, 'É'); // reaches 3.6px up into row 1
+      screen.cursor = { x: 1, y: 1, visible: true };
+      renderer.render(screen, true);
+      // Opaque accent (upstream replaces the glyph color, faint included).
+      expect(model.colorAt(...ink(1, 1))).toEqual(ACCENT_RGB);
+      expect(model.colorAt(13, 2 * METRICS.height - 2)).toEqual(FG);
+      expect(model.colorAt(9, 13)).toEqual(CURSOR);
+      // A hollow cursor goes over the text, which keeps its own color.
+      renderer.setFocus(false);
+      renderer.render(screen, false);
+      expect(model.colorAt(9, 13)).toEqual(CURSOR);
+      expect(model.colorAt(13, 2 * METRICS.height - 2)).toEqual(FG);
+      expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('on a wide character or its spacer tail it covers both cells', () => {
+    const { renderer, model, screen } = setup(1, 4, 2);
+    const covered = () => [0, 9, 17, 18].map((x) => model.colorAt(x, 0));
+    const WIDE = [CURSOR, CURSOR, CURSOR, BACKGROUND];
+    try {
+      screen.putWide(0, 0, '中');
+      for (const x of [0, 1]) {
+        screen.cursor = { x, y: 0, visible: true };
+        renderer.render(screen, true);
+        expect({ x, covered: covered() }).toEqual({ x, covered: WIDE });
+      }
+      // The render state's wide_tail is used as reported.
+      screen.put(0, 0, 'ab');
+      screen.cursor = { x: 1, y: 0, visible: true, wideTail: true };
+      renderer.render(screen, true);
+      expect(covered()).toEqual(WIDE);
+      screen.cursor = { x: 1, y: 0, visible: true, wideTail: false };
+      renderer.render(screen, true);
+      expect(covered()).toEqual([BACKGROUND, CURSOR, CURSOR, BACKGROUND]);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('terminal colors: OSC 12 or configured cursor, else foreground; text is cursorAccent, else background', () => {
+    const colors: RenderViewColors = {
+      foreground: { r: 1, g: 2, b: 3 },
+      background: { r: 4, g: 5, b: 6 },
+      cursor: null,
+    };
+    const paint = (theme: ITheme, terminal: RenderViewColors) => {
+      const { renderer, model, screen } = setup(1, 2, 1, 'block', theme);
+      try {
+        screen.put(0, 0, 'x');
+        Object.assign(screen, { getColors: () => terminal });
+        renderer.render(screen, true);
+        return [model.colorAt(0, 0), model.colorAt(...ink(0, 0))];
+      } finally {
+        renderer.dispose();
+      }
+    };
+    const { cursor: _cursor, cursorAccent: _accent, ...plain } = THEME;
+    expect(paint(plain, colors)).toEqual([
+      [1, 2, 3],
+      [4, 5, 6],
+    ]);
+    expect(paint(plain, { ...colors, cursor: { r: 255, g: 0, b: 0 } })[0]).toEqual([255, 0, 0]);
+    // A theme cursor only the browser can paint (the terminal has none) and a cursorAccent.
+    expect(paint({ ...plain, cursor: '#0000ff', cursorAccent: ACCENT }, colors)).toEqual([
+      [0, 0, 255],
+      ACCENT_RGB,
+    ]);
+    // No native background: the canvas theme's.
+    expect(paint(plain, { ...colors, background: null })[1]).toEqual(BACKGROUND);
+    // A translucent theme background: its color at full opacity.
+    const unset = { ...colors, background: null };
+    expect(paint({ ...plain, background: 'rgba(32, 64, 96, 0.5)' }, unset)[1]).toEqual([
+      32, 64, 96,
+    ]);
+    // A transparent one has no color: black or white, whichever contrasts with
+    // the fill (here the dark foreground, with no cursor color set anywhere).
+    const clear = { ...plain, background: 'rgba(0, 0, 0, 0)' };
+    expect(paint(clear, unset)).toEqual([
+      [1, 2, 3],
+      [255, 255, 255],
+    ]);
+    expect(paint(clear, { ...unset, cursor: { r: 255, g: 0, b: 0 } })[1]).toEqual([0, 0, 0]);
+    expect(paint({ ...clear, cursor: 'rgba(255, 255, 255, 0.5)' }, unset)[1]).toEqual([0, 0, 0]);
+    // An explicit translucent cursorAccent is drawn as given, over the cursor.
+    const translucent = {
+      ...plain,
+      background: 'rgba(0, 0, 0, 0)',
+      cursorAccent: 'rgba(255, 255, 255, 0.5)',
+    };
+    expect(paint(translucent, unset)[1]).toEqual([128, 128.5, 129]);
   });
 });
 
@@ -1684,8 +1864,8 @@ describe('sprites', () => {
         getGraphemeString: (_row, col) => (col === 1 ? '\ue0b0\ufe0f' : 'A'),
       };
       renderer.render(screen, true, 0, undefined, 0);
-      // The sprite, then its redraw under the block cursor.
-      expect(fills).toEqual(['rgb(205, 49, 49)', THEME.cursorAccent]);
+      // The block is painted first, so the sprite draws only once, in the accent.
+      expect(fills).toEqual([THEME.cursorAccent]);
       expect(text).toEqual(['\ue0b0\ufe0f', 'A']);
     } finally {
       renderer.dispose();

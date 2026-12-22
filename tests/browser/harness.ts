@@ -225,6 +225,10 @@ const api: HarnessApi = {
     term.cancelRenderLoop();
   },
 
+  focus(id) {
+    get(id).term.focus();
+  },
+
   render(id, force, viewportY) {
     const entry = get(id);
     const term = entry.term;

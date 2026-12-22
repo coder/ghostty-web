@@ -311,6 +311,7 @@ describe('lifetime and memory', () => {
       getRenderView: () => t.getRenderView(),
       'view.getLine': () => view.getLine(0),
       'view.getCursor': () => view.getCursor(),
+      'view.getColors': () => view.getColors(),
       'view.isRowDirty': () => view.isRowDirty(0),
       'view.clearDirty': () => view.clearDirty(),
       getScrollState: () => t.getScrollState(),
@@ -690,6 +691,33 @@ describe('cell decoding', () => {
       t.write('\x1b[5 q\x1b[?25l');
       expect(t.getCursor()).toMatchObject({ style: 'bar', blinking: true, visible: false });
     });
+  });
+
+  test('render views report the wide tail and cursor color; a held frame keeps its own', () => {
+    withTerm(
+      10,
+      3,
+      (t) => {
+        t.enableRenderHold();
+        const view = t.getRenderView();
+        t.write('中\x1b[1;2H'); // on the spacer tail
+        expect(view.getCursor()).toMatchObject({ x: 1, y: 0, wideTail: true });
+        expect(t.getCursor().wideTail).toBeUndefined();
+        t.write('\x1b[1;3H');
+        expect(view.getCursor().wideTail).toBe(false);
+        expect(view.getColors().cursor).toEqual({ r: 0x12, g: 0x34, b: 0x56 });
+        t.write('\x1b]12;#ff0000\x07');
+        expect(view.getColors().cursor).toEqual({ r: 255, g: 0, b: 0 });
+        t.write('\x1b[1;2H\x1b[?2026h\x1b]112\x07\x1b[1;5H');
+        const held = t.getPresentation();
+        expect(held).not.toBe(t);
+        expect(held.getColors?.()?.cursor).toEqual({ r: 255, g: 0, b: 0 });
+        expect(held.getCursor()).toMatchObject({ x: 1, wideTail: true });
+        // OSC 112 restored the configured color in the live view.
+        expect(view.getColors().cursor).toEqual({ r: 0x12, g: 0x34, b: 0x56 });
+      },
+      { cursorColor: 0x123456 }
+    );
   });
 
   test('history rows decode clusters and links without moving the screen or cursor', () => {
