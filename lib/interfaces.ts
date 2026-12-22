@@ -3,6 +3,7 @@
  */
 
 import type { Ghostty } from './ghostty';
+import type { UnderlineStyle } from './types';
 
 export interface ITerminalOptions {
   /**
@@ -233,6 +234,10 @@ export interface IBufferCell {
   isItalic(): number;
   /** Whether cell has underline style */
   isUnderline(): number;
+  /** SGR 4 variant, or UnderlineStyle.NONE when not underlined. */
+  getUnderlineStyle(): UnderlineStyle;
+  /** Whether the cell has an overline (SGR 53). */
+  isOverline(): number;
   /** Whether cell has strikethrough style */
   isStrikethrough(): number;
   /** Whether cell has blink style */
