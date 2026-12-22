@@ -5,14 +5,16 @@
  * Ported from Ghostty's `src/font/sprite/Face.zig` at commit 58deb5f
  * (https://github.com/ghostty-org/ghostty/blob/58deb5fb92503433c9da25047f9e7932b0ef1a2c/src/font/sprite/Face.zig).
  *
- * Differences from upstream: only the Powerline range is ported so far (no
- * box drawing, block elements, braille, branch, geometric shapes, legacy
- * computing or cursor and decoration sprites). Glyphs are recorded as
+ * Differences from upstream: only the Powerline, box-drawing and
+ * block-element ranges are ported (no braille, branch, geometric shapes,
+ * legacy computing or cursor and decoration sprites). Glyphs are recorded as
  * device-pixel drawing operations instead of being rasterized into an atlas,
  * and the caller passes the device-pixel size of the cell it draws into, since
  * cells at fractional device pixel ratios differ by a pixel.
  */
 
+import * as block from './block';
+import * as box from './box';
 import { SpriteCanvas, type SpriteOp } from './canvas';
 import type { SpriteMetrics } from './common';
 import * as powerline from './powerline';
@@ -39,7 +41,7 @@ interface Range {
  * case hex), sorted and checked for overlap, as upstream does at comptime.
  */
 const ranges: readonly Range[] = (() => {
-  const modules: Record<string, unknown>[] = [powerline];
+  const modules: Record<string, unknown>[] = [block, box, powerline];
   const found: (Range & { name: string })[] = [];
   for (const module of modules) {
     for (const [name, draw] of Object.entries(module)) {

@@ -11,7 +11,9 @@
  * cell's foreground colour. Strokes are recorded as fills of their outlines
  * (see stroke.ts). Rectangles therefore produce the same pixels as upstream.
  * Paths are anti-aliased by the browser rather than z2d, so their edge pixels
- * differ slightly.
+ * differ slightly. Upstream draws a glyph's finished coverage in a color whose
+ * alpha is the faint opacity (src/renderer/generic.zig:3193); `drawSprite`
+ * composites a translucent glyph once in the same way.
  */
 
 import { strokeOutline } from './stroke';
@@ -134,7 +136,74 @@ export class SpriteCanvas {
   }
 }
 
-function tracePath(ctx: CanvasRenderingContext2D, path: readonly PathCommand[]): void {
+/** Extents of sprite geometry in device pixels from the cell's top-left. */
+export interface SpriteBounds {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+/**
+ * Extents of every rect and path vertex (Bézier control points included, which
+ * enclose their curves), or null when nothing is drawn. Clips only shrink a
+ * fill, so they are ignored.
+ */
+export function spriteBounds(ops: readonly SpriteOp[]): SpriteBounds | null {
+  let x0 = Number.POSITIVE_INFINITY;
+  let y0 = Number.POSITIVE_INFINITY;
+  let x1 = Number.NEGATIVE_INFINITY;
+  let y1 = Number.NEGATIVE_INFINITY;
+  const add = (x: number, y: number) => {
+    x0 = Math.min(x0, x);
+    y0 = Math.min(y0, y);
+    x1 = Math.max(x1, x);
+    y1 = Math.max(y1, y);
+  };
+  for (const op of ops) {
+    if (op.kind === 'rect') {
+      add(op.x, op.y);
+      add(op.x + op.width, op.y + op.height);
+      continue;
+    }
+    for (const cmd of op.path) {
+      for (let i = 1; i + 1 < cmd.length; i += 2) add(cmd[i] as number, cmd[i + 1] as number);
+    }
+  }
+  return x0 <= x1 && y0 <= y1 ? { x0, y0, x1, y1 } : null;
+}
+
+type Context2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+interface Scratch {
+  canvas: HTMLCanvasElement | OffscreenCanvas;
+  ctx: Context2D;
+}
+
+/** Shared surface for compositing translucent glyphs; null when unavailable. */
+let scratch: Scratch | null | undefined;
+
+function scratchSurface(width: number, height: number): Scratch | null {
+  if (scratch === undefined) {
+    const canvas =
+      typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(width, height)
+        : typeof document !== 'undefined'
+          ? document.createElement('canvas')
+          : null;
+    const ctx = canvas?.getContext('2d') as Context2D | null | undefined;
+    scratch = canvas && ctx ? { canvas, ctx } : null;
+  }
+  if (!scratch) return null;
+  // Grow only: resizing clears the bitmap and resets the context state.
+  if (scratch.canvas.width < width || scratch.canvas.height < height) {
+    scratch.canvas.width = Math.max(scratch.canvas.width, width);
+    scratch.canvas.height = Math.max(scratch.canvas.height, height);
+  }
+  return scratch;
+}
+
+function tracePath(ctx: Context2D, path: readonly PathCommand[]): void {
   ctx.beginPath();
   for (const cmd of path) {
     switch (cmd[0]) {
@@ -157,10 +226,107 @@ function tracePath(ctx: CanvasRenderingContext2D, path: readonly PathCommand[]):
 /**
  * Replay sprite operations in the context's current fill style. The current
  * transform must map sprite coordinates to device pixels (identity scale,
- * translated to the cell's top-left). Rect alpha multiplies the context's
- * current globalAlpha.
+ * translated by whole pixels to the cell's top-left). Rect alpha multiplies the
+ * context's current globalAlpha.
+ *
+ * Below a globalAlpha of 1 (faint text), a glyph of several operations is
+ * drawn at full opacity on a scratch surface and composited once, so strokes
+ * that overlap (the centre of a cross) are not darker than the rest of the
+ * glyph. Whole-pixel rects that share no pixel (braille dots) already give
+ * that result when drawn directly. Overlapping opaque whole-pixel rects (box
+ * drawing) are filled once as one path. Neither needs the scratch surface.
  */
 export function drawSprite(ctx: CanvasRenderingContext2D, ops: readonly SpriteOp[]): void {
+  if (ctx.globalAlpha < 1 && ops.length > 1 && !isDisjointRects(ops)) {
+    const rects = opaqueRectPath(ops);
+    if (rects) {
+      ctx.fill(rects);
+      return;
+    }
+    if (drawComposited(ctx, ops)) return;
+  }
+  replay(ctx, ops);
+}
+
+const isWholePixelRect = (op: SpriteOp): op is Extract<SpriteOp, { kind: 'rect' }> =>
+  op.kind === 'rect' && [op.x, op.y, op.width, op.height].every(Number.isInteger);
+
+/** Per operation list (the renderer caches them), its opaque rects as one path. */
+const opaqueRectPaths = new WeakMap<readonly SpriteOp[], Path2D | null>();
+
+/**
+ * One path of every rect when all operations are opaque whole-pixel rects,
+ * else null (also without Path2D). Its nonzero fill covers each pixel once
+ * however the rects overlap, without anti-aliasing at whole-pixel edges.
+ */
+function opaqueRectPath(ops: readonly SpriteOp[]): Path2D | null {
+  let path = opaqueRectPaths.get(ops);
+  if (path !== undefined) return path;
+  path = null;
+  if (
+    typeof Path2D !== 'undefined' &&
+    ops.every((op) => isWholePixelRect(op) && op.alpha === 255)
+  ) {
+    path = new Path2D();
+    for (const op of ops as readonly Extract<SpriteOp, { kind: 'rect' }>[]) {
+      path.rect(op.x, op.y, op.width, op.height);
+    }
+  }
+  opaqueRectPaths.set(ops, path);
+  return path;
+}
+
+/** Per operation list (the renderer caches them), whether it is disjoint rects. */
+const disjointRects = new WeakMap<readonly SpriteOp[], boolean>();
+
+/**
+ * Whether every operation is a whole-pixel rect and no two cover the same
+ * pixel, so each pixel is drawn at most once.
+ */
+function isDisjointRects(ops: readonly SpriteOp[]): boolean {
+  let disjoint = disjointRects.get(ops);
+  if (disjoint !== undefined) return disjoint;
+  disjoint = ops.every(
+    (a, i) =>
+      isWholePixelRect(a) &&
+      ops
+        .slice(0, i)
+        .every(
+          (b) =>
+            b.kind === 'rect' &&
+            (a.x >= b.x + b.width ||
+              b.x >= a.x + a.width ||
+              a.y >= b.y + b.height ||
+              b.y >= a.y + a.height)
+        )
+  );
+  disjointRects.set(ops, disjoint);
+  return disjoint;
+}
+
+/** Draw `ops` through the scratch surface; false when there is none. */
+function drawComposited(ctx: CanvasRenderingContext2D, ops: readonly SpriteOp[]): boolean {
+  const bounds = spriteBounds(ops);
+  if (!bounds) return true;
+  // Whole pixels around the geometry, which holds all of its anti-aliasing.
+  const x = Math.floor(bounds.x0) - 1;
+  const y = Math.floor(bounds.y0) - 1;
+  const width = Math.ceil(bounds.x1) + 1 - x;
+  const height = Math.ceil(bounds.y1) + 1 - y;
+  const surface = scratchSurface(width, height);
+  if (!surface) return false;
+  const s = surface.ctx;
+  s.setTransform(1, 0, 0, 1, 0, 0);
+  s.globalAlpha = 1;
+  s.clearRect(0, 0, width, height);
+  s.setTransform(1, 0, 0, 1, -x, -y);
+  s.fillStyle = ctx.fillStyle;
+  replay(s, ops);
+  ctx.drawImage(surface.canvas, 0, 0, width, height, x, y, width, height);
+  return true;
+}
+
+function replay(ctx: Context2D, ops: readonly SpriteOp[]): void {
   const baseAlpha = ctx.globalAlpha;
   for (const op of ops) {
     switch (op.kind) {

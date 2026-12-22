@@ -8,6 +8,7 @@
  */
 
 import { afterEach, describe, expect, test } from 'bun:test';
+import { LOGO, blockInk } from './font/sprite/testdata/blocks';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
 import type { DecorationMetrics } from './renderer/decorations';
@@ -1495,7 +1496,7 @@ describe('symbol and icon constraints', () => {
     }
   });
 
-  test('sprites, emoji, grapheme clusters and text draw unchanged', () => {
+  test('sprites bypass font drawing; emoji, grapheme clusters and text stay unscaled', () => {
     const cluster = `${ARROW}\u20dd`;
     const glyphs = Object.fromEntries(
       ['\u2500', '\u{1F600}', 'A', cluster].map((text) => [text, WIDE_ARROW])
@@ -1505,10 +1506,10 @@ describe('symbol and icon constraints', () => {
       const emoji = { ...cell('\u{1F600}'), width: 2 };
       const row = [cell('\u2500'), emoji, { ...BLANK, width: 0 }, cell('A'), cell(ARROW, 1)];
       render(renderer, [row], { getGraphemeString: () => cluster });
-      expect(drawn.map((d) => d.text)).toEqual(['\u2500', '\u{1F600}', 'A', cluster]);
+      expect(drawn.map((d) => d.text)).toEqual(['\u{1F600}', 'A', cluster]);
       for (const [i, box] of drawn.entries()) {
         expect(box.scaled).toBe(false);
-        expect(box.x0).toBe([0, 10, 30, 40][i]);
+        expect(box.x0).toBe([10, 30, 40][i]);
       }
     } finally {
       renderer.dispose();
@@ -1546,6 +1547,38 @@ describe('symbol and icon constraints', () => {
 });
 
 describe('sprites', () => {
+  test('block and quadrant pixel art fills exact device pixels at odd and fractional cell sizes', () => {
+    for (const dpr of [1, 1.25, 1.5, 2]) {
+      const { renderer, model, screen } = setup(dpr, 10, 4);
+      try {
+        screen.cursor.visible = false;
+        LOGO.forEach((line, row) => screen.put(row, 0, line, { fg: RED }));
+        renderer.render(screen, true);
+        const wrong: string[] = [];
+        for (let row = 0; row < 4; row++) {
+          const y0 = edge(row, METRICS.height, dpr);
+          const y1 = edge(row + 1, METRICS.height, dpr);
+          for (let col = 0; col < 10; col++) {
+            const x0 = edge(col, METRICS.width, dpr);
+            const x1 = edge(col + 1, METRICS.width, dpr);
+            const char = [...(LOGO[row] ?? '')][col] ?? ' ';
+            // The last column's rounded edge may lie past the canvas.
+            for (let y = y0; y < Math.min(y1, model.height); y++) {
+              for (let x = x0; x < Math.min(x1, model.width); x++) {
+                const ink = blockInk(char, x - x0, y - y0, x1 - x0, y1 - y0);
+                const want = JSON.stringify(ink ? RED : BACKGROUND);
+                if (JSON.stringify(model.colorAt(x, y)) !== want) wrong.push(`${x},${y}`);
+              }
+            }
+          }
+        }
+        expect({ dpr, wrong: wrong.slice(0, 8) }).toEqual({ dpr, wrong: [] });
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+
   test('Powerline cells draw sprites in the cell and cursor colours; clusters and text keep the font', () => {
     const renderer = new CanvasRenderer(document.createElement('canvas'), { theme: THEME });
     try {

@@ -7,6 +7,7 @@
 
 import { hasSprite, renderSprite } from '../../lib/font/sprite/face';
 import { UPSTREAM_METRICS, atlasSlot, upstreamAtlas } from '../../lib/font/sprite/testdata/atlas';
+import { blockInk as ink, LOGO as logo } from '../../lib/font/sprite/testdata/blocks';
 import { THEME, expect, expectProbe, expectSameCells, test } from './support/fixture';
 import { type Image, type Rect, hexAt, inkCount, parseHex, uniformColor } from './support/pixels';
 
@@ -30,8 +31,11 @@ interface GlyphDiff {
  */
 const isPathGlyphOk = (d: GlyphDiff) => d.flipped === 0 && d.coverage <= Math.max(1, 0.2 * d.ink);
 
-/** Reference blocks and the codepoints ported from each (all of upstream's ranges). */
-const BLOCKS = [{ start: 0xe000, ported: [0xe000, 0xe0ff] }] as const;
+/** Reference blocks and the codepoints ported from each (U+25A0 onwards is not ported). */
+const BLOCKS = [
+  { start: 0x2500, ported: [0x2500, 0x259f] },
+  { start: 0xe000, ported: [0xe000, 0xe0ff] },
+] as const;
 
 for (const { start, ported } of BLOCKS) {
   for (const metrics of UPSTREAM_METRICS) {
@@ -132,6 +136,90 @@ test('a Powerline sprite fills its cell on device-pixel edges in the foreground 
     },
     image
   );
+});
+
+test('faint corners, crosses and quadrants have uniform coverage at intersections', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 5, rows: 2 });
+  await term.writeAndSettle('\x1b[?25l\x1b[2;31m┌┼▛');
+  const { image, grid } = await term.capture();
+  for (let col = 0; col < 3; col++) {
+    const colors = new Set<string>();
+    for (let y = 0; y < Math.round(grid.cellH); y++) {
+      for (let x = Math.round(col * grid.cellW); x < Math.round((col + 1) * grid.cellW); x++) {
+        colors.add(hexAt(image, x, y));
+      }
+    }
+    // One foreground shade throughout, even where the stroke rectangles overlap.
+    expect(colors.delete(THEME.background)).toBe(true);
+    expect(colors.size).toBe(1);
+    expect(colors.has(THEME.red)).toBe(false);
+  }
+});
+
+for (const dpr of [1, 2]) {
+  test.describe(`faint diagonal cross at DPR ${dpr}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+
+    test('the centre of a faint ╳ is no brighter than a single faint stroke', async ({
+      harness,
+    }) => {
+      const term = await harness.create({ cols: 3, rows: 2 });
+      await term.writeAndSettle('\x1b[?25l\x1b[1;2H\x1b[2;31m╳\x1b[0m');
+      const { image, grid } = await term.capture();
+      const bg = parseHex(THEME.background)[0];
+      const fg = parseHex(THEME.red)[0];
+      const cx = Math.round(1.5 * grid.cellW);
+      const cy = Math.round(0.5 * grid.cellH);
+      // Largest red-channel coverage at the crossing, as a fraction of fully
+      // covered unfaint ink (red is the channel that separates them most).
+      let peak = 0;
+      for (let y = cy - 2; y <= cy + 2; y++) {
+        for (let x = cx - 2; x <= cx + 2; x++) {
+          peak = Math.max(peak, (image.data[(y * image.width + x) * 4] - bg) / (fg - bg));
+        }
+      }
+      // Both strokes composite once at faint opacity (0.5): where they overlap,
+      // the ink is one stroke's, not one faint stroke over another (0.75).
+      // The slack covers 8-bit rounding.
+      await expectProbe(
+        'faint-cross-centre',
+        { inked: peak > 0.25, noBrighterThanOneStroke: peak <= 0.5 + 2 / (fg - bg) },
+        { inked: true, noBrighterThanOneStroke: true },
+        image
+      );
+    });
+  });
+}
+
+test('Claude Code logo quadrants tile exact device pixels in the terminal', async ({ harness }) => {
+  const term = await harness.create({ cols: 10, rows: 4 });
+  await term.writeAndSettle(`\x1b[31m${logo.join('\r\n')}\x1b[0m\x1b[4;10H`);
+  const { image, grid } = await term.capture();
+  const wrong: string[] = [];
+  const widths = new Set<number>();
+  logo.forEach((line, row) => {
+    const y0 = Math.round(row * grid.cellH);
+    const y1 = Math.round((row + 1) * grid.cellH);
+    [...line].forEach((char, col) => {
+      const x0 = Math.round(col * grid.cellW);
+      const x1 = Math.round((col + 1) * grid.cellW);
+      widths.add(x1 - x0);
+      for (let y = y0; y < y1; y++) {
+        for (let x = x0; x < x1; x++) {
+          const want = ink(char, x - x0, y - y0, x1 - x0, y1 - y0) ? THEME.red : THEME.background;
+          if (hexAt(image, x, y) !== want) wrong.push(`${x},${y}`);
+        }
+      }
+    });
+  });
+  await expectProbe('logo-pixels', wrong.slice(0, 8), [], image);
+  // Stimulus check: the harness font gives an odd cell width.
+  expect(
+    [...widths].some((w) => w % 2 === 1),
+    `cell widths ${[...widths]}`
+  ).toBe(true);
 });
 
 /** Pixels in `rect` that are neither `a`, `b` nor a blend of the two, within `tolerance` per channel. */
