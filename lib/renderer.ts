@@ -638,7 +638,7 @@ export class CanvasRenderer {
     const cursorRows: number[] = [];
     if (!sameCursor(drawn, this.lastCursor)) {
       for (const changed of [drawn, this.lastCursor]) {
-        if (changed) cursorRows.push(changed.y, changed.y - 1);
+        if (changed) cursorRows.push(changed.y);
       }
     }
 
@@ -719,34 +719,24 @@ export class CanvasRenderer {
       this.previousHoveredLinkRange = this.hoveredLinkRange;
     }
 
-    // Tall text overflows upward. Sprite joins can also extend down into the
-    // next band, which we invalidate as we paint rows from top to bottom.
+    // Rows whose cells or drawing state (selection, hover, cursor, preedit)
+    // changed. Each repaints its own band and the band above, which shows its
+    // upward glyph overflow (including the preedit's and that of the cells the
+    // preedit covers). A changed row whose sprites spill down also repaints the
+    // band below, decided as rows are painted from top to bottom.
     if (forceAll) this.downwardSprites.clear();
-    const repaint: boolean[] = new Array(dims.rows).fill(false);
+    const changed: boolean[] = new Array(dims.rows).fill(false);
     for (let y = 0; y < dims.rows; y++) {
       // When scrolled, always force render all lines since we're showing scrollback
-      const needsRender =
+      changed[y] =
         !nativeViewport && viewportY > 0
           ? true
           : forceAll || buffer.isRowDirty(y) || selectionRows.has(y) || hyperlinkRows.has(y);
-
-      if (needsRender) {
-        repaint[y] = true;
-        // The band above shows this row's upward glyph overflow
-        if (y > 0) repaint[y - 1] = true;
-      }
     }
-    for (const y of cursorRows) {
-      if (y >= 0 && y < dims.rows) repaint[y] = true;
+    for (const y of [...cursorRows, ...preeditRows]) {
+      if (y >= 0 && y < dims.rows) changed[y] = true;
     }
-    // The band above draws the upward overflow of the preedit, and of the
-    // cells it covered (pass 3), so it repaints with the preedit row.
-    for (const y of preeditRows) {
-      if (y >= 0 && y < dims.rows) {
-        repaint[y] = true;
-        if (y > 0) repaint[y - 1] = true;
-      }
-    }
+    const repaint = changed.map((own, y) => own || changed[y + 1] === true);
 
     // Render each line
     let painted: { start: number; end: number } | undefined;
@@ -758,7 +748,10 @@ export class CanvasRenderer {
       if (line) {
         const hadSpill = this.downwardSprites.delete(y);
         this.renderLine(line, y, dims.cols);
-        if (y + 1 < dims.rows && (hadSpill || this.downwardSprites.has(y))) repaint[y + 1] = true;
+        // An unchanged row repainted for a neighbor draws the same overhang
+        // that the band below already holds, so the repaint does not cascade.
+        const spills = hadSpill || this.downwardSprites.has(y);
+        if (changed[y] && spills && y + 1 < dims.rows) repaint[y + 1] = true;
         if (painted) painted.end = y;
         else painted = { start: y, end: y };
       }
@@ -828,9 +821,12 @@ export class CanvasRenderer {
    * cover any left-extending portions of graphemes from cell N-1.
    *
    * Everything is confined to this row's band, so the band's pixels depend only
-   * on this row and the row below it (whose tall glyphs reach up into it). An
-   * incremental frame that repaints the band therefore produces exactly the
-   * pixels of a full redraw, and pixels outside the band are never touched.
+   * on this row, the row below it (whose tall glyphs reach up into it) and the
+   * sprites of the row above that spill down into it (recorded in
+   * downwardSprites when that row was last painted). An incremental frame that
+   * repaints the band therefore produces exactly the pixels of a full redraw,
+   * provided the band repaints whenever either neighbor's overflow changes, and
+   * pixels outside the band are never touched.
    */
   private renderLine(line: GhosttyCell[], y: number, cols: number): void {
     const top = this.deviceY(y);

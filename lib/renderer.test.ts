@@ -1047,23 +1047,57 @@ describe('incremental frames', () => {
     }
   });
 
+  /** Record the rows each later frame repaints. */
+  function spyRepaints(renderer: CanvasRenderer): number[] {
+    const repainted: number[] = [];
+    const internals = renderer as unknown as {
+      renderLine(line: GhosttyCell[], y: number, cols: number): void;
+    };
+    const line = internals.renderLine.bind(renderer);
+    internals.renderLine = (cells, y, cols) => {
+      repainted.push(y);
+      line(cells, y, cols);
+    };
+    return repainted;
+  }
+
   test('a one-row edit repaints only its own band and the band above', () => {
     const { renderer, screen } = setup(1, 8, 10);
     try {
       screen.cursor.visible = false;
       renderer.render(screen, true);
-      const repainted: number[] = [];
-      const internals = renderer as unknown as {
-        renderLine(line: GhosttyCell[], y: number, cols: number): void;
-      };
-      const line = internals.renderLine.bind(renderer);
-      internals.renderLine = (cells, y, cols) => {
-        repainted.push(y);
-        line(cells, y, cols);
-      };
+      const repainted = spyRepaints(renderer);
       screen.put(4, 0, 'X');
       renderer.render(screen, false);
       expect(repainted).toEqual([3, 4]);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('a diagonal repaints the band below only when its own row changes', () => {
+    const { renderer, screen } = setup(1, 8, 10);
+    try {
+      screen.cursor.visible = false;
+      renderer.render(screen, true);
+      const repainted = spyRepaints(renderer);
+      const frame = () => {
+        renderer.render(screen, false);
+        return repainted.splice(0);
+      };
+      // A new diagonal's overhang reaches the band below.
+      screen.put(2, 1, '\u2572');
+      expect(frame()).toEqual([1, 2, 3]);
+      screen.put(3, 1, '\u2571');
+      screen.put(4, 1, '\u2572');
+      expect(frame()).toEqual([2, 3, 4, 5]);
+      // Row 2 repaints for the edited row's upward overflow and row 4 for its
+      // overhang. Neither changed, so their own overhangs are already drawn.
+      screen.put(3, 6, 'X');
+      expect(frame()).toEqual([2, 3, 4]);
+      // An erased diagonal clears its overhang from the band below.
+      screen.put(3, 1, ' ');
+      expect(frame()).toEqual([2, 3, 4]);
     } finally {
       renderer.dispose();
     }

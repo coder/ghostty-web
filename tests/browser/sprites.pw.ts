@@ -313,3 +313,42 @@ test("a diagonal's overshoot reaches both neighboring rows", async ({ harness })
     erased.image
   );
 });
+
+test('incremental frames keep diagonals that are added or stacked in consecutive rows', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 8, rows: 6 });
+  await term.writeAndSettle('\x1b[?25l\x1b[1;1H');
+  await term.park();
+  await term.render(true);
+  const matchesFull = async (assertion: string, data: string) => {
+    await term.write(`${data}\x1b[1;1H`);
+    await term.render(false);
+    const incremental = await term.capture();
+    await term.render(true);
+    const full = await term.capture();
+    await expectSameCells(assertion, incremental.image, full.image, full.grid);
+    return full;
+  };
+  const added = await matchesFull(
+    'added-equals-full',
+    '\x1b[31m\x1b[2;2H\u2572\u2571\x1b[3;2H\u2571\u2572\x1b[4;2H\u2572\u2571\x1b[0m'
+  );
+  // Stimulus check: the stack's overshoot reaches the blank rows around it.
+  const { grid } = added;
+  const seamInk = [0, 4].map((row) => {
+    const rect = cellRect(grid, row, 1, added.image);
+    const right = cellRect(grid, row, 2, added.image);
+    const y0 = row === 0 ? rect.y1 - 1 : rect.y0;
+    return inkCount(added.image, { ...rect, x1: right.x1, y0, y1: y0 + 1 }, THEME.background, 8);
+  });
+  await expectProbe(
+    'seam-ink',
+    seamInk.every((n) => n > 0),
+    true,
+    added.image
+  );
+  await matchesFull('neighbor-edit-equals-full', '\x1b[3;7HX');
+  await matchesFull('replaced-equals-full', '\x1b[3;2H\x1b[34m\u2573\u2573\x1b[0m');
+  await matchesFull('erased-equals-full', '\x1b[3;2H  ');
+});
