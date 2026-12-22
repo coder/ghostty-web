@@ -100,7 +100,11 @@ export interface ITerminalCore {
   rows: number;
   element?: HTMLElement;
   textarea?: HTMLTextAreaElement;
-  /** Fires when a font remeasurement changes the cell size (see Terminal.remeasureFont). */
+  /**
+   * Fires when the cell's CSS size changes: a font remeasurement, or a
+   * devicePixelRatio change remeasuring the whole-device-pixel cell (see
+   * Terminal.onFontMetricsChange).
+   */
   onFontMetricsChange?: IEvent<void>;
 }
 

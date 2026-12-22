@@ -31,10 +31,13 @@ export interface NativeMouseEvent {
   action: 'press' | 'release' | 'motion';
   /** `null` = motion without a pressed button. `four`..`seven` are wheel buttons. */
   button: 'left' | 'middle' | 'right' | 'four' | 'five' | 'six' | 'seven' | 'eight' | 'nine' | null;
-  /** CSS pixels relative to the canvas origin; negative or beyond the grid is allowed. */
+  /**
+   * Device pixels (CSS pixels from the canvas origin times the devicePixelRatio,
+   * like Ghostty's physical pixels); negative or beyond the grid is allowed.
+   */
   x: number;
   y: number;
-  /** Integer CSS cell metrics; the grid is `cols * cellWidth` x `rows * cellHeight`, unpadded. */
+  /** Whole device-pixel cell size; the grid is `cols * cellWidth` x `rows * cellHeight`, unpadded. */
   cellWidth: number;
   cellHeight: number;
   mods: Mods;
