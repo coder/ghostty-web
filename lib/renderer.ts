@@ -874,7 +874,9 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
-    // Sprites are drawn inside their own cell.
+    // Sprites are not redrawn into the row above: for now each sprite's ink is
+    // clipped to its own row's band, which trims a diagonal's corner overshoot
+    // (see renderCellSprite).
     if (this.isSpriteCell(cell)) return false;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
@@ -1193,17 +1195,23 @@ export class CanvasRenderer {
   }
 
   /**
-   * Box-drawing stroke width in device pixels. Temporary: derived from the cell
-   * height until shared font metrics provide Ghostty's value (the font's
-   * underline thickness, rounded up).
+   * Box-drawing stroke width in device pixels. Ghostty uses the font's
+   * underline thickness, so this reuses the decoration estimate until shared
+   * cell metrics provide one value for both.
    */
   private spriteBoxThickness(): number {
-    return Math.max(1, Math.floor((this.metrics.height * this.devicePixelRatio) / 16));
+    return this.decorationMetrics().underlineThickness;
   }
 
   /**
    * Draw a sprite cell in the current fill style and alpha, on the device-pixel
    * edges its background uses, so neighbouring sprites tile without seams.
+   *
+   * Temporary limitation: the sprite is drawn under its row's band clip (see
+   * renderLineBand), so ink outside the row is dropped. Solid Powerline shapes
+   * stay inside the cell and are unaffected; the light diagonals lose the
+   * slight overshoot past the cell corners that Ghostty draws into the rows
+   * above and below, and only meet the next row's diagonal at the shared edge.
    */
   private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
     const left = this.deviceX(x);
