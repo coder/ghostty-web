@@ -282,9 +282,12 @@ export class InputHandler {
   private preeditHandler?: (text: string | null) => void;
   // Pending removal of committed text from the input element (see clearCommittedInput)
   private committedInputClear?: ReturnType<typeof setTimeout>;
-  // A composition's text is never shown once focus leaves its editing target.
+  // A composition's text is never shown or sent once focus leaves its editing
+  // target, and its uncommitted text is removed from the input element.
   private readonly handleCompositionFocusOut = (event: FocusEvent): void => {
-    if (this.isComposing && event.target === this.compositionTarget) this.endComposition();
+    if (!this.isComposing || event.target !== this.compositionTarget) return;
+    this.endComposition();
+    this.clearCommittedInput(event.target);
   };
   private isDisposed = false;
   private mouseButtonsPressed = 0; // Button tracking for standalone (host-encoded) mouse reports
@@ -994,13 +997,13 @@ export class InputHandler {
   }
 
   /**
-   * Remove committed composition text from the input element, which the
-   * browser leaves there (composition edits cannot be cancelled). Otherwise the
-   * element accumulates everything typed through an IME, and an input method
-   * that reads the text before the caret could recompose and resend it. The
-   * clear waits for the next task, so the browser has finished the commit, and
-   * is skipped if a composition is active then or the value was replaced
-   * meanwhile (the context menu's copy text).
+   * Remove committed or abandoned composition text from the input element,
+   * which the browser leaves there (composition edits cannot be cancelled).
+   * Otherwise the element accumulates everything typed through an IME, and an
+   * input method that reads the text before the caret could recompose and
+   * resend it. The clear waits for the next task, so the browser has finished
+   * the commit, and is skipped if a composition is active then or the value
+   * was replaced meanwhile (the context menu's copy text).
    */
   private clearCommittedInput(target: EventTarget | null): void {
     if (!target || target !== this.inputElement) return;
