@@ -10,6 +10,7 @@
  * - Dirty line optimization for 60 FPS
  */
 
+import { type SpriteOp, drawSprite, hasSprite, renderSprite } from './font/sprite/face';
 import type { ITheme } from './interfaces';
 import {
   type DecorationBox,
@@ -202,6 +203,9 @@ export class CanvasRenderer {
   // Constraint metrics derived from `metrics`; a new metrics object (font,
   // size or remeasure) also drops glyphPlacements (see constraintMetrics)
   private glyphMetrics?: { source: FontMetrics; value: ConstraintMetrics };
+
+  // Sprite drawing operations per codepoint and device-pixel cell size
+  private sprites = new Map<string, readonly SpriteOp[]>();
 
   // Selection manager (for rendering selection)
   private selectionManager?: SelectionManager;
@@ -859,6 +863,10 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
+    // Sprites are not redrawn into the row above: for now each sprite's ink is
+    // clipped to its own row's band, which trims a diagonal's corner overshoot
+    // (see renderCellSprite).
+    if (this.isSpriteCell(cell)) return false;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
     const text = this.cellText(cell, x, y);
@@ -1074,28 +1082,30 @@ export class CanvasRenderer {
     const textX = cellX;
     const textY = cellY + this.metrics.baseline;
 
-    // Get the character to render - use grapheme lookup for complex scripts
     this.ctx.fillStyle = textColor;
-    const text = this.cellText(cell, x, y);
-    const placement = this.constrainedGlyph(cell, x, line, font, text);
-    if (placement) {
-      // Text is drawn under the plain devicePixelRatio scale set by the
-      // caller; scale the glyph about its pen origin, then restore it.
-      const dpr = this.devicePixelRatio;
-      this.ctx.setTransform(
-        dpr * placement.scaleX,
-        0,
-        0,
-        dpr * placement.scaleY,
-        dpr * (cellX + placement.x),
-        dpr * (cellY + placement.y)
-      );
-      this.ctx.fillText(text, 0, 0);
-      this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (this.isSpriteCell(cell)) {
+      this.renderCellSprite(cell, x, y);
     } else {
-      this.ctx.fillText(text, textX, textY);
+      const text = this.cellText(cell, x, y);
+      const placement = this.constrainedGlyph(cell, x, line, font, text);
+      if (placement) {
+        // Text is drawn under the plain devicePixelRatio scale set by the
+        // caller; scale the glyph about its pen origin, then restore it.
+        const dpr = this.devicePixelRatio;
+        this.ctx.setTransform(
+          dpr * placement.scaleX,
+          0,
+          0,
+          dpr * placement.scaleY,
+          dpr * (cellX + placement.x),
+          dpr * (cellY + placement.y)
+        );
+        this.ctx.fillText(text, 0, 0);
+        this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      } else {
+        this.ctx.fillText(text, textX, textY);
+      }
     }
-
     if (cell.flags & CellFlags.STRIKETHROUGH) {
       this.drawDecorations(cell, x, y, (ctx, box, metrics) => {
         ctx.fillStyle = textColor;
@@ -1155,6 +1165,57 @@ export class CanvasRenderer {
         const left = this.deviceX(col);
         draw(this.ctx, { left, top, width: this.deviceX(col + 1) - left, height }, metrics);
       }
+    } finally {
+      this.ctx.restore();
+    }
+  }
+
+  /**
+   * Whether a cell is drawn as a built-in sprite instead of font text.
+   * Grapheme clusters keep font text.
+   */
+  private isSpriteCell(cell: GhosttyCell): boolean {
+    return cell.grapheme_len === 0 && hasSprite(cell.codepoint);
+  }
+
+  /**
+   * Box-drawing stroke width in device pixels. Ghostty uses the font's
+   * underline thickness, so this reuses the decoration estimate until shared
+   * cell metrics provide one value for both.
+   */
+  private spriteBoxThickness(): number {
+    return this.decorationMetrics().underlineThickness;
+  }
+
+  /**
+   * Draw a sprite cell in the current fill style and alpha, on the device-pixel
+   * edges its background uses, so neighbouring sprites tile without seams.
+   *
+   * Temporary limitation: the sprite is drawn under its row's band clip (see
+   * renderLineBand), so ink outside the row is dropped. Solid Powerline shapes
+   * stay inside the cell. Light diagonals and outlined angles (U+E0B1 and
+   * U+E0B3) lose the stroke ends that extend past the top and bottom edges.
+   */
+  private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
+    const left = this.deviceX(x);
+    const top = this.deviceY(y);
+    const metrics = {
+      width: this.deviceX(x + 1) - left,
+      height: this.deviceY(y + 1) - top,
+      boxThickness: this.spriteBoxThickness(),
+    };
+    const width = this.deviceX(x + cell.width) - left;
+    const key = `${cell.codepoint}:${metrics.width}:${width}:${metrics.height}:${metrics.boxThickness}`;
+    let ops = this.sprites.get(key);
+    if (ops === undefined) {
+      ops = renderSprite(cell.codepoint, metrics, width) ?? [];
+      if (this.sprites.size >= 4096) this.sprites.clear();
+      this.sprites.set(key, ops);
+    }
+    this.ctx.save();
+    try {
+      this.ctx.setTransform(1, 0, 0, 1, left, top);
+      drawSprite(this.ctx, ops);
     } finally {
       this.ctx.restore();
     }

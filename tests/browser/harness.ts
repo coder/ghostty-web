@@ -9,6 +9,7 @@
  * Every wait is tied to animation frames or promises; there are no timers.
  */
 
+import { drawSprite, renderSprite } from '../../lib/font/sprite/face';
 import { Ghostty } from '../../lib/ghostty';
 import type { ITheme } from '../../lib/interfaces';
 import type { CanvasRenderer } from '../../lib/renderer';
@@ -149,7 +150,7 @@ async function canvasHash(entry: Entry): Promise<string> {
   return `${width}x${height}:${digest}`;
 }
 
-function toBinary(pixels: Uint8ClampedArray): string {
+function toBinary(pixels: Uint8Array | Uint8ClampedArray): string {
   let binary = '';
   for (let i = 0; i < pixels.length; i += 0x8000) {
     binary += String.fromCharCode(...pixels.subarray(i, i + 0x8000));
@@ -386,6 +387,32 @@ const api: HarnessApi = {
       baselineY: pad + request.fontSize,
       advance,
     };
+  },
+
+  spriteSheet(request) {
+    // Independent of the renderer: each sprite at an integer device-pixel
+    // origin, clipped to its own slot, on a transparent canvas.
+    const canvas = document.createElement('canvas');
+    canvas.width = request.width;
+    canvas.height = request.height;
+    const ctx = canvas.getContext('2d', { alpha: true });
+    if (!ctx) fail('NO_CONTEXT', 'sprite sheet context');
+    ctx.fillStyle = '#ffffff';
+    for (const glyph of request.glyphs) {
+      const ops = renderSprite(glyph.cp, request.metrics);
+      if (!ops) fail('NO_SPRITE', `U+${glyph.cp.toString(16)}`);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(glyph.clip.x, glyph.clip.y, glyph.clip.width, glyph.clip.height);
+      ctx.clip();
+      ctx.setTransform(1, 0, 0, 1, glyph.x, glyph.y);
+      drawSprite(ctx, ops);
+      ctx.restore();
+    }
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const alpha = new Uint8Array(canvas.width * canvas.height);
+    for (let i = 0; i < alpha.length; i++) alpha[i] = pixels[i * 4 + 3];
+    return { width: canvas.width, height: canvas.height, alpha: btoa(toBinary(alpha)) };
   },
 
   // --- Viewport, scrolling and selection: public Terminal API only. ---
