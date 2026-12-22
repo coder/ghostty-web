@@ -207,16 +207,24 @@ describe('keyboard: text, layouts and composition', () => {
 
   test('a printable keydown and its beforeinput send the text once', () =>
     withTerminal({}, ({ container, data }) => {
+      const insertA = () =>
+        container.querySelector('textarea')!.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: 'a',
+          })
+        );
       key(container, { key: 'a', code: 'KeyA' });
-      container.querySelector('textarea')!.dispatchEvent(
-        new InputEvent('beforeinput', {
-          bubbles: true,
-          cancelable: true,
-          inputType: 'insertText',
-          data: 'a',
-        })
-      );
+      insertA();
       expect(data).toEqual(['a']);
+      // A cancelled keydown has no beforeinput; an input method's next keyCode
+      // 229 key is new input, not that key's echo.
+      key(container, { key: 'a', code: 'KeyA' });
+      key(container, { key: 'Unidentified', code: '', keyCode: 229 });
+      insertA();
+      expect(data).toEqual(['a', 'a', 'a']);
     }));
 
   test('soft-keyboard text committed to the focused container is sent once', () =>

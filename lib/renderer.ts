@@ -130,7 +130,10 @@ export interface RendererOptions {
 /**
  * Cell size in CSS pixels. The grid is laid out in whole device pixels, so at
  * a fractional devicePixelRatio (or an odd device size at DPR 2) these values
- * are fractions: device pixels divided by the ratio.
+ * are fractions: device pixels divided by the ratio. Use them for CSS layout.
+ * Pixel sizes reported to applications and the PTY are device pixels, the
+ * canvas backing store (`getCanvas().width` x `.height`), not these CSS
+ * values (see Terminal.onFontMetricsChange).
  */
 export interface FontMetrics {
   width: number; // Character cell width in CSS pixels
@@ -1777,6 +1780,10 @@ export class CanvasRenderer {
     ctx.fillStyle = `rgba(128, 128, 128, ${baseOpacity * opacity})`;
     ctx.fillRect(scrollbarX, thumbY, scrollbarWidth, thumbHeight);
   }
+  /**
+   * Cell size in CSS pixels, for layout. Pixel sizes sent to the PTY use the
+   * device-pixel backing store instead (see FontMetrics).
+   */
   public getMetrics(): FontMetrics {
     return this.metrics;
   }

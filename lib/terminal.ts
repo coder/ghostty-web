@@ -184,9 +184,17 @@ export class Terminal implements ITerminalCore {
   /**
    * The cell size changed because `remeasureFont()` found new font metrics, or
    * because a devicePixelRatio change (zoom, another display) remeasured the
-   * whole-device-pixel cell to a different CSS size.
+   * whole-device-pixel cell, also when its CSS size stayed the same (1x to 2x).
    * `cols` and `rows` are unchanged; hosts that size the grid to a container
    * refit here. FitAddon does this itself while its last fit is current.
+   *
+   * Pixel sizes reported to applications (XTWINOPS 14/16 t, in-band resize
+   * mode 2048, SGR-pixel mouse) are device pixels: the canvas backing store
+   * (`renderer.getCanvas().width` x `.height`), not its CSS size, which
+   * differs at any devicePixelRatio other than 1. A host that sets the PTY's
+   * pixel size (TIOCSWINSZ `ws_xpixel`/`ws_ypixel`) should send the backing
+   * store size after `open()`, each resize or font option change, and this
+   * event, so the two agree.
    */
   public readonly onFontMetricsChange: IEvent<void> = this.fontMetricsChangeEmitter.event;
 
@@ -658,6 +666,7 @@ export class Terminal implements ITerminalCore {
       // that an absolutely positioned textarea precedes, dropping its commit.
       parent.insertBefore(this.compositionSink, this.canvas);
       this.browserSurface.listen(parent, 'focus', this.handleContainerFocus);
+      this.browserSurface.listen(parent, 'mousedown', this.handleContainerPress);
 
       // Focus textarea on interaction - preventDefault before focus
       // Desktop: mousedown
@@ -1156,7 +1165,9 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Focus terminal input
+   * Focus terminal input. The focused terminal draws its cursor in its
+   * configured or DECSCUSR shape; regaining focus shows a blinking cursor at
+   * once and restarts its blink period.
    */
   focus(): void {
     if (this.isOpen && this.element) {
@@ -1168,7 +1179,8 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Blur terminal (remove focus)
+   * Blur terminal (remove focus). Unfocused, the cursor is a steady hollow
+   * block whatever its shape or blink setting.
    */
   blur(): void {
     if (this.isOpen && this.element) {
@@ -1472,6 +1484,19 @@ export class Terminal implements ITerminalCore {
     if (e.target === this.element) this.placeContainerCaret();
   };
 
+  /**
+   * A press on the container itself (its padding, not a child) would put the
+   * caret at the press point, outside the composition sink, where an IME
+   * inserts its text into the container's layout. Focus it with the caret in
+   * the sink instead, whether or not it already has focus.
+   */
+  private handleContainerPress = (e: Event): void => {
+    if (e.target !== this.element) return;
+    e.preventDefault();
+    if (this.activeElement() === this.element) this.placeContainerCaret();
+    else this.element.focus();
+  };
+
   private placeContainerCaret(): void {
     const sink = this.compositionSink;
     const selection = sink?.ownerDocument.defaultView?.getSelection();
@@ -1553,7 +1578,15 @@ export class Terminal implements ITerminalCore {
    * changes, while painting. The native cell size and onFontMetricsChange
    * follow in a microtask, outside the paint: listeners may refit (resize)
    * without reentering it, and a refit at the new size changes no cell, so
-   * it cannot queue another sync.
+   * it cannot queue another sync. The event fires for a new device-pixel cell
+   * even when its CSS size is unchanged (1x to 2x), so hosts can update the
+   * PTY's pixel size.
+   *
+   * A new device-pixel cell re-applies the size natively, which ends a
+   * synchronized-output hold like any resize. The paint that remeasured drew
+   * the held frame, so wake for a live one instead of leaving the held frame
+   * up until the hold timeout. A new ratio with the same device cell leaves
+   * the hold alone.
    */
   private queueCellSync(): void {
     if (this.cellSyncQueued || !this.renderer || !this.syncedCell) return;
@@ -1568,12 +1601,9 @@ export class Terminal implements ITerminalCore {
       const before = this.syncedCell;
       this.syncNativeCellSize();
       const after = this.syncedCell;
-      if (
-        before.width / before.dpr === after.width / after.dpr &&
-        before.height / before.dpr === after.height / after.dpr
-      ) {
-        return;
-      }
+      const deviceCellChanged = before.width !== after.width || before.height !== after.height;
+      if (deviceCellChanged) this.rendererThread?.wakeup();
+      if (!deviceCellChanged && before.dpr === after.dpr) return;
       this.fontMetricsChangeEmitter.fire(undefined, () => !this.isDisposed);
     });
   }
