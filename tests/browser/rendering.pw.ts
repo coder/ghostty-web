@@ -99,6 +99,24 @@ test('OSC 11 black overrides a transparent theme without losing its alpha on res
   expect(await backgroundPixel(term)).toEqual([18, 52, 86, 255]);
 });
 
+test('a translucent theme background is opaque under a block cursor; cursorAccent is kept', async ({
+  harness,
+}) => {
+  const cases = [
+    { theme: { background: 'transparent' }, pixel: [0, 0, 0, 255] },
+    { theme: { background: '#00ff0080' }, pixel: [0, 255, 0, 255] },
+    { theme: { background: 'hsl(0 100% 50% / 0.25)' }, pixel: [255, 0, 0, 255] },
+    { theme: { background: '#123456' }, pixel: [18, 52, 86, 255] },
+    { theme: { background: 'transparent', cursorAccent: '#a8dadc' }, pixel: [168, 218, 220, 255] },
+  ];
+  for (const { theme, pixel } of cases) {
+    const term = await harness.create({ cols: 4, rows: 1, theme: { ...theme, cursor: '#e63946' } });
+    await term.focus();
+    await term.writeAndSettle('\u2588\x1b[1;1H');
+    expect({ theme, pixel: await backgroundPixel(term, 0) }).toEqual({ theme, pixel });
+  }
+});
+
 test('cell colours paint exactly: truecolor, palette, 256-colour, explicit black, inverse', async ({
   harness,
 }) => {

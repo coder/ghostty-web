@@ -229,6 +229,8 @@ export class CanvasRenderer {
   // focused, like upstream's.
   private focused = true;
   private preedit = false;
+  // Last theme background made opaque for a block cursor's default text color
+  private opaqueBackground?: { color: string; opaque: string };
   // Cursor drawn by the frame being rendered, and by the last frame.
   private frameCursor: FrameCursor | null = null;
   private lastCursor: FrameCursor | null = null;
@@ -1257,15 +1259,38 @@ export class CanvasRenderer {
       // The terminal's cursor color (an opaque theme cursor or OSC 12), then a
       // theme cursor the terminal could not take (e.g. translucent), then the
       // foreground. The text under a block cursor is the theme's cursorAccent
-      // (cursor-text) or the background.
+      // (cursor-text) or the background, which upstream draws at full opacity
+      // whatever the background opacity.
       fill = colors.cursor
         ? cssColor(colors.cursor)
         : (input.cursor ?? cssColor(colors.foreground));
       text =
         input.cursorAccent ??
-        (colors.background ? cssColor(colors.background) : this.theme.background);
+        (colors.background ? cssColor(colors.background) : this.opaqueColor(this.theme.background));
     }
     return { x, y: cursor.y, cols, style, fill, text };
+  }
+
+  /**
+   * `color` with its alpha dropped, resolved by the canvas like any fill.
+   * Opaque and invalid colors are returned unchanged.
+   */
+  private opaqueColor(color: string): string {
+    if (this.opaqueBackground?.color === color) return this.opaqueBackground.opaque;
+    const previous = this.ctx.fillStyle;
+    this.ctx.fillStyle = '#000000';
+    this.ctx.fillStyle = color;
+    const resolved = String(this.ctx.fillStyle);
+    this.ctx.fillStyle = previous;
+    // Canvas serializes a translucent sRGB color as rgba(); other color spaces
+    // keep their CSS form with a trailing "/ alpha".
+    const rgba = /^rgba\((\d+),\s*(\d+),\s*(\d+),\s*[\d.e+-]+\)$/.exec(resolved);
+    const opaque = rgba
+      ? `rgb(${rgba[1]}, ${rgba[2]}, ${rgba[3]})`
+      : resolved.replace(/\s*\/\s*[^\s/)]+\)$/, ')');
+    const result = opaque === resolved ? color : opaque;
+    this.opaqueBackground = { color, opaque: result };
+    return result;
   }
 
   /** Text color of the cell at (x, y) under a block cursor, if it is under one. */
