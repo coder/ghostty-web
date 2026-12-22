@@ -125,9 +125,12 @@ export class Ghostty {
   }
 
   /**
-   * Load the WASM module. Without a path, resolves `ghostty-vt.wasm` next to
-   * the package root. Unreadable/uncompilable candidate paths fall through to
-   * the next candidate (all reasons are reported if none works); a module that
+   * Load the WASM module from a path or URL. Base64 `data:` URLs are decoded
+   * without a fetch, so `connect-src` need not allow `data:`. Without a path,
+   * uses the copy embedded in the packaged build, else resolves
+   * `ghostty-vt.wasm` next to the package root.
+   * Unreadable/uncompilable candidate paths fall through to the next
+   * candidate (all reasons are reported if none works); a module that
    * compiles but fails ABI validation throws immediately.
    */
   static async load(wasmPath?: string): Promise<Ghostty> {
@@ -160,7 +163,7 @@ export class Ghostty {
       try {
         module = await Ghostty.compileFromPath(path);
       } catch (e) {
-        failures.push(`${path}: ${e instanceof Error ? e.message : String(e)}`);
+        failures.push(`${abbreviate(path)}: ${e instanceof Error ? e.message : String(e)}`);
         continue;
       }
       return Ghostty.fromModule(module);
@@ -169,6 +172,16 @@ export class Ghostty {
   }
 
   private static async compileFromPath(path: string): Promise<WebAssembly.Module> {
+    // Library builds embed the module as a base64 data: URL. Decode it in
+    // place: fetching it is a connection that `connect-src 'self'` blocks.
+    const embedded = decodeBase64DataUrl(path);
+    if (embedded) return WebAssembly.compile(embedded);
+
+    // Messages name the path; an embedded URL would otherwise fill them.
+    const label = abbreviate(path);
+    // File APIs can include only a prefix of the path, so matching the
+    // original path in their messages is not enough to bound diagnostics.
+    const reason = (e: unknown) => abbreviate(e instanceof Error ? e.message : String(e));
     let wasmBytes: ArrayBuffer | undefined;
     const attempts: string[] = [];
 
@@ -180,7 +193,7 @@ export class Ghostty {
           wasmBytes = await file.arrayBuffer();
         }
       } catch (e) {
-        attempts.push(`Bun.file: ${e instanceof Error ? e.message : String(e)}`);
+        attempts.push(`Bun.file: ${reason(e)}`);
       }
     }
 
@@ -191,7 +204,7 @@ export class Ghostty {
         const buffer = await fs.readFile(path);
         wasmBytes = buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
       } catch (e) {
-        attempts.push(`fs: ${e instanceof Error ? e.message : String(e)}`);
+        attempts.push(`fs: ${reason(e)}`);
       }
     }
 
@@ -201,15 +214,15 @@ export class Ghostty {
       try {
         response = await fetch(path);
       } catch (e) {
-        attempts.push(`fetch: ${e instanceof Error ? e.message : String(e)}`);
-        throw new Error(`Could not load WASM from path: ${path} (${attempts.join('; ')})`);
+        attempts.push(`fetch: ${reason(e)}`);
+        throw new Error(`Could not load WASM from path: ${label} (${attempts.join('; ')})`);
       }
       if (!response.ok) {
         throw new Error(`Failed to fetch WASM: ${response.status} ${response.statusText}`);
       }
       wasmBytes = await response.arrayBuffer();
       if (wasmBytes.byteLength === 0) {
-        throw new Error(`WASM file is empty (0 bytes). Check path: ${path}`);
+        throw new Error(`WASM file is empty (0 bytes). Check path: ${label}`);
       }
     }
 
@@ -221,6 +234,37 @@ export class Ghostty {
     const wasmInstance = await WebAssembly.instantiate(wasmModule, {});
     return new Ghostty(wasmInstance);
   }
+}
+
+/**
+ * Limit diagnostics even when a path or loader error contains the embedded
+ * module. Keeps the end too, where a long path names its file.
+ */
+function abbreviate(value: string): string {
+  if (value.length <= 120) return value;
+  return `${value.slice(0, 60)}...${value.slice(-40)} (${value.length} characters)`;
+}
+
+/**
+ * The bytes of a base64 `data:` URL, or undefined for any other URL. Like
+ * fetch, percent-decodes the body before base64 decoding it, so URL-encoded
+ * bodies such as `%2B` for `+` load as they did when fetched.
+ */
+function decodeBase64DataUrl(url: string): Uint8Array<ArrayBuffer> | undefined {
+  const comma = url.indexOf(',');
+  if (comma < 0 || !/^data:/i.test(url) || !/;base64$/i.test(url.slice(0, comma))) return undefined;
+  let binary: string;
+  try {
+    const fragment = url.indexOf('#', comma + 1);
+    const body = url.slice(comma + 1, fragment < 0 ? undefined : fragment);
+    binary = atob(decodeURIComponent(body));
+  } catch (e) {
+    const message = abbreviate(e instanceof Error ? e.message : String(e));
+    throw new Error(`Invalid base64 WASM URL ${abbreviate(url)}: ${message}`);
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
 }
 
 /**

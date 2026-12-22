@@ -191,6 +191,38 @@ test('a malformed or mismatched WASM fails loudly', () => {
   }
 });
 
+test('a percent-escaped base64 data URL loads as it would when fetched', async () => {
+  const base64 = readFileSync(NATIVE_WASM).toString('base64');
+  const escaped = encodeURIComponent(base64);
+  expect(escaped).toContain('%');
+  const ghostty = await Ghostty.load(`data:application/wasm;base64,${escaped}#module`);
+  const term = ghostty.createTerminal(10, 2);
+  try {
+    term.write('ok');
+    expect(term.getLine(0)?.[0]?.codepoint).toBe('o'.codePointAt(0));
+  } finally {
+    term.free();
+  }
+});
+
+test('load errors abbreviate a huge path or URL but keep its start and end', async () => {
+  for (const path of [
+    `/missing/${'x'.repeat(100_000)}/ghostty-vt.wasm`,
+    `data:application/wasm;base64,${'A'.repeat(100_000)}!`,
+  ]) {
+    const message = await Ghostty.load(path).then(
+      () => 'loaded',
+      (error: Error) => error.message
+    );
+    expect(message).toContain(
+      `${path.slice(0, 60)}...${path.slice(-40)} (${path.length} characters)`
+    );
+    expect(message).not.toContain(path.slice(0, 1000));
+    expect(message).not.toContain(path.slice(-1000));
+    expect(message.length).toBeLessThan(1000);
+  }
+});
+
 describe('UTF-16 string writes', () => {
   const firstRow = (t: GhosttyTerminal) =>
     (t.getLine(0) ?? [])
