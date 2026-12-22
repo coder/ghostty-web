@@ -178,6 +178,33 @@ describe('links: plain-text URLs', () => {
       expect(activated).toEqual([url, url]);
     }));
 
+  test('a URL nested in a wrapped line whose head left scrollback is never offered', () =>
+    withLinks({ cols: 60, rows: 3, scrollback: 1 }, async ({ term, activated, click, hover }) => {
+      const buffer = term.buffer.active;
+      term.write(`https://example.com/${'a'.repeat(40)}`);
+      // Grow the wrapped line until scrollback drops its head row.
+      for (
+        let i = 0;
+        i < 100_000 && buffer.getLine(0)?.translateToString().startsWith('https');
+        i++
+      ) {
+        term.write('a'.repeat(60));
+      }
+      expect(buffer.getLine(0)?.isWrapped).toBe(true);
+      expect(buffer.getLine(0)?.translateToString()).toBe('a'.repeat(60));
+      term.write('?next=https://b.example/x https://ok.example/x');
+      term.scrollToBottom();
+
+      const row = buffer.cursorY;
+      expect(await hover(10, row)).not.toBe('pointer');
+      await click(10, row);
+      expect(activated).toEqual([]);
+      // A URL after a blank on the same row is whole, so it is still offered.
+      expect(await hover(30, row)).toBe('pointer');
+      await click(30, row);
+      expect(activated).toEqual(['https://ok.example/x']);
+    }));
+
   test('wide and combining glyphs map to the cells they cover', () =>
     withLinks({ cols: 30, rows: 4 }, async ({ term, activated, click, hover }) => {
       // 🚀 and 日 take two columns each, so the URL starts at column 5.
