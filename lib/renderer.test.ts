@@ -9,6 +9,7 @@
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { type CellMetrics, deriveMetrics } from './font/metrics';
+import { LOGO, blockInk } from './font/sprite/testdata/blocks';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import type { ITheme } from './interfaces';
 import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
@@ -402,7 +403,8 @@ interface Saved {
 
 /**
  * The Canvas 2D subset CanvasRenderer uses: axis-aligned transforms, rect clips,
- * and supersampled arc/Bézier paths (curly and dotted underlines).
+ * supersampled arc/Bézier paths (curly and dotted underlines) and straight
+ * polygon fills (sprite outlines such as diagonals).
  */
 class PixelModel {
   width = 0;
@@ -426,6 +428,8 @@ class PixelModel {
   private pen: number[] | null = null;
   /** Curved subpaths (arcs, Béziers) as device-pixel polylines. */
   private polylines: number[][][] = [];
+  /** Subpaths of moveTo/lineTo points in device pixels; curved ones are not filled as polygons. */
+  private subpaths: { points: number[][]; curved: boolean }[] = [];
 
   /** Assigning canvas.width/height resets the bitmap and the context state. */
   reset(width: number, height: number): void {
@@ -472,6 +476,7 @@ class PixelModel {
     this.segments = [];
     this.pen = null;
     this.polylines = [];
+    this.subpaths = [];
   }
 
   rect(x: number, y: number, w: number, h: number): void {
@@ -480,15 +485,18 @@ class PixelModel {
 
   moveTo(x: number, y: number): void {
     this.pen = [x, y];
+    this.subpaths.push({ points: [this.devicePoint(x, y)], curved: false });
   }
 
   lineTo(x: number, y: number): void {
     if (this.pen) this.segments.push([...this.pen, x, y]);
+    this.subpaths.at(-1)?.points.push(this.devicePoint(x, y));
     this.pen = [x, y];
   }
 
   bezierCurveTo(c1x: number, c1y: number, c2x: number, c2y: number, x: number, y: number): void {
     if (!this.pen) throw new Error('model: curve without a current point');
+    this.markCurved();
     const [x0, y0] = this.pen;
     const line = [this.devicePoint(x0, y0)];
     for (let i = 1; i <= 16; i++) {
@@ -503,6 +511,7 @@ class PixelModel {
   }
 
   arc(cx: number, cy: number, r: number, start: number, end: number): void {
+    this.markCurved();
     const line: number[][] = [];
     for (let i = 0; i <= 32; i++) {
       const a = start + ((end - start) * i) / 32;
@@ -514,11 +523,15 @@ class PixelModel {
 
   closePath(): void {}
 
-  /** Fill rect and closed curved subpaths (4x4 supersampled, nonzero winding). */
+  /** Fill rects, closed straight subpaths and curved subpaths (4x4 supersampled, nonzero winding). */
   fill(): void {
     for (const box of this.path) this.paint(box, this.fillStyle);
-    if (this.polylines.length === 0) return;
-    const lines = this.polylines.map((line) => ({ line, box: boundsOf(line, 0) }));
+    const polygons = this.subpaths
+      .filter((s) => !s.curved && s.points.length >= 3)
+      .map((s) => s.points);
+    const all = [...this.polylines, ...polygons];
+    if (all.length === 0) return;
+    const lines = all.map((line) => ({ line, box: boundsOf(line, 0) }));
     const inside = (x: number, y: number) => {
       let winding = 0;
       for (const { line, box } of lines) {
@@ -534,7 +547,7 @@ class PixelModel {
       }
       return winding !== 0;
     };
-    this.paintSampled(this.polylineBounds(0), inside, this.fillStyle);
+    this.paintSampled(boundsOf(all.flat(), 0), inside, this.fillStyle);
   }
 
   clip(): void {
@@ -681,6 +694,11 @@ class PixelModel {
   private devicePoint(x: number, y: number): number[] {
     const [sx, sy, tx, ty] = this.m;
     return [x * sx + tx, y * sy + ty];
+  }
+
+  private markCurved(): void {
+    const current = this.subpaths.at(-1);
+    if (current) current.curved = true;
   }
 
   private polylineBounds(pad: number): Box {
@@ -1146,7 +1164,7 @@ describe('incremental frames', () => {
             const roll = random();
             if (roll < 0.6) {
               const text = Array.from({ length: 1 + Math.floor(random() * 4) }, () =>
-                pick([...'AÉÅgx '])
+                pick([...'AÉÅgx \u2571\u2572'])
               ).join('');
               const style: Style = { fg: pick(COLORS), ...pick(DECORATIONS) };
               if (random() < 0.3) style.bg = pick(COLORS);
@@ -1598,12 +1616,20 @@ describe('cursor', () => {
     ]);
     // No native background: the canvas theme's.
     expect(paint(plain, { ...colors, background: null })[1]).toEqual(BACKGROUND);
-    // A translucent or transparent theme background: its color at full opacity.
+    // A translucent theme background: its color at full opacity.
     const unset = { ...colors, background: null };
     expect(paint({ ...plain, background: 'rgba(32, 64, 96, 0.5)' }, unset)[1]).toEqual([
       32, 64, 96,
     ]);
-    expect(paint({ ...plain, background: 'rgba(0, 0, 0, 0)' }, unset)[1]).toEqual([0, 0, 0]);
+    // A transparent one has no color: black or white, whichever contrasts with
+    // the fill (here the dark foreground, with no cursor color set anywhere).
+    const clear = { ...plain, background: 'rgba(0, 0, 0, 0)' };
+    expect(paint(clear, unset)).toEqual([
+      [1, 2, 3],
+      [255, 255, 255],
+    ]);
+    expect(paint(clear, { ...unset, cursor: { r: 255, g: 0, b: 0 } })[1]).toEqual([0, 0, 0]);
+    expect(paint({ ...clear, cursor: 'rgba(255, 255, 255, 0.5)' }, unset)[1]).toEqual([0, 0, 0]);
     // An explicit translucent cursorAccent is drawn as given, over the cursor.
     const translucent = {
       ...plain,
@@ -1984,36 +2010,6 @@ describe('symbol and icon constraints', () => {
 });
 
 describe('sprites', () => {
-  // Claude Code's logo: half, full and quadrant blocks tiled as pixel art.
-  const LOGO = [
-    ' \u2590\u259b\u2588\u2588\u2588\u259c\u258c',
-    '\u259d\u259c\u2588\u2588\u2588\u2588\u2588\u259b\u2598',
-    '  \u2598\u2598 \u259d\u259d',
-  ];
-
-  /**
-   * Ink of a block or quadrant at a device pixel of a w x h cell, by Ghostty's
-   * rounding: the first half ends at round(size / 2) and the second starts at
-   * size - round(size / 2), so halves overlap by a pixel at odd sizes.
-   */
-  function blockInk(char: string, px: number, py: number, w: number, h: number): boolean {
-    const left = px < Math.round(w / 2);
-    const right = px >= w - Math.round(w / 2);
-    const top = py < Math.round(h / 2);
-    const bottom = py >= h - Math.round(h / 2);
-    const quads: Record<string, boolean> = {
-      ' ': false,
-      '\u2588': true,
-      '\u258c': left,
-      '\u2590': right,
-      '\u2598': left && top,
-      '\u259d': right && top,
-      '\u259b': (left && top) || (right && top) || (left && bottom),
-      '\u259c': (left && top) || (right && top) || (right && bottom),
-    };
-    return quads[char];
-  }
-
   test('block and quadrant pixel art fills exact device pixels at odd and fractional cell sizes', () => {
     for (const dpr of [1, 1.25, 1.5, 2]) {
       const { renderer, model, screen } = setup(dpr, 10, 4);

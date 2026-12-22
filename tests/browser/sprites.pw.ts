@@ -7,6 +7,7 @@
 
 import { hasSprite, renderSprite } from '../../lib/font/sprite/face';
 import { UPSTREAM_METRICS, atlasSlot, upstreamAtlas } from '../../lib/font/sprite/testdata/atlas';
+import { blockInk as ink, LOGO as logo } from '../../lib/font/sprite/testdata/blocks';
 import { THEME, expect, expectProbe, expectSameCells, test } from './support/fixture';
 import {
   type Image,
@@ -167,40 +168,9 @@ test('faint corners, crosses and quadrants have uniform coverage at intersection
 });
 
 test('Claude Code logo quadrants tile exact device pixels in the terminal', async ({ harness }) => {
-  const logo = [
-    '\u2590\u259b\u2588\u2588\u2588\u259c\u258c',
-    '\u259d\u259c\u2588\u2588\u2588\u2588\u2588\u259b\u2598',
-    ' \u2598\u2598 \u259d\u259d',
-  ];
   const term = await harness.create({ cols: 10, rows: 4 });
   await term.writeAndSettle(`\x1b[31m${logo.join('\r\n')}\x1b[0m\x1b[4;10H`);
   const { image, grid } = await term.capture();
-  // Ghostty's rounding: a first half ends at round(size / 2), a second half
-  // starts at size - round(size / 2), overlapping by a pixel at odd sizes.
-  const ink = (char: string, px: number, py: number, w: number, h: number) => {
-    const left = px < Math.round(w / 2);
-    const right = px >= w - Math.round(w / 2);
-    const top = py < Math.round(h / 2);
-    const bottom = py >= h - Math.round(h / 2);
-    switch (char) {
-      case '\u2588':
-        return true;
-      case '\u258c':
-        return left;
-      case '\u2590':
-        return right;
-      case '\u2598':
-        return left && top;
-      case '\u259d':
-        return right && top;
-      case '\u259b':
-        return top || (left && bottom);
-      case '\u259c':
-        return top || (right && bottom);
-      default:
-        return false;
-    }
-  };
   const wrong: string[] = [];
   const widths = new Set<number>();
   logo.forEach((line, row) => {
@@ -296,50 +266,57 @@ for (const dpr of [1, 2]) {
   });
 }
 
-test("a diagonal's overshoot reaches both neighboring rows", async ({ harness }) => {
-  const term = await harness.create({ cols: 8, rows: 5 });
-  await term.writeAndSettle('\x1b[?25l\x1b[3;2H\x1b[31m\u2572 \u2571 \u2573\x1b[0m\x1b[1;1H');
-  await term.park();
-  await term.render(true);
-  const before = await term.capture();
-  const { grid } = before;
-  const seams = (image: typeof before.image) =>
-    [1, 3].map((row) => {
-      const rect = cellRect(grid, row, 1, image);
-      const right = cellRect(grid, row, 6, image);
-      const y0 = row === 1 ? rect.y1 - 1 : rect.y0;
-      return inkCount(image, { ...rect, x1: right.x1, y0, y1: y0 + 1 }, THEME.background, 8);
-    });
-  await expectProbe(
-    'overshoot-ink',
-    seams(before.image).every((n) => n > 0),
-    true,
-    before.image
-  );
-  // The overshoot is redrawn whenever either neighboring band repaints.
-  await term.write('\x1b[2;8HX\x1b[4;8HX\x1b[1;1H');
-  await term.render(false);
-  const incremental = await term.capture();
-  await term.render(true);
-  const full = await term.capture();
-  await expectSameCells('incremental-equals-full', incremental.image, full.image, full.grid);
-  await expectProbe(
-    'overshoot-kept',
-    seams(incremental.image).every((n) => n > 0),
-    true,
-    incremental.image
-  );
-  // And leaves with the glyph.
-  await term.write('\x1b[3;1H\x1b[K\x1b[1;1H');
-  await term.render(false);
-  const erased = await term.capture();
-  await expectProbe(
-    'overshoot-erased',
-    seams(erased.image).every((n) => n === 0),
-    true,
-    erased.image
-  );
-});
+// Light diagonals and outlined Powerline angles both overshoot the cell's top
+// and bottom edges by part of their stroke width.
+for (const [name, glyphs] of [
+  ['a diagonal', '\u2572 \u2571 \u2573'],
+  ['an outlined Powerline angle', '\ue0b1 \ue0b3'],
+] as const) {
+  test(`${name}'s overshoot reaches both neighboring rows`, async ({ harness }) => {
+    const term = await harness.create({ cols: 8, rows: 5 });
+    await term.writeAndSettle(`\x1b[?25l\x1b[3;2H\x1b[31m${glyphs}\x1b[0m\x1b[1;1H`);
+    await term.park();
+    await term.render(true);
+    const before = await term.capture();
+    const { grid } = before;
+    const seams = (image: typeof before.image) =>
+      [1, 3].map((row) => {
+        const rect = cellRect(grid, row, 1, image);
+        const right = cellRect(grid, row, 6, image);
+        const y0 = row === 1 ? rect.y1 - 1 : rect.y0;
+        return inkCount(image, { ...rect, x1: right.x1, y0, y1: y0 + 1 }, THEME.background, 8);
+      });
+    await expectProbe(
+      'overshoot-ink',
+      seams(before.image).every((n) => n > 0),
+      true,
+      before.image
+    );
+    // The overshoot is redrawn whenever either neighboring band repaints.
+    await term.write('\x1b[2;8HX\x1b[4;8HX\x1b[1;1H');
+    await term.render(false);
+    const incremental = await term.capture();
+    await term.render(true);
+    const full = await term.capture();
+    await expectSameCells('incremental-equals-full', incremental.image, full.image, full.grid);
+    await expectProbe(
+      'overshoot-kept',
+      seams(incremental.image).every((n) => n > 0),
+      true,
+      incremental.image
+    );
+    // And leaves with the glyph.
+    await term.write('\x1b[3;1H\x1b[K\x1b[1;1H');
+    await term.render(false);
+    const erased = await term.capture();
+    await expectProbe(
+      'overshoot-erased',
+      seams(erased.image).every((n) => n === 0),
+      true,
+      erased.image
+    );
+  });
+}
 
 test('incremental frames keep diagonals that are added or stacked in consecutive rows', async ({
   harness,
