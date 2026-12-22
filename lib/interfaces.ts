@@ -102,9 +102,10 @@ export interface ITerminalCore {
   element?: HTMLElement;
   textarea?: HTMLTextAreaElement;
   /**
-   * Fires when the cell's CSS size changes: a font remeasurement, or a
-   * devicePixelRatio change remeasuring the whole-device-pixel cell (see
-   * Terminal.onFontMetricsChange).
+   * Fires when the cell size changes: a font remeasurement, or a
+   * devicePixelRatio change remeasuring the whole-device-pixel cell, even at
+   * an unchanged CSS size. Pixel reports to the PTY follow the device-pixel
+   * canvas backing store (see Terminal.onFontMetricsChange).
    */
   onFontMetricsChange?: IEvent<void>;
 }
