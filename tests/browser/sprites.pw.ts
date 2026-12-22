@@ -201,6 +201,7 @@ test('Claude Code logo quadrants tile exact device pixels in the terminal', asyn
 /** Every ported sprite, in codepoint order. */
 const SPRITES = [
   ...Array.from({ length: 0xa0 }, (_, i) => 0x2500 + i),
+  ...Array.from({ length: 0x100 }, (_, i) => 0x2800 + i),
   ...Array.from({ length: 0x100 }, (_, i) => 0xe000 + i),
 ].filter(hasSprite);
 

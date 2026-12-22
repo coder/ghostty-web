@@ -232,11 +232,43 @@ function tracePath(ctx: Context2D, path: readonly PathCommand[]): void {
  * Below a globalAlpha of 1 (faint text), a glyph of several operations is
  * drawn at full opacity on a scratch surface and composited once, so strokes
  * that overlap (the centre of a cross) are not darker than the rest of the
- * glyph.
+ * glyph. Whole-pixel rects that share no pixel (braille dots) already give
+ * that result when drawn directly, so they skip the scratch surface.
  */
 export function drawSprite(ctx: CanvasRenderingContext2D, ops: readonly SpriteOp[]): void {
-  if (ctx.globalAlpha < 1 && ops.length > 1 && drawComposited(ctx, ops)) return;
+  if (ctx.globalAlpha < 1 && ops.length > 1 && !isDisjointRects(ops) && drawComposited(ctx, ops)) {
+    return;
+  }
   replay(ctx, ops);
+}
+
+/** Per operation list (the renderer caches them), whether it is disjoint rects. */
+const disjointRects = new WeakMap<readonly SpriteOp[], boolean>();
+
+/**
+ * Whether every operation is a whole-pixel rect and no two cover the same
+ * pixel, so each pixel is drawn at most once.
+ */
+function isDisjointRects(ops: readonly SpriteOp[]): boolean {
+  let disjoint = disjointRects.get(ops);
+  if (disjoint !== undefined) return disjoint;
+  disjoint = ops.every(
+    (a, i) =>
+      a.kind === 'rect' &&
+      [a.x, a.y, a.width, a.height].every(Number.isInteger) &&
+      ops
+        .slice(0, i)
+        .every(
+          (b) =>
+            b.kind === 'rect' &&
+            (a.x >= b.x + b.width ||
+              b.x >= a.x + a.width ||
+              a.y >= b.y + b.height ||
+              b.y >= a.y + a.height)
+        )
+  );
+  disjointRects.set(ops, disjoint);
+  return disjoint;
 }
 
 /** Draw `ops` through the scratch surface; false when there is none. */
