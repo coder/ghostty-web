@@ -510,7 +510,7 @@ export interface ILink {
   /** The range of the link in the buffer (may span multiple lines) */
   range: IBufferRange;
 
-  /** Called when the link is activated (clicked with modifier) */
+  /** Called on a link click. The provider decides which modifiers are required. */
   activate(event: MouseEvent): void;
 
   /** Optional: called when mouse enters/leaves the link */
