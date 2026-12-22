@@ -23,14 +23,17 @@ import {
 } from './renderer/decorations';
 import { type SurfacePoint, toSurface } from './renderer/geometry';
 import {
+  type ConstraintCell,
   type ConstraintMetrics,
+  EMOJI_CONSTRAINT,
+  type GlyphConstraint,
   type GlyphPlacement,
   constraintWidth,
   faceOffsetX,
   glyphConstraint,
   placeGlyph,
 } from './renderer/glyph-constraint';
-import type { Preedit, PreeditRange } from './renderer/preedit';
+import type { Preedit, PreeditCell, PreeditRange } from './renderer/preedit';
 import { readState } from './renderer/state';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink, RGB } from './types';
@@ -241,7 +244,8 @@ export class CanvasRenderer {
   // Host state of the cursor policy (renderer/cursor.ts). A renderer starts
   // focused, like upstream's.
   private focused = true;
-
+  // Last theme background made opaque for a block cursor's default text color
+  private opaqueBackground?: { color: string; opaque: string };
   // Cursor drawn by the frame being rendered, and by the last frame.
   private frameCursor: FrameCursor | null = null;
   private lastCursor: FrameCursor | null = null;
@@ -638,7 +642,7 @@ export class CanvasRenderer {
     const cursorRows: number[] = [];
     if (!sameCursor(drawn, this.lastCursor)) {
       for (const changed of [drawn, this.lastCursor]) {
-        if (changed) cursorRows.push(changed.y, changed.y - 1);
+        if (changed) cursorRows.push(changed.y);
       }
     }
 
@@ -719,34 +723,24 @@ export class CanvasRenderer {
       this.previousHoveredLinkRange = this.hoveredLinkRange;
     }
 
-    // Tall text overflows upward. Sprite joins can also extend down into the
-    // next band, which we invalidate as we paint rows from top to bottom.
+    // Rows whose cells or drawing state (selection, hover, cursor, preedit)
+    // changed. Each repaints its own band and the band above, which shows its
+    // upward glyph overflow (including the preedit's and that of the cells the
+    // preedit covers). A changed row whose sprites spill down also repaints the
+    // band below, decided as rows are painted from top to bottom.
     if (forceAll) this.downwardSprites.clear();
-    const repaint: boolean[] = new Array(dims.rows).fill(false);
+    const changed: boolean[] = new Array(dims.rows).fill(false);
     for (let y = 0; y < dims.rows; y++) {
       // When scrolled, always force render all lines since we're showing scrollback
-      const needsRender =
+      changed[y] =
         !nativeViewport && viewportY > 0
           ? true
           : forceAll || buffer.isRowDirty(y) || selectionRows.has(y) || hyperlinkRows.has(y);
-
-      if (needsRender) {
-        repaint[y] = true;
-        // The band above shows this row's upward glyph overflow
-        if (y > 0) repaint[y - 1] = true;
-      }
     }
-    for (const y of cursorRows) {
-      if (y >= 0 && y < dims.rows) repaint[y] = true;
+    for (const y of [...cursorRows, ...preeditRows]) {
+      if (y >= 0 && y < dims.rows) changed[y] = true;
     }
-    // The band above draws the upward overflow of the preedit, and of the
-    // cells it covered (pass 3), so it repaints with the preedit row.
-    for (const y of preeditRows) {
-      if (y >= 0 && y < dims.rows) {
-        repaint[y] = true;
-        if (y > 0) repaint[y - 1] = true;
-      }
-    }
+    const repaint = changed.map((own, y) => own || changed[y + 1] === true);
 
     // Render each line
     let painted: { start: number; end: number } | undefined;
@@ -758,7 +752,10 @@ export class CanvasRenderer {
       if (line) {
         const hadSpill = this.downwardSprites.delete(y);
         this.renderLine(line, y, dims.cols);
-        if (y + 1 < dims.rows && (hadSpill || this.downwardSprites.has(y))) repaint[y + 1] = true;
+        // An unchanged row repainted for a neighbor draws the same overhang
+        // that the band below already holds, so the repaint does not cascade.
+        const spills = hadSpill || this.downwardSprites.has(y);
+        if (changed[y] && spills && y + 1 < dims.rows) repaint[y + 1] = true;
         if (painted) painted.end = y;
         else painted = { start: y, end: y };
       }
@@ -828,9 +825,12 @@ export class CanvasRenderer {
    * cover any left-extending portions of graphemes from cell N-1.
    *
    * Everything is confined to this row's band, so the band's pixels depend only
-   * on this row and the row below it (whose tall glyphs reach up into it). An
-   * incremental frame that repaints the band therefore produces exactly the
-   * pixels of a full redraw, and pixels outside the band are never touched.
+   * on this row, the row below it (whose tall glyphs reach up into it) and the
+   * sprites of the row above that spill down into it (recorded in
+   * downwardSprites when that row was last painted). An incremental frame that
+   * repaints the band therefore produces exactly the pixels of a full redraw,
+   * provided the band repaints whenever either neighbor's overflow changes, and
+   * pixels outside the band are never touched.
    */
   private renderLine(line: GhosttyCell[], y: number, cols: number): void {
     const top = this.deviceY(y);
@@ -978,7 +978,11 @@ export class CanvasRenderer {
    * every cell it covers (`addPreeditCell`, src/renderer/generic.zig:2895-2918,
    * 3628-3671 @58deb5f), into the band being painted: its own row's, or
    * without the underline the band above, which shows its upward overflow.
-   * Units past the last column are not drawn.
+   * Units past the last column are not drawn. Emoji take the emoji constraint
+   * the committed cell would (upstream applies it to every color glyph,
+   * SharedGrid.zig renderGlyph) over the cells the committed cell's glyph may
+   * use; other text is drawn unconstrained, as upstream's preedit glyphs skip
+   * addGlyph's constraints.
    */
   private renderPreedit(placement: PreeditPlacement, underline: boolean): void {
     const preedit = this.preedit;
@@ -989,8 +993,10 @@ export class CanvasRenderer {
     const faceX = faceOffsetX(this.constraintMetrics());
     this.ctx.font = font;
     this.ctx.fillStyle = placement.fg;
+    const units = preedit.cells.slice(placement.cellOffset);
+    let row: ConstraintCell[] | undefined;
     let x = placement.start;
-    for (const cell of preedit.cells.slice(placement.cellOffset)) {
+    for (const cell of units) {
       const width = cell.wide ? 2 : 1;
       if (x + width > cols) break;
       const cellX = this.deviceX(x) / this.devicePixelRatio;
@@ -999,13 +1005,49 @@ export class CanvasRenderer {
           drawUnderline(ctx, UnderlineStyle.SINGLE, box, metrics);
         });
       }
-      this.ctx.fillText(
-        cell.text,
-        cellX + faceX,
-        cellY + this.cell.baseline / this.devicePixelRatio
-      );
+      let glyph: GlyphPlacement | null = null;
+      if (glyphConstraint(cell.text) === EMOJI_CONSTRAINT) {
+        row ??= this.preeditConstraintRow(placement, units, cols);
+        const cells = constraintWidth(row, x, cols);
+        glyph = this.placeConstrained(EMOJI_CONSTRAINT, font, cell.text, cells);
+      }
+      if (glyph) {
+        this.fillPlaced(cell.text, glyph, cellX, cellY);
+      } else {
+        this.ctx.fillText(
+          cell.text,
+          cellX + faceX,
+          cellY + this.cell.baseline / this.devicePixelRatio
+        );
+      }
       x += width;
     }
+  }
+
+  /**
+   * The preedit's row as `constraintWidth` reads it: the frame's cells with
+   * the drawn units in place of those they cover, so an emoji unit may grow
+   * into a following blank cell exactly as the committed cell would.
+   */
+  private preeditConstraintRow(
+    placement: PreeditPlacement,
+    units: readonly PreeditCell[],
+    cols: number
+  ): ConstraintCell[] {
+    const line = this.frameLine?.(placement.y);
+    const row: ConstraintCell[] = Array.from(
+      { length: cols },
+      (_, i) => line?.[i] ?? { codepoint: 0, width: 1 }
+    );
+    let x = placement.start;
+    for (const unit of units) {
+      const width = unit.wide ? 2 : 1;
+      if (x + width > cols) break;
+      row[x] = { codepoint: unit.text.codePointAt(0) ?? 0, width };
+      if (unit.wide) row[x + 1] = { codepoint: 0, width: 0 };
+      x += width;
+    }
+    return row;
   }
 
   /**
@@ -1072,7 +1114,7 @@ export class CanvasRenderer {
     const font = this.cellFont(cell);
     const text = this.cellText(cell, x, y);
     const margin = 1 / this.devicePixelRatio + this.fontSize / 16;
-    const placement = this.constrainedGlyph(cell, x, line, font, text);
+    const placement = this.constrainedGlyph(x, line, font, text);
     if (placement) return placement.inkTop < margin;
     const key = `${font}\n${text}`;
     let ascent = this.inkAscents.get(key);
@@ -1107,21 +1149,32 @@ export class CanvasRenderer {
   }
 
   /**
-   * Placement of an emoji, or of a single-codepoint symbol or Nerd Font icon,
-   * scaled and aligned into its cell(s) from its measured ink
-   * (glyph-constraint.ts), or null to draw the cell's text unchanged. Without
-   * its row the glyph is limited to its own cells.
+   * Place an emoji, symbol or icon using the same neighboring cells in every
+   * paint pass. Return null for unconstrained text.
    */
   private constrainedGlyph(
-    cell: GhosttyCell,
     x: number,
-    line: readonly GhosttyCell[] | undefined,
+    line: readonly GhosttyCell[],
     font: string,
     text: string
   ): GlyphPlacement | null {
     const constraint = glyphConstraint(text);
     if (!constraint) return null;
-    const cells = line ? constraintWidth(line, x, line.length) : cell.width > 1 ? 2 : 1;
+    const cells = constraintWidth(line, x, line.length);
+    return this.placeConstrained(constraint, font, text, cells);
+  }
+
+  /**
+   * Placement of `text` under `constraint` across `cells` (null when it draws
+   * unchanged), cached by font, text and cells: the constraint must be the one
+   * `glyphConstraint(text)` selects, so the key determines it.
+   */
+  private placeConstrained(
+    constraint: GlyphConstraint,
+    font: string,
+    text: string,
+    cells: number
+  ): GlyphPlacement | null {
     const metrics = this.constraintMetrics();
     const key = `${font}\n${text}\n${cells}`;
     let placement = this.glyphPlacements.get(key);
@@ -1144,6 +1197,25 @@ export class CanvasRenderer {
       this.glyphPlacements.set(key, placement);
     }
     return placement;
+  }
+
+  /**
+   * Draw a constrained glyph at a cell's CSS-pixel origin. Text is drawn under
+   * the plain devicePixelRatio scale set by the caller; scale the glyph about
+   * its pen origin, then restore it.
+   */
+  private fillPlaced(text: string, placement: GlyphPlacement, cellX: number, cellY: number): void {
+    const dpr = this.devicePixelRatio;
+    this.ctx.setTransform(
+      dpr * placement.scaleX,
+      0,
+      0,
+      dpr * placement.scaleY,
+      dpr * (cellX + placement.x),
+      dpr * (cellY + placement.y)
+    );
+    this.ctx.fillText(text, 0, 0);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
   /**
@@ -1193,8 +1265,8 @@ export class CanvasRenderer {
     cell: GhosttyCell,
     x: number,
     y: number,
-    colorOverride?: string,
-    line?: readonly GhosttyCell[]
+    colorOverride: string | undefined,
+    line: readonly GhosttyCell[]
   ): boolean {
     const metrics = this.metrics;
     const cellX = this.deviceX(x) / this.devicePixelRatio;
@@ -1281,21 +1353,9 @@ export class CanvasRenderer {
       spillsBelow = this.renderCellSprite(cell, x, y);
     } else {
       const text = this.cellText(cell, x, y);
-      const placement = this.constrainedGlyph(cell, x, line, font, text);
+      const placement = this.constrainedGlyph(x, line, font, text);
       if (placement) {
-        // Text is drawn under the plain devicePixelRatio scale set by the
-        // caller; scale the glyph about its pen origin, then restore it.
-        const dpr = this.devicePixelRatio;
-        this.ctx.setTransform(
-          dpr * placement.scaleX,
-          0,
-          0,
-          dpr * placement.scaleY,
-          dpr * (cellX + placement.x),
-          dpr * (cellY + placement.y)
-        );
-        this.ctx.fillText(text, 0, 0);
-        this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        this.fillPlaced(text, placement, cellX, cellY);
       } else {
         this.ctx.fillText(text, textX, textY);
       }
@@ -1426,13 +1486,14 @@ export class CanvasRenderer {
       // The terminal's cursor color (an opaque theme cursor or OSC 12), then a
       // theme cursor the terminal could not take (e.g. translucent), then the
       // foreground. The text under a block cursor is the theme's cursorAccent
-      // (cursor-text) or the background.
+      // (cursor-text) or the background, which upstream draws at full opacity
+      // whatever the background opacity.
       fill = colors.cursor
         ? cssColor(colors.cursor)
         : (input.cursor ?? cssColor(colors.foreground));
       text =
         input.cursorAccent ??
-        (colors.background ? cssColor(colors.background) : this.theme.background);
+        (colors.background ? cssColor(colors.background) : this.opaqueColor(this.theme.background));
     }
     return { x, y: cursor.y, cols, style, fill, text };
   }
@@ -1449,6 +1510,28 @@ export class CanvasRenderer {
       fg: cssColor(colors.foreground),
       bg: colors.background ? cssColor(colors.background) : null,
     };
+  }
+
+  /**
+   * `color` with its alpha dropped, resolved by the canvas like any fill.
+   * Opaque and invalid colors are returned unchanged.
+   */
+  private opaqueColor(color: string): string {
+    if (this.opaqueBackground?.color === color) return this.opaqueBackground.opaque;
+    const previous = this.ctx.fillStyle;
+    this.ctx.fillStyle = '#000000';
+    this.ctx.fillStyle = color;
+    const resolved = String(this.ctx.fillStyle);
+    this.ctx.fillStyle = previous;
+    // Canvas serializes a translucent sRGB color as rgba(); other color spaces
+    // keep their CSS form with a trailing "/ alpha".
+    const rgba = /^rgba\((\d+),\s*(\d+),\s*(\d+),\s*[\d.e+-]+\)$/.exec(resolved);
+    const opaque = rgba
+      ? `rgb(${rgba[1]}, ${rgba[2]}, ${rgba[3]})`
+      : resolved.replace(/\s*\/\s*[^\s/)]+\)$/, ')');
+    const result = opaque === resolved ? color : opaque;
+    this.opaqueBackground = { color, opaque: result };
+    return result;
   }
 
   /** Text color of the cell at (x, y) under a block cursor, if it is under one. */

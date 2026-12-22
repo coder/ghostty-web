@@ -1047,23 +1047,57 @@ describe('incremental frames', () => {
     }
   });
 
+  /** Record the rows each later frame repaints. */
+  function spyRepaints(renderer: CanvasRenderer): number[] {
+    const repainted: number[] = [];
+    const internals = renderer as unknown as {
+      renderLine(line: GhosttyCell[], y: number, cols: number): void;
+    };
+    const line = internals.renderLine.bind(renderer);
+    internals.renderLine = (cells, y, cols) => {
+      repainted.push(y);
+      line(cells, y, cols);
+    };
+    return repainted;
+  }
+
   test('a one-row edit repaints only its own band and the band above', () => {
     const { renderer, screen } = setup(1, 8, 10);
     try {
       screen.cursor.visible = false;
       renderer.render(screen, true);
-      const repainted: number[] = [];
-      const internals = renderer as unknown as {
-        renderLine(line: GhosttyCell[], y: number, cols: number): void;
-      };
-      const line = internals.renderLine.bind(renderer);
-      internals.renderLine = (cells, y, cols) => {
-        repainted.push(y);
-        line(cells, y, cols);
-      };
+      const repainted = spyRepaints(renderer);
       screen.put(4, 0, 'X');
       renderer.render(screen, false);
       expect(repainted).toEqual([3, 4]);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('a diagonal repaints the band below only when its own row changes', () => {
+    const { renderer, screen } = setup(1, 8, 10);
+    try {
+      screen.cursor.visible = false;
+      renderer.render(screen, true);
+      const repainted = spyRepaints(renderer);
+      const frame = () => {
+        renderer.render(screen, false);
+        return repainted.splice(0);
+      };
+      // A new diagonal's overhang reaches the band below.
+      screen.put(2, 1, '\u2572');
+      expect(frame()).toEqual([1, 2, 3]);
+      screen.put(3, 1, '\u2571');
+      screen.put(4, 1, '\u2572');
+      expect(frame()).toEqual([2, 3, 4, 5]);
+      // Row 2 repaints for the edited row's upward overflow and row 4 for its
+      // overhang. Neither changed, so their own overhangs are already drawn.
+      screen.put(3, 6, 'X');
+      expect(frame()).toEqual([2, 3, 4]);
+      // An erased diagonal clears its overhang from the band below.
+      screen.put(3, 1, ' ');
+      expect(frame()).toEqual([2, 3, 4]);
     } finally {
       renderer.dispose();
     }
@@ -1564,6 +1598,19 @@ describe('cursor', () => {
     ]);
     // No native background: the canvas theme's.
     expect(paint(plain, { ...colors, background: null })[1]).toEqual(BACKGROUND);
+    // A translucent or transparent theme background: its color at full opacity.
+    const unset = { ...colors, background: null };
+    expect(paint({ ...plain, background: 'rgba(32, 64, 96, 0.5)' }, unset)[1]).toEqual([
+      32, 64, 96,
+    ]);
+    expect(paint({ ...plain, background: 'rgba(0, 0, 0, 0)' }, unset)[1]).toEqual([0, 0, 0]);
+    // An explicit translucent cursorAccent is drawn as given, over the cursor.
+    const translucent = {
+      ...plain,
+      background: 'rgba(0, 0, 0, 0)',
+      cursorAccent: 'rgba(255, 255, 255, 0.5)',
+    };
+    expect(paint(translucent, unset)[1]).toEqual([128, 128.5, 129]);
   });
 });
 
@@ -1846,6 +1893,41 @@ describe('symbol and icon constraints', () => {
     }
   });
 
+  test('a preedit places emoji like the committed cells, a narrow one growing into a blank', () => {
+    // A wide emoji, then a one-cell VS16 heart (mode 2027 off) before blanks.
+    const heart = '\u2764\uFE0F';
+    const glyphs = { '\u{1F600}': WIDE_ARROW, [heart]: WIDE_ARROW };
+    const blanks = (n: number) => Array.from({ length: n }, () => BLANK);
+    const paint = (preedit: boolean) => {
+      const { renderer, drawn } = constrainedRenderer(glyphs);
+      try {
+        if (preedit) {
+          const units = [
+            { text: '\u{1F600}', width: 2 as const },
+            { text: heart, width: 1 as const },
+          ];
+          renderer.setPreedit(Preedit.fromClusters(`\u{1F600}${heart}`, units));
+          render(renderer, [blanks(5)], { getCursor: () => ({ x: 0, y: 0, visible: true }) });
+        } else {
+          const row = [
+            { ...cell('\u{1F600}'), width: 2 },
+            { ...BLANK, width: 0 },
+            cell(heart, 1),
+            ...blanks(2),
+          ];
+          render(renderer, [row], { getGraphemeString: () => heart });
+        }
+        return drawn;
+      } finally {
+        renderer.dispose();
+      }
+    };
+    const committed = paint(false);
+    expect(committed.map((d) => d.text)).toEqual(['\u{1F600}', heart]);
+    expect(committed[1].x1).toBeGreaterThan(30);
+    expect(paint(true)).toEqual(committed);
+  });
+
   test('plain text is centered in a cell wider than its face', () => {
     // A 9.6 px advance in a 10 px cell starts 0.2 px in, at every ratio.
     for (const dpr of [1, 2]) {
@@ -1958,6 +2040,36 @@ describe('sprites', () => {
           }
         }
         expect({ dpr, wrong: wrong.slice(0, 8) }).toEqual({ dpr, wrong: [] });
+      } finally {
+        renderer.dispose();
+      }
+    }
+  });
+
+  test('only sprites whose clipped ink reaches the row below repaint it', () => {
+    // Outline triangles stroke past the cell but are clipped to it; a
+    // diagonal's overshoot really reaches the next row.
+    for (const [glyphs, want] of [
+      ['\u25f8\u25f9\u25fa\u25ff', [3, 4]],
+      ['\u2572', [3, 4, 5]],
+    ] as const) {
+      const { renderer, screen } = setup(1, 8, 10);
+      try {
+        screen.cursor.visible = false;
+        screen.put(4, 0, glyphs);
+        renderer.render(screen, true);
+        const repainted: number[] = [];
+        const internals = renderer as unknown as {
+          renderLine(line: GhosttyCell[], y: number, cols: number): void;
+        };
+        const line = internals.renderLine.bind(renderer);
+        internals.renderLine = (cells, y, cols) => {
+          repainted.push(y);
+          line(cells, y, cols);
+        };
+        screen.put(4, 6, 'X');
+        renderer.render(screen, false);
+        expect({ glyphs, repainted }).toEqual({ glyphs, repainted: [...want] });
       } finally {
         renderer.dispose();
       }
