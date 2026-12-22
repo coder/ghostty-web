@@ -28,6 +28,7 @@ import {
   glyphConstraint,
   placeGlyph,
 } from './renderer/glyph-constraint';
+import type { Preedit } from './renderer/preedit';
 import { readState } from './renderer/state';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink, RGB } from './types';
@@ -62,6 +63,8 @@ export interface IRenderable {
    * `style`/`blinking`, when reported, override the renderer's cursor options.
    * `wideTail` reports a cursor on a wide character's spacer tail; when absent
    * the renderer derives it from the row.
+   * A native view also reports the viewport cell of the cursor (-1 while its
+   * row is not visible), independent of the terminal's cursor visibility.
    */
   getCursor(): {
     x: number;
@@ -70,6 +73,8 @@ export interface IRenderable {
     style?: 'block' | 'bar' | 'underline';
     blinking?: boolean;
     wideTail?: boolean;
+    viewportX?: number;
+    viewportY?: number;
   };
   /**
    * Terminal colors (RenderState colors). When present, the cursor uses the
@@ -281,12 +286,18 @@ export class CanvasRenderer {
   // Host state of the cursor policy (renderer/cursor.ts). A renderer starts
   // focused, like upstream's.
   private focused = true;
-  private preedit = false;
   // Canvas resolution of the theme colors a block cursor's default text uses
   private resolvedColors = new Map<string, ResolvedColor>();
   // Cursor drawn by the frame being rendered, and by the last frame.
   private frameCursor: FrameCursor | null = null;
   private lastCursor: FrameCursor | null = null;
+
+  // IME preedit drawn over the cursor row (see setPreedit)
+  private preedit: Preedit | null = null;
+  // Placement in the frame being drawn, and the row it was last drawn on
+  private preeditRange: { y: number; start: number; end: number; cellOffset: number } | null = null;
+  private lastPreeditKey = '';
+  private lastPreeditRow = -1;
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -597,9 +608,39 @@ export class CanvasRenderer {
       this.setCursorBlink(cursor.blinking);
     }
     const inViewport = nativeViewport || viewportY === 0;
+    // The preedit is placed on the cursor's viewport cell and drawn only while
+    // that cell is visible, even if the cursor itself is hidden
+    // (src/renderer/generic.zig:2698-2719 @58deb5f).
+    const cursorCell = nativeViewport
+      ? cursor.viewportX !== undefined && cursor.viewportY !== undefined
+        ? cursor.viewportX >= 0 && cursor.viewportY >= 0
+          ? { x: cursor.viewportX, y: cursor.viewportY }
+          : null
+        : cursor.visible
+          ? { x: cursor.x, y: cursor.y }
+          : null
+      : viewportY === 0
+        ? { x: cursor.x, y: cursor.y }
+        : null;
+    const preeditRange =
+      this.preedit && cursorCell && cursorCell.y < dims.rows && dims.cols > 0
+        ? {
+            y: cursorCell.y,
+            ...this.preedit.range(Math.min(cursorCell.x, dims.cols - 1), dims.cols - 1),
+          }
+        : null;
+    const preeditKey = preeditRange
+      ? `${preeditRange.y}:${preeditRange.start}:${preeditRange.end}:${preeditRange.cellOffset}:${this.preedit!.text}`
+      : '';
+    const preeditRows: number[] = [];
+    if (preeditKey !== this.lastPreeditKey) {
+      if (this.lastPreeditRow >= 0) preeditRows.push(this.lastPreeditRow);
+      if (preeditRange) preeditRows.push(preeditRange.y);
+    }
+    this.preeditRange = preeditRange;
+
     // RendererThread is the only frame/clock owner. Keep the existing 530ms
     // compatibility period without an independent interval that survives stops.
-    // Only a focused, visible cursor blinks (unfocused it is a steady hollow block).
     let blinkVisible = true;
     this.blinkDeadline = Number.POSITIVE_INFINITY;
     if (
@@ -620,7 +661,7 @@ export class CanvasRenderer {
         blinking: this.cursorBlink,
         style: cursor.style ?? this.cursorStyle,
       },
-      { preedit: this.preedit, focused: this.focused, blinkVisible }
+      { preedit: this.preedit !== null, focused: this.focused, blinkVisible }
     );
     // Preedit text replaces the cursor (vt-1.1.0 generic.zig 2782-2783).
     const drawn = style && !this.preedit ? this.frameCursorFor(buffer, cursor, style) : null;
@@ -734,6 +775,14 @@ export class CanvasRenderer {
     for (const y of cursorRows) {
       if (y >= 0 && y < dims.rows) repaint[y] = true;
     }
+    // The band above draws the upward overflow of the cells the preedit
+    // covers (pass 3), so it repaints with the preedit row.
+    for (const y of preeditRows) {
+      if (y >= 0 && y < dims.rows) {
+        repaint[y] = true;
+        if (y > 0) repaint[y - 1] = true;
+      }
+    }
 
     // Render each line
     let painted: { start: number; end: number } | undefined;
@@ -762,6 +811,8 @@ export class CanvasRenderer {
       this.renderScrollbar(viewportY, scrollbackLength, dims.rows, scrollbarOpacity);
     }
 
+    this.lastPreeditKey = preeditKey;
+    this.lastPreeditRow = preeditRange ? preeditRange.y : -1;
     // ALWAYS clear dirty flags after rendering, regardless of forceAll.
     // This is critical - if we don't clear after a full redraw, the dirty
     // state persists and the next frame might not detect new changes properly.
@@ -857,6 +908,7 @@ export class CanvasRenderer {
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
+      if (this.underPreedit(cell, x, y)) continue;
       this.renderCellBackground(cell, x, y, top, bottom);
     }
 
@@ -880,6 +932,7 @@ export class CanvasRenderer {
     // PASS 2: Draw all cell text and decorations
     // Now text can safely extend beyond cell boundaries (for complex scripts)
     this.renderLineText(line, y);
+    if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange);
 
     // PASS 3: Tall glyphs of the row below that reach up into this band.
     // (Downward overflow is not drawn: a top-to-bottom repaint always erased it.)
@@ -887,7 +940,8 @@ export class CanvasRenderer {
     if (below) {
       for (let x = 0; x < below.length; x++) {
         const cell = below[x];
-        if (cell.width === 0 || !this.mayReachRowAbove(cell, x, y + 1, below)) continue;
+        if (cell.width === 0 || this.underPreedit(cell, x, y + 1)) continue;
+        if (!this.mayReachRowAbove(cell, x, y + 1, below)) continue;
         this.renderCellText(cell, x, y + 1, this.cursorTextColor(x, y + 1), below);
       }
     }
@@ -903,7 +957,47 @@ export class CanvasRenderer {
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
+      if (this.underPreedit(cell, x, y)) continue;
       this.renderCellText(cell, x, y, this.cursorTextColor(x, y), line);
+    }
+  }
+
+  /**
+   * Whether a grid cell is covered by the preedit and so not drawn. Upstream
+   * skips the cells whose column is in the range
+   * (src/renderer/generic.zig:2998-3008 @58deb5f); a wide cell that only
+   * overlaps it is skipped too so its glyph never shows under the preedit.
+   */
+  private underPreedit(cell: GhosttyCell, x: number, y: number): boolean {
+    const range = this.preeditRange;
+    if (!range || range.y !== y) return false;
+    return x <= range.end && x + Math.max(1, cell.width) - 1 >= range.start;
+  }
+
+  /**
+   * Draw the preedit in the theme foreground over the default background,
+   * underlined across every cell it covers (`addPreeditCell`,
+   * src/renderer/generic.zig:2895-2918, 3628-3671 @58deb5f). Units past the
+   * last column are not drawn.
+   */
+  private renderPreedit(range: { y: number; start: number; cellOffset: number }): void {
+    const preedit = this.preedit;
+    if (!preedit) return;
+    const cols = this.currentBuffer?.getDimensions().cols ?? 0;
+    const font = `${this.fontSize}px ${this.fontFamily}`;
+    const cellY = this.deviceY(range.y) / this.devicePixelRatio;
+    this.ctx.font = font;
+    this.ctx.fillStyle = this.theme.foreground;
+    let x = range.start;
+    for (const cell of preedit.cells.slice(range.cellOffset)) {
+      const width = cell.wide ? 2 : 1;
+      if (x + width > cols) break;
+      const cellX = this.deviceX(x) / this.devicePixelRatio;
+      this.drawDecorations(width, x, range.y, (ctx, box, metrics) => {
+        drawUnderline(ctx, UnderlineStyle.SINGLE, box, metrics);
+      });
+      this.ctx.fillText(cell.text, cellX, cellY + this.cell.baseline / this.devicePixelRatio);
+      x += width;
     }
   }
 
@@ -1161,7 +1255,7 @@ export class CanvasRenderer {
     // Underline and overline beneath the glyph, strikethrough over it.
     const overline = (cell.flags & CellFlags.OVERLINE) !== 0;
     if (underline !== UnderlineStyle.NONE || overline) {
-      this.drawDecorations(cell, x, y, (ctx, box, metrics) => {
+      this.drawDecorations(cell.width, x, y, (ctx, box, metrics) => {
         if (underline !== UnderlineStyle.NONE) {
           ctx.fillStyle = underlineColor;
           ctx.strokeStyle = underlineColor;
@@ -1203,7 +1297,7 @@ export class CanvasRenderer {
       }
     }
     if (cell.flags & CellFlags.STRIKETHROUGH) {
-      this.drawDecorations(cell, x, y, (ctx, box, metrics) => {
+      this.drawDecorations(cell.width, x, y, (ctx, box, metrics) => {
         ctx.fillStyle = textColor;
         drawStrikethrough(ctx, box, metrics);
       });
@@ -1232,7 +1326,7 @@ export class CanvasRenderer {
    * rounded cell edges, like Ghostty's one-cell decoration sprites.
    */
   private drawDecorations(
-    cell: GhosttyCell,
+    width: number,
     x: number,
     y: number,
     draw: (ctx: CanvasRenderingContext2D, box: DecorationBox, metrics: DecorationMetrics) => void
@@ -1243,7 +1337,7 @@ export class CanvasRenderer {
     this.ctx.save();
     try {
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
-      for (let col = x; col < x + Math.max(1, cell.width); col++) {
+      for (let col = x; col < x + Math.max(1, width); col++) {
         const left = this.deviceX(col);
         draw(this.ctx, { left, top, width: this.deviceX(col + 1) - left, height }, metrics);
       }
@@ -1429,11 +1523,6 @@ export class CanvasRenderer {
     return true;
   }
 
-  /** @internal Whether preedit (IME composition) text replaces the cursor. */
-  setPreedit(active: boolean): void {
-    this.preedit = active;
-  }
-
   // ==========================================================================
   // Public API
   // ==========================================================================
@@ -1490,6 +1579,15 @@ export class CanvasRenderer {
     this.fontFamily = family;
     this.cell = this.measureFont();
     this.inkAscents.clear();
+  }
+
+  /**
+   * @internal Show an IME composition at the cursor, or remove it with null. Display
+   * only: the terminal and its buffer are never changed. The cursor is not
+   * drawn while a preedit is set.
+   */
+  public setPreedit(preedit: Preedit | null): void {
+    this.preedit = preedit;
   }
 
   /**
