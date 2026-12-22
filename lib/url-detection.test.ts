@@ -45,6 +45,30 @@ function getLinks(lineText: string): Promise<ILink[] | undefined> {
 }
 
 describe('URL Detection', () => {
+  test('standalone providers follow continuation flags without a native terminal', () => {
+    const lines = ['https://exam', 'ple.com/path', 'not-part'];
+    const provider = new UrlRegexProvider({
+      buffer: {
+        active: {
+          getLine(y) {
+            const row = lines[y];
+            if (!row) return undefined;
+            return {
+              length: row.length,
+              isWrapped: y === 1,
+              getCell: (x) => ({ getCodepoint: () => row.charCodeAt(x) }),
+            };
+          },
+        },
+      },
+    });
+    for (const y of [0, 1]) {
+      provider.provideLinks(y, (links) =>
+        expect(links?.map((link) => link.text)).toEqual(['https://example.com/path'])
+      );
+    }
+  });
+
   test('detects HTTPS URLs', async () => {
     const links = await getLinks('Visit https://github.com for code');
     expect(links).toBeDefined();
