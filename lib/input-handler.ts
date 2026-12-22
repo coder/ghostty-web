@@ -280,9 +280,16 @@ export class InputHandler {
   private compositionTarget: EventTarget | null = null;
   private compositionCancelled = false;
   private preeditHandler?: (text: string | null) => void;
-  // A composition's text is never shown once focus leaves its editing target.
+  // Pending removal of committed text from the input element (see clearCommittedInput)
+  private committedInputClear?: ReturnType<typeof setTimeout>;
+  // Focus leaving the editing target ends the composition and its preedit.
+  // Chromium commits the composition (compositionend) before focusout, and a
+  // commit arriving later is still sent: only the preedit is dropped here, and
+  // the text left in the input element is cleared like a commit's.
   private readonly handleCompositionFocusOut = (event: FocusEvent): void => {
-    if (this.isComposing && event.target === this.compositionTarget) this.endComposition();
+    if (!this.isComposing || event.target !== this.compositionTarget) return;
+    this.endComposition();
+    this.clearCommittedInput(event.target);
   };
   private isDisposed = false;
   private mouseButtonsPressed = 0; // Button tracking for standalone (host-encoded) mouse reports
@@ -541,7 +548,9 @@ export class InputHandler {
     if (this.isDisposed) return;
     if (!event.repeat) this.forwardedNativeKeys.delete(event.code || event.key);
     // A key press (keyCode 229 for an IME) starts new input: text after it is
-    // never a duplicate of an earlier commit, even when identical (Korean 가가).
+    // never a duplicate of an earlier key or commit, even when identical
+    // (Korean 가가, or Backspace then an input method's delete).
+    this.lastKeyDownData = null;
     this.lastCompositionData = null;
     this.lastBeforeInputData = null;
 
@@ -974,6 +983,7 @@ export class InputHandler {
     const cancelled = this.compositionCancelled;
     this.compositionCancelled = false;
     this.endComposition();
+    this.clearCommittedInput(event.target);
 
     const data = event.data;
     if (data && data.length > 0) {
@@ -988,6 +998,28 @@ export class InputHandler {
     }
 
     this.cleanupCompositionTextNodes();
+  }
+
+  /**
+   * Remove committed or abandoned composition text from the input element,
+   * which the browser leaves there (composition edits cannot be cancelled).
+   * Otherwise the element accumulates everything typed through an IME, and an
+   * input method that reads the text before the caret could recompose and
+   * resend it. The clear waits for the next task, so the browser has finished
+   * the commit, and is skipped if a composition is active then or the value
+   * was replaced meanwhile (the context menu's copy text).
+   */
+  private clearCommittedInput(target: EventTarget | null): void {
+    if (!target || target !== this.inputElement) return;
+    const field = target as { value?: unknown };
+    const committed = field.value;
+    if (typeof committed !== 'string' || committed === '') return;
+    if (this.committedInputClear !== undefined) clearTimeout(this.committedInputClear);
+    this.committedInputClear = setTimeout(() => {
+      this.committedInputClear = undefined;
+      if (this.isDisposed || this.isComposing || field.value !== committed) return;
+      field.value = '';
+    }, 0);
   }
 
   /**
@@ -1542,6 +1574,8 @@ export class InputHandler {
     }
     this.container.removeEventListener('focusout', this.handleCompositionFocusOut);
     this.preeditHandler = undefined;
+    if (this.committedInputClear !== undefined) clearTimeout(this.committedInputClear);
+    this.committedInputClear = undefined;
 
     if (this.mousedownListener) {
       this.container.removeEventListener('mousedown', this.mousedownListener);

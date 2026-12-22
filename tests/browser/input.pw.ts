@@ -183,7 +183,87 @@ test('soft-keyboard commits and IME compositions reach the application once from
         .evaluate((host) => Array.from(host.childNodes).filter((n) => n.nodeType === 3).length),
       `${target}-text-nodes`
     ).toBe(0);
+    // Nor in the hidden textarea, where an IME could recompose and resend it.
+    await expect(page.locator('.host textarea'), `${target}-textarea-value`).toHaveValue('');
   }
+});
+
+test('deletes after an IME commit clears the textarea are sent, then the next word once', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 20, rows: 3 });
+  const page = harness.page;
+  const textarea = page.locator('.host textarea');
+  const cdp = await page.context().newCDPSession(page);
+  const imeKey = () =>
+    cdp.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'Unidentified',
+      windowsVirtualKeyCode: 229,
+    });
+  const compose = (text: string) =>
+    cdp.send('Input.imeSetComposition', {
+      text,
+      selectionStart: text.length,
+      selectionEnd: text.length,
+    });
+  const commit = (text: string) => cdp.send('Input.insertText', { text });
+  // An input method's delete: a keyCode 229 keydown, then the edit as beforeinput.
+  const imeDelete = async () => {
+    await imeKey();
+    await textarea.evaluate((node) =>
+      node.dispatchEvent(
+        new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType: 'deleteContentBackward',
+        })
+      )
+    );
+  };
+  await term.clickCell(1, 1);
+  await term.clearEvents();
+  await imeKey();
+  await compose('가');
+  await imeKey();
+  await commit('가');
+  await expect(textarea, 'cleared-after-commit').toHaveValue('');
+
+  for (let i = 0; i < 2; i++) await page.keyboard.press('Backspace');
+  for (let i = 0; i < 2; i++) await imeDelete();
+  // A keyCode 229 keydown names no key, so on its own it sends nothing.
+  await imeKey();
+  for (const syllable of ['나', '라']) {
+    await imeKey();
+    await compose(syllable);
+    await imeKey();
+    await commit(syllable);
+  }
+  await harness.frame();
+  expect((await term.events()).data, 'deletes-then-word').toStrictEqual([
+    '가',
+    '\x7f',
+    '\x7f',
+    '\x7f',
+    '\x7f',
+    '나',
+    '라',
+  ]);
+  await expect(textarea, 'cleared-after-word').toHaveValue('');
+});
+
+test('a composition the browser commits as focus leaves is sent once', async ({ harness }) => {
+  const term = await harness.create({ cols: 20, rows: 3 });
+  const page = harness.page;
+  const cdp = await page.context().newCDPSession(page);
+  await term.clickCell(1, 1);
+  await term.clearEvents();
+  await cdp.send('Input.imeSetComposition', { text: '가', selectionStart: 1, selectionEnd: 1 });
+  // Chromium commits the composition (compositionend) before focusout.
+  await page.click('#outside');
+  await harness.frame();
+  expect((await term.events()).data, 'blur-commit').toStrictEqual(['가']);
+  await expect(page.locator('.host textarea'), 'blur-commit-cleared').toHaveValue('');
 });
 
 test('the hidden textarea follows the cursor cell, including after a context menu', async ({
