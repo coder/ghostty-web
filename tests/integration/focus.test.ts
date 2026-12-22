@@ -123,6 +123,35 @@ test('focus and blur are reported inside a shadow root', () =>
     expect(data).toEqual(['\x1b[I', '\x1b[O', '\x1b[I']);
   }, true));
 
+test('a focused container in a shadow root takes the caret where addRange ignores shadow ranges', () =>
+  session(({ container, textarea }) => {
+    // Selection.addRange ignores a range outside the document tree, while
+    // collapse accepts any node in it (w3c selection-api); happy-dom accepts both.
+    const selection = window.getSelection()!;
+    const addRange = selection.addRange.bind(selection);
+    const outside = document.body.appendChild(document.createElement('p'));
+    outside.textContent = 'outside';
+    selection.addRange = (range: Range) => {
+      if (range.startContainer.getRootNode() === document) addRange(range);
+    };
+    try {
+      textarea.focus();
+      selection.selectAllChildren(outside);
+      container.focus();
+      const sink = container.querySelector('span[aria-hidden="true"]')!;
+      expect({
+        inSink: selection.anchorNode === sink,
+        offset: selection.anchorOffset,
+        collapsed: selection.isCollapsed,
+        ranges: selection.rangeCount,
+      }).toEqual({ inSink: true, offset: sink.childNodes.length, collapsed: true, ranges: 1 });
+    } finally {
+      Reflect.deleteProperty(selection, 'addRange');
+      selection.removeAllRanges();
+      outside.remove();
+    }
+  }, true));
+
 test('blur cancels a pending refocus; disposal stops focus reports without sending a loss', () =>
   session(async ({ term, container, data }) => {
     term.write(ON);

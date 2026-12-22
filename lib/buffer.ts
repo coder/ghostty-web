@@ -27,7 +27,7 @@ import type {
   IEvent,
 } from './interfaces';
 import type { Terminal } from './terminal';
-import type { GhosttyCell } from './types';
+import { type GhosttyCell, UnderlineStyle } from './types';
 
 // ============================================================================
 // BufferNamespace - Top-level buffer API
@@ -379,6 +379,15 @@ export class BufferCell implements IBufferCell {
 
   isUnderline(): number {
     return (this.cell.flags & CellFlags.UNDERLINE) !== 0 ? 1 : 0;
+  }
+
+  getUnderlineStyle(): UnderlineStyle {
+    if (!this.isUnderline()) return UnderlineStyle.NONE;
+    return this.cell.underline_style || UnderlineStyle.SINGLE;
+  }
+
+  isOverline(): number {
+    return (this.cell.flags & CellFlags.OVERLINE) !== 0 ? 1 : 0;
   }
 
   isStrikethrough(): number {

@@ -542,20 +542,26 @@ describe('InputHandler', () => {
       expect(dataReceived).toEqual(['안', '녕', '하']);
     });
 
-    test('focus leaving a composition without compositionend clears it and later keys are sent', () => {
+    test('focus leaving a composition without compositionend clears it and later keys are sent', async () => {
+      const textarea = Object.assign(createMockContainer(), { value: '' });
       const handler = new InputHandler(
         ghostty,
         container as any,
         (data) => dataReceived.push(data),
-        () => {}
+        () => {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        textarea as any
       );
       const preedits: (string | null)[] = [];
       handler.setPreeditHandler((text) => preedits.push(text));
-      const textarea = {};
       container.dispatchEvent({
         ...createCompositionEvent('compositionstart', ''),
         target: textarea,
       });
+      textarea.value = '가';
       container.dispatchEvent({
         ...createCompositionEvent('compositionupdate', '가'),
         target: textarea,
@@ -566,7 +572,11 @@ describe('InputHandler', () => {
       container.dispatchEvent({ type: 'focusout', target: textarea });
       expect(preedits).toEqual(['가', null]);
 
+      // The next key is sent at once, and the abandoned text never is.
       simulateKey(container, createKeyEvent('KeyA', 'a'));
+      expect(dataReceived).toEqual(['a']);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(textarea.value).toBe('');
       expect(dataReceived).toEqual(['a']);
     });
   });
