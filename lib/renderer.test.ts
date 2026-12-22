@@ -9,6 +9,7 @@
 
 import { afterEach, describe, expect, test } from 'bun:test';
 import { type CellMetrics, deriveMetrics } from './font/metrics';
+import { LOGO, blockInk } from './font/sprite/testdata/blocks';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import type { ITheme } from './interfaces';
 import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
@@ -1808,36 +1809,6 @@ describe('symbol and icon constraints', () => {
 });
 
 describe('sprites', () => {
-  // Claude Code's logo: half, full and quadrant blocks tiled as pixel art.
-  const LOGO = [
-    ' \u2590\u259b\u2588\u2588\u2588\u259c\u258c',
-    '\u259d\u259c\u2588\u2588\u2588\u2588\u2588\u259b\u2598',
-    '  \u2598\u2598 \u259d\u259d',
-  ];
-
-  /**
-   * Ink of a block or quadrant at a device pixel of a w x h cell, by Ghostty's
-   * rounding: the first half ends at round(size / 2) and the second starts at
-   * size - round(size / 2), so halves overlap by a pixel at odd sizes.
-   */
-  function blockInk(char: string, px: number, py: number, w: number, h: number): boolean {
-    const left = px < Math.round(w / 2);
-    const right = px >= w - Math.round(w / 2);
-    const top = py < Math.round(h / 2);
-    const bottom = py >= h - Math.round(h / 2);
-    const quads: Record<string, boolean> = {
-      ' ': false,
-      '\u2588': true,
-      '\u258c': left,
-      '\u2590': right,
-      '\u2598': left && top,
-      '\u259d': right && top,
-      '\u259b': (left && top) || (right && top) || (left && bottom),
-      '\u259c': (left && top) || (right && top) || (right && bottom),
-    };
-    return quads[char];
-  }
-
   test('block and quadrant pixel art fills exact device pixels at odd and fractional cell sizes', () => {
     for (const dpr of [1, 1.25, 1.5, 2]) {
       const { renderer, model, screen } = setup(dpr, 10, 4);

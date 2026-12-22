@@ -37,6 +37,22 @@ export function cellAt(point: SurfacePoint, cell: CellSize): { col: number; row:
   return { col: Math.floor(point.x / cell.width), row: Math.floor(point.y / cell.height) };
 }
 
+/**
+ * Browsers report the devicePixelRatio as a float32 widened to a double (90%
+ * zoom is 0.8999999761581421), off from the real ratio by up to half a float32
+ * ulp: 2^-24 of the value. A CSS extent that is whole device pixels can then
+ * multiply to just under the integer; one ulp of slack absorbs that and the
+ * double product's rounding without accepting a genuinely partial pixel.
+ */
+const RATIO_RELATIVE_ERROR = 2 ** -23;
+
+/** Device pixels spanned by a CSS-pixel extent, snapped when within ratio error. */
+function deviceExtent(css: number, pixelRatio: number): number {
+  const device = css * pixelRatio;
+  const whole = Math.round(device);
+  return Math.abs(device - whole) <= whole * RATIO_RELATIVE_ERROR ? whole : device;
+}
+
 /** Whole cells that fit in a CSS-pixel area (callers apply their own minimums). */
 export function gridSize(
   cssWidth: number,
@@ -45,7 +61,7 @@ export function gridSize(
   pixelRatio: number
 ): { cols: number; rows: number } {
   return {
-    cols: Math.floor((cssWidth * pixelRatio) / cell.width),
-    rows: Math.floor((cssHeight * pixelRatio) / cell.height),
+    cols: Math.floor(deviceExtent(cssWidth, pixelRatio) / cell.width),
+    rows: Math.floor(deviceExtent(cssHeight, pixelRatio) / cell.height),
   };
 }
