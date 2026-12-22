@@ -182,6 +182,12 @@ describe('URL Detection', () => {
     ]);
   });
 
+  test('detects an IPv4-mapped IPv6 host', async () => {
+    const url = 'http://[::ffff:127.0.0.1]:8080/';
+    const links = await getLinks(`Serving ${url}`);
+    expect(links?.map((link) => link.text)).toEqual([url]);
+  });
+
   test('matches a bracketed IPv6 literal only as the host', async () => {
     const links = await getLinks(
       'http://example.com/page[1] http://host[::1]:80/x http://[::1]/a[::2]'

@@ -107,8 +107,13 @@ describe('links: plain-text URLs', () => {
         await click(17, 0);
         expect(activated).toEqual([url]);
 
+        // Scrolled while still over the same link: the underline follows its rows.
+        term.scrollLines(-1);
+        expect(await hover(5, 1)).toBe('pointer');
+        expect(underlined.at(-1)).toEqual({ startX: 0, startY: 0, endX: 16, endY: 1 });
+
         // Clipped at the bottom: the URL's first row is the viewport's last.
-        term.scrollLines(-3);
+        term.scrollLines(-2);
         expect(buffer.viewportY).toBe(0);
         expect(await hover(0, 0)).toBe('text');
         expect(await hover(2, 2)).toBe('pointer');
