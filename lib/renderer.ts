@@ -1140,8 +1140,8 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
-    // A sprite reaches up only where its geometry does: the diagonals overshoot
-    // the cell's corners, into the row above as upstream draws them.
+    // Diagonals and outlined Powerline angles can extend above the cell.
+    // Clipped strokes such as the half circles stay within their clip.
     if (this.isSpriteCell(cell)) return this.cellSprite(cell, x, y).inkTop < 0;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
