@@ -881,6 +881,7 @@ function deviceCell(dpr: number): CellMetrics {
     baseline,
     faceWidth: width,
     faceHeight: height,
+    faceY: 0,
     ...deriveMetrics(width, height, baseline),
   };
 }
@@ -1695,6 +1696,7 @@ describe('symbol and icon constraints', () => {
       baseline: 15 * dpr,
       faceWidth: 10 * dpr,
       faceHeight: 20 * dpr,
+      faceY: 0,
       ...deriveMetrics(10 * dpr, 20 * dpr, 15 * dpr, { capHeight: 7 * dpr }),
       ...metrics,
     };
@@ -1773,23 +1775,67 @@ describe('symbol and icon constraints', () => {
     }
   });
 
-  test('sprites bypass font drawing; emoji, grapheme clusters and text stay unscaled', () => {
+  test('sprites bypass font drawing; other grapheme clusters and text stay unscaled', () => {
     const cluster = `${ARROW}\u20dd`;
-    const glyphs = Object.fromEntries(
-      ['\u2500', '\u{1F600}', 'A', cluster].map((text) => [text, WIDE_ARROW])
-    );
+    const glyphs = Object.fromEntries(['\u2500', 'A', cluster].map((text) => [text, WIDE_ARROW]));
     const { renderer, drawn } = constrainedRenderer(glyphs);
     try {
-      const emoji = { ...cell('\u{1F600}'), width: 2 };
-      const row = [cell('\u2500'), emoji, { ...BLANK, width: 0 }, cell('A'), cell(ARROW, 1)];
+      const row = [cell('\u2500'), cell('A'), cell(ARROW, 1)];
       render(renderer, [row], { getGraphemeString: () => cluster });
-      expect(drawn.map((d) => d.text)).toEqual(['\u{1F600}', 'A', cluster]);
+      expect(drawn.map((d) => d.text)).toEqual(['A', cluster]);
       for (const [i, box] of drawn.entries()) {
         expect(box.scaled).toBe(false);
-        expect(box.x0).toBe([10, 30, 40][i]);
+        expect(box.x0).toBe([10, 20][i]);
       }
     } finally {
       renderer.dispose();
+    }
+  });
+
+  test('emoji cover their cells, centered on the face, including clusters', () => {
+    // The face is 18 px tall and sits 0.5 px above the cell bottom, so it
+    // spans 1.5..19.5 from the top. The 18x14 ink covers 1.95 cells of width
+    // (scale 19.5 / 18) before it fills the face height.
+    const thumbsUp = '\u{1F44D}\u{1F3FD}';
+    const glyphs = { '\u{1F600}': WIDE_ARROW, [thumbsUp]: WIDE_ARROW };
+    const { renderer, drawn } = constrainedRenderer(glyphs, { faceHeight: 18, faceY: 0.5 });
+    try {
+      const wide = (text: string, grapheme_len = 0) => [
+        { ...cell(text, grapheme_len), width: 2 },
+        { ...BLANK, width: 0 },
+      ];
+      render(renderer, [[...wide('\u{1F600}'), ...wide(thumbsUp, 1)]], {
+        getGraphemeString: () => thumbsUp,
+      });
+      expect(drawn.map((d) => d.text)).toEqual(['\u{1F600}', thumbsUp]);
+      const height = (14 * 19.5) / 18;
+      for (const [i, box] of drawn.entries()) {
+        expect(box.x0).toBeCloseTo(20 * i + 0.25, 9);
+        expect(box.x1).toBeCloseTo(20 * i + 19.75, 9);
+        expect(box.y0).toBeCloseTo(1.5 + (18 - height) / 2, 9);
+        expect(box.y1).toBeCloseTo(19.5 - (18 - height) / 2, 9);
+      }
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('plain text is centered in a cell wider than its face', () => {
+    // A 9.6 px advance in a 10 px cell starts 0.2 px in, at every ratio.
+    for (const dpr of [1, 2]) {
+      const { renderer, drawn } = constrainedRenderer(
+        { A: WIDE_ARROW },
+        { faceWidth: 9.6 * dpr },
+        dpr
+      );
+      try {
+        render(renderer, [[cell('z'), cell('A')]]);
+        expect(drawn).toHaveLength(1);
+        expect(drawn[0].x0).toBeCloseTo(10.2, 9);
+        expect(drawn[0].scaled).toBe(false);
+      } finally {
+        renderer.dispose();
+      }
     }
   });
 

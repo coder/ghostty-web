@@ -25,6 +25,7 @@ import {
   type ConstraintMetrics,
   type GlyphPlacement,
   constraintWidth,
+  faceOffsetX,
   glyphConstraint,
   placeGlyph,
 } from './renderer/glyph-constraint';
@@ -962,6 +963,7 @@ export class CanvasRenderer {
     const cols = this.currentBuffer?.getDimensions().cols ?? 0;
     const font = `${this.fontSize}px ${this.fontFamily}`;
     const cellY = this.deviceY(placement.y) / this.devicePixelRatio;
+    const faceX = faceOffsetX(this.constraintMetrics());
     this.ctx.font = font;
     this.ctx.fillStyle = placement.fg;
     let x = placement.start;
@@ -974,7 +976,11 @@ export class CanvasRenderer {
           drawUnderline(ctx, UnderlineStyle.SINGLE, box, metrics);
         });
       }
-      this.ctx.fillText(cell.text, cellX, cellY + this.cell.baseline / this.devicePixelRatio);
+      this.ctx.fillText(
+        cell.text,
+        cellX + faceX,
+        cellY + this.cell.baseline / this.devicePixelRatio
+      );
       x += width;
     }
   }
@@ -1067,7 +1073,7 @@ export class CanvasRenderer {
       cellHeight: m.height / dpr,
       faceWidth: m.faceWidth / dpr,
       faceHeight: m.faceHeight / dpr,
-      faceY: (m.height - m.faceHeight) / (2 * dpr),
+      faceY: m.faceY / dpr,
       iconHeight: m.iconHeight / dpr,
       iconHeightSingle: m.iconHeightSingle / dpr,
     };
@@ -1077,10 +1083,10 @@ export class CanvasRenderer {
   }
 
   /**
-   * Placement of a single-codepoint symbol or Nerd Font icon scaled and
-   * aligned into its cell(s) from its measured ink (glyph-constraint.ts), or
-   * null to draw the cell's text unchanged. Without its row the glyph is
-   * limited to its own cells.
+   * Placement of an emoji, or of a single-codepoint symbol or Nerd Font icon,
+   * scaled and aligned into its cell(s) from its measured ink
+   * (glyph-constraint.ts), or null to draw the cell's text unchanged. Without
+   * its row the glyph is limited to its own cells.
    */
   private constrainedGlyph(
     cell: GhosttyCell,
@@ -1089,8 +1095,7 @@ export class CanvasRenderer {
     font: string,
     text: string
   ): GlyphPlacement | null {
-    if (cell.grapheme_len > 0) return null;
-    const constraint = glyphConstraint(cell.codepoint);
+    const constraint = glyphConstraint(text);
     if (!constraint) return null;
     const cells = line ? constraintWidth(line, x, line.length) : cell.width > 1 ? 2 : 1;
     const metrics = this.constraintMetrics();
@@ -1241,8 +1246,9 @@ export class CanvasRenderer {
       });
     }
 
-    // Draw text
-    const textX = cellX;
+    // Draw text: unconstrained glyphs keep their own size and baseline, with
+    // the face centered in the cell like constrained ones.
+    const textX = cellX + faceOffsetX(this.constraintMetrics());
     const textY = cellY + metrics.baseline;
 
     this.ctx.fillStyle = textColor;
