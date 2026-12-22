@@ -14,7 +14,19 @@ export interface ITerminalOptions {
   snapshot?: Uint8Array;
   cols?: number; // Default: 80
   rows?: number; // Default: 24
-  cursorBlink?: boolean; // Default: false
+  /**
+   * Blink the cursor while the terminal is focused (530 ms shown, 530 ms
+   * hidden). Output shows the cursor at once and restarts the period, at most
+   * once per 500 ms of output, so the cursor stays shown while a program
+   * writes. Unfocused, the cursor does not blink. A program's DECSCUSR
+   * overrides this. Default: false.
+   */
+  cursorBlink?: boolean;
+  /**
+   * Cursor shape while the terminal is focused. A program's DECSCUSR overrides
+   * it. Unfocused, the cursor is a steady hollow block whatever the shape.
+   * Default: 'block'.
+   */
   cursorStyle?: 'block' | 'underline' | 'bar';
   theme?: ITheme;
   /**

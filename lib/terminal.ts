@@ -1118,7 +1118,9 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Focus terminal input
+   * Focus terminal input. The focused terminal draws its cursor in its
+   * configured or DECSCUSR shape; regaining focus shows a blinking cursor at
+   * once and restarts its blink period.
    */
   focus(): void {
     if (this.isOpen && this.element) {
@@ -1130,7 +1132,8 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Blur terminal (remove focus)
+   * Blur terminal (remove focus). Unfocused, the cursor is a steady hollow
+   * block whatever its shape or blink setting.
    */
   blur(): void {
     if (this.isOpen && this.element) {
