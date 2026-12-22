@@ -8,9 +8,9 @@
  * take precedence over regex-detected URLs.
  */
 
-import type { ITerminalOptions } from '../interfaces';
 import type { ILink, ILinkProvider } from '../types';
 import { type LineSource, logicalLines } from './line-map';
+import { type BuiltInLinkOptions, activateBuiltInLink, builtInLink } from './link-activation';
 
 /** Detects plain text URLs across soft wraps, but not across shell prompt boundaries. */
 export class UrlRegexProvider implements ILinkProvider {
@@ -42,16 +42,13 @@ export class UrlRegexProvider implements ILinkProvider {
         if (url.length <= 8 || /^[a-z]+:\/\/$/i.test(url)) continue;
         const range = line.range(match.index, url.length);
         if (range.start.y > y || range.end.y < y) continue;
-        links.push({
-          text: url,
-          range,
-          activate: (event) => {
-            if (!event.ctrlKey && !event.metaKey) return;
-            const onLinkActivate = this.terminal.options?.onLinkActivate;
-            if (onLinkActivate) onLinkActivate(url, event);
-            else window.open(url, '_blank', 'noopener,noreferrer');
-          },
-        });
+        links.push(
+          builtInLink({
+            text: url,
+            range,
+            activate: (event) => activateBuiltInLink(this.terminal.options, url, event),
+          })
+        );
       }
     }
     callback(links.length > 0 ? links : undefined);
@@ -64,5 +61,5 @@ export class UrlRegexProvider implements ILinkProvider {
 
 /** Minimal terminal interface required by UrlRegexProvider. */
 export interface ITerminalForUrlProvider extends LineSource {
-  options?: Pick<ITerminalOptions, 'onLinkActivate'>;
+  options?: BuiltInLinkOptions;
 }
