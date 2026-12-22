@@ -211,6 +211,56 @@ function cssColor(rgb: RGB): string {
   return `rgb(${rgb.r}, ${rgb.g}, ${rgb.b})`;
 }
 
+/** A CSS color resolved by the canvas. */
+interface ResolvedColor {
+  /** sRGB channels, when the color is in sRGB. */
+  rgb?: RGB;
+  alpha: number;
+  /** The color at full opacity, or the input when opaque or invalid. */
+  opaque: string;
+}
+
+/**
+ * Parse the canvas serialization `css` of the fill style `color`: `#rrggbb`
+ * when opaque, `rgba()` when a translucent sRGB color, else the CSS form with
+ * a trailing `/ alpha` in other color spaces. An invalid color leaves the
+ * `#000000` sentinel and is treated as opaque.
+ */
+function parseResolvedColor(color: string, css: string): ResolvedColor {
+  const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(css);
+  if (hex) {
+    const [r, g, b] = [1, 2, 3].map((i) => Number.parseInt(hex[i], 16));
+    return { rgb: { r, g, b }, alpha: 1, opaque: color };
+  }
+  const rgba = /^rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.e+-]+))?\)$/.exec(css);
+  if (rgba) {
+    const [r, g, b] = [1, 2, 3].map((i) => Number(rgba[i]));
+    const alpha = rgba[4] === undefined ? 1 : Number(rgba[4]);
+    return { rgb: { r, g, b }, alpha, opaque: alpha < 1 ? cssColor({ r, g, b }) : color };
+  }
+  const slash = /\s*\/\s*([\d.e+-]+)(%?)\)$/.exec(css);
+  if (!slash) return { alpha: 1, opaque: color };
+  const alpha = Number(slash[1]) / (slash[2] ? 100 : 1);
+  return { alpha, opaque: alpha < 1 ? `${css.slice(0, slash.index)})` : color };
+}
+
+/** WCAG 2 relative luminance of an sRGB color. */
+function luminance({ r, g, b }: RGB): number {
+  const linear = (channel: number) => {
+    const c = channel / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+}
+
+function contrastWithWhite(rgb: RGB): number {
+  return 1.05 / (luminance(rgb) + 0.05);
+}
+
+function contrastWithBlack(rgb: RGB): number {
+  return (luminance(rgb) + 0.05) / 0.05;
+}
+
 export class CanvasRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -244,8 +294,8 @@ export class CanvasRenderer {
   // Host state of the cursor policy (renderer/cursor.ts). A renderer starts
   // focused, like upstream's.
   private focused = true;
-  // Last theme background made opaque for a block cursor's default text color
-  private opaqueBackground?: { color: string; opaque: string };
+  // Canvas resolution of the theme colors a block cursor's default text uses
+  private resolvedColors = new Map<string, ResolvedColor>();
   // Cursor drawn by the frame being rendered, and by the last frame.
   private frameCursor: FrameCursor | null = null;
   private lastCursor: FrameCursor | null = null;
@@ -287,7 +337,9 @@ export class CanvasRenderer {
     string,
     { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean }
   >();
-  // Only diagonal and curved joins need to be replayed in the band below.
+  // Only stroked sprites whose ends cross the cell's top and bottom edges
+  // (light diagonals, outlined Powerline angles and half circles) are replayed
+  // in the band below.
   private readonly downwardSprites = new Map<number, number[]>();
 
   // Selection manager (for rendering selection)
@@ -927,7 +979,7 @@ export class CanvasRenderer {
     if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange, true);
 
     // PASS 3: Tall glyphs of the row below that reach up into this band.
-    // Ordinary text, unlike diagonal sprites, never overflows downward.
+    // Ordinary text never overflows downward; only overshooting sprites do.
     const below = this.frameLine?.(y + 1);
     if (below) {
       for (let x = 0; x < below.length; x++) {
@@ -1107,8 +1159,9 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
-    // A sprite reaches up only where its geometry does: the diagonals overshoot
-    // the cell's corners, into the row above as upstream draws them.
+    // A sprite reaches up only where its geometry does: the stroke ends of the
+    // light diagonals and outlined Powerline angles and half circles overshoot
+    // the cell's top edge into the row above, as upstream draws them.
     if (this.isSpriteCell(cell)) return this.cellSprite(cell, x, y).inkTop < 0;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
@@ -1487,13 +1540,20 @@ export class CanvasRenderer {
       // theme cursor the terminal could not take (e.g. translucent), then the
       // foreground. The text under a block cursor is the theme's cursorAccent
       // (cursor-text) or the background, which upstream draws at full opacity
-      // whatever the background opacity.
+      // (see defaultCursorText for one the terminal could not take).
+      const fillRgb = colors.cursor
+        ? colors.cursor
+        : input.cursor !== undefined
+          ? this.resolveColor(input.cursor).rgb
+          : colors.foreground;
       fill = colors.cursor
         ? cssColor(colors.cursor)
         : (input.cursor ?? cssColor(colors.foreground));
       text =
         input.cursorAccent ??
-        (colors.background ? cssColor(colors.background) : this.opaqueColor(this.theme.background));
+        (colors.background
+          ? cssColor(colors.background)
+          : this.defaultCursorText(this.theme.background, fillRgb));
     }
     return { x, y: cursor.y, cols, style, fill, text };
   }
@@ -1513,25 +1573,33 @@ export class CanvasRenderer {
   }
 
   /**
-   * `color` with its alpha dropped, resolved by the canvas like any fill.
-   * Opaque and invalid colors are returned unchanged.
+   * Text color under a block cursor for a theme background the terminal could
+   * not take. A translucent background is drawn at full opacity. A fully
+   * transparent one has no color of its own, so the text is black or white,
+   * whichever contrasts more with the cursor `fill` (black if it is unknown).
+   * Opaque and invalid backgrounds are returned unchanged.
    */
-  private opaqueColor(color: string): string {
-    if (this.opaqueBackground?.color === color) return this.opaqueBackground.opaque;
+  private defaultCursorText(background: string, fill: RGB | undefined): string {
+    const resolved = this.resolveColor(background);
+    if (resolved.alpha === 0) {
+      return fill && contrastWithWhite(fill) > contrastWithBlack(fill) ? '#ffffff' : '#000000';
+    }
+    return resolved.alpha < 1 ? resolved.opaque : background;
+  }
+
+  /** `color` as the canvas resolves it for a fill (see ResolvedColor). */
+  private resolveColor(color: string): ResolvedColor {
+    const cached = this.resolvedColors.get(color);
+    if (cached) return cached;
     const previous = this.ctx.fillStyle;
     this.ctx.fillStyle = '#000000';
     this.ctx.fillStyle = color;
-    const resolved = String(this.ctx.fillStyle);
+    const css = String(this.ctx.fillStyle);
     this.ctx.fillStyle = previous;
-    // Canvas serializes a translucent sRGB color as rgba(); other color spaces
-    // keep their CSS form with a trailing "/ alpha".
-    const rgba = /^rgba\((\d+),\s*(\d+),\s*(\d+),\s*[\d.e+-]+\)$/.exec(resolved);
-    const opaque = rgba
-      ? `rgb(${rgba[1]}, ${rgba[2]}, ${rgba[3]})`
-      : resolved.replace(/\s*\/\s*[^\s/)]+\)$/, ')');
-    const result = opaque === resolved ? color : opaque;
-    this.opaqueBackground = { color, opaque: result };
-    return result;
+    const resolved = parseResolvedColor(color, css);
+    if (this.resolvedColors.size >= 64) this.resolvedColors.clear();
+    this.resolvedColors.set(color, resolved);
+    return resolved;
   }
 
   /** Text color of the cell at (x, y) under a block cursor, if it is under one. */
