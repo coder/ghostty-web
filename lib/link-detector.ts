@@ -160,27 +160,18 @@ export class LinkDetector {
    */
   invalidateRows(startRow: number, endRow: number): void {
     this.generation++;
-    // Remove scanned markers
-    for (let row = startRow; row <= endRow; row++) {
-      this.scannedRows.delete(row);
-    }
-
-    // Remove cached links in this range
-    // This is conservative - we remove any link that touches these rows
-    const toDelete: string[] = [];
-    for (const [key, { link }] of this.linkCache.entries()) {
-      const { start, end } = link.range;
-      if (
-        (start.y >= startRow && start.y <= endRow) ||
-        (end.y >= startRow && end.y <= endRow) ||
-        (start.y < startRow && end.y > endRow)
-      ) {
-        toDelete.push(key);
+    const forgetRows = (first: number, last: number) => {
+      for (const row of this.scannedRows) {
+        if (first <= row && row <= last) this.scannedRows.delete(row);
       }
-    }
-
-    for (const key of toDelete) {
+    };
+    forgetRows(startRow, endRow);
+    for (const [key, { link }] of this.linkCache) {
+      const { start, end } = link.range;
+      if (end.y < startRow || start.y > endRow) continue;
       this.linkCache.delete(key);
+      // A change to a continuation can change the destination on every row.
+      if (start.y !== end.y) forgetRows(start.y, end.y);
     }
   }
 

@@ -1564,6 +1564,19 @@ describe('cursor', () => {
     ]);
     // No native background: the canvas theme's.
     expect(paint(plain, { ...colors, background: null })[1]).toEqual(BACKGROUND);
+    // A translucent or transparent theme background: its color at full opacity.
+    const unset = { ...colors, background: null };
+    expect(paint({ ...plain, background: 'rgba(32, 64, 96, 0.5)' }, unset)[1]).toEqual([
+      32, 64, 96,
+    ]);
+    expect(paint({ ...plain, background: 'rgba(0, 0, 0, 0)' }, unset)[1]).toEqual([0, 0, 0]);
+    // An explicit translucent cursorAccent is drawn as given, over the cursor.
+    const translucent = {
+      ...plain,
+      background: 'rgba(0, 0, 0, 0)',
+      cursorAccent: 'rgba(255, 255, 255, 0.5)',
+    };
+    expect(paint(translucent, unset)[1]).toEqual([128, 128.5, 129]);
   });
 });
 
@@ -1844,6 +1857,41 @@ describe('symbol and icon constraints', () => {
     } finally {
       renderer.dispose();
     }
+  });
+
+  test('a preedit places emoji like the committed cells, a narrow one growing into a blank', () => {
+    // A wide emoji, then a one-cell VS16 heart (mode 2027 off) before blanks.
+    const heart = '\u2764\uFE0F';
+    const glyphs = { '\u{1F600}': WIDE_ARROW, [heart]: WIDE_ARROW };
+    const blanks = (n: number) => Array.from({ length: n }, () => BLANK);
+    const paint = (preedit: boolean) => {
+      const { renderer, drawn } = constrainedRenderer(glyphs);
+      try {
+        if (preedit) {
+          const units = [
+            { text: '\u{1F600}', width: 2 as const },
+            { text: heart, width: 1 as const },
+          ];
+          renderer.setPreedit(Preedit.fromClusters(`\u{1F600}${heart}`, units));
+          render(renderer, [blanks(5)], { getCursor: () => ({ x: 0, y: 0, visible: true }) });
+        } else {
+          const row = [
+            { ...cell('\u{1F600}'), width: 2 },
+            { ...BLANK, width: 0 },
+            cell(heart, 1),
+            ...blanks(2),
+          ];
+          render(renderer, [row], { getGraphemeString: () => heart });
+        }
+        return drawn;
+      } finally {
+        renderer.dispose();
+      }
+    };
+    const committed = paint(false);
+    expect(committed.map((d) => d.text)).toEqual(['\u{1F600}', heart]);
+    expect(committed[1].x1).toBeGreaterThan(30);
+    expect(paint(true)).toEqual(committed);
   });
 
   test('plain text is centered in a cell wider than its face', () => {
