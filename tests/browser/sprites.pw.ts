@@ -35,6 +35,8 @@ const BLOCKS = [
   { start: 0x2500, ported: [0x2500, 0x25ff] },
   { start: 0x2800, ported: [0x2800, 0x28ff] },
   { start: 0xe000, ported: [0xe000, 0xe0ff] },
+  { start: 0xf500, ported: [0xf5d0, 0xf5ff] },
+  { start: 0xf600, ported: [0xf600, 0xf60d] },
 ] as const;
 
 for (const { start, ported } of BLOCKS) {
@@ -202,6 +204,7 @@ test('Claude Code logo quadrants tile exact device pixels in the terminal', asyn
 const SPRITES = [
   ...Array.from({ length: 0xa0 }, (_, i) => 0x2500 + i),
   ...Array.from({ length: 0x100 }, (_, i) => 0xe000 + i),
+  ...Array.from({ length: 0x3e }, (_, i) => 0xf5d0 + i),
 ].filter(hasSprite);
 
 for (const dpr of [1, 2]) {
