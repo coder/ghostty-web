@@ -68,6 +68,8 @@ export interface CreateOptions {
   fontFamily?: string;
   /** Defaults to the primary font lock size. */
   fontSize?: number;
+  /** Open the terminal inside an open shadow root. */
+  shadowRoot?: boolean;
 }
 
 /** Options changed at runtime through the public `terminal.options` proxy. */

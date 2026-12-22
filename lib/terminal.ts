@@ -1478,11 +1478,9 @@ export class Terminal implements ITerminalCore {
     const sink = this.compositionSink;
     const selection = sink?.ownerDocument.defaultView?.getSelection();
     if (!sink || !selection) return;
-    const range = sink.ownerDocument.createRange();
-    range.selectNodeContents(sink);
-    range.collapse(false);
-    selection.removeAllRanges();
-    selection.addRange(range);
+    // One step: collapse leaves the selection untouched if it rejects the
+    // node, and accepts shadow-tree nodes that addRange ignores.
+    selection.collapse(sink, sink.childNodes.length);
   }
 
   /** Drop committed composition text from the sink, keeping the caret there. */
