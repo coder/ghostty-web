@@ -71,6 +71,8 @@ websocket.onmessage = (e) => term.write(e.data);
 
 For a comprehensive client <-> server example, refer to the [demo](./demo/index.html#L141).
 
+Pixel sizes that the terminal reports to applications (XTWINOPS `14t`/`16t`, in-band resize mode 2048, SGR-pixel mouse) are device pixels, the size of the canvas backing store, not CSS pixels. They differ whenever `devicePixelRatio` is not 1. If your server sets the PTY's pixel size, send `term.renderer.getCanvas().width` and `.height` after `open()`, on `onResize`, on `onFontMetricsChange`, and after you change `fontSize` or `fontFamily`.
+
 ## Development
 
 Bun downloads and verifies the official [libghostty-vt](https://github.com/ghostty-org/ghostty) WASM release pinned in [`ghostty-build.json`](./ghostty-build.json).
