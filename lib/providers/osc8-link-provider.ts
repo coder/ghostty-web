@@ -10,8 +10,8 @@
  * so we just need to scan for contiguous regions with the same ID.
  */
 
+import type { ITerminalOptions } from '../interfaces';
 import type { IBufferRange, ILink, ILinkProvider } from '../types';
-import { type BuiltInLinkOptions, activateBuiltInLink, builtInLink } from './link-activation';
 
 /**
  * Built-in activation policy for OSC 8 URIs.
@@ -155,13 +155,17 @@ export class OSC8LinkProvider implements ILinkProvider {
         // A refused URI still yields its link (so the explicit OSC 8 hyperlink keeps
         // precedence over regex detection of the visible text), but never opens.
         const openable = openableOsc8Url(uri);
-        links.push(
-          builtInLink({
-            text: uri,
-            range,
-            activate: (event) => activateBuiltInLink(this.terminal.options, openable, event),
-          })
-        );
+        links.push({
+          text: uri,
+          range,
+          activate: (event) => {
+            // Open link if Ctrl/Cmd is pressed
+            if (openable === null || (!event.ctrlKey && !event.metaKey)) return;
+            const onLinkActivate = this.terminal.options?.onLinkActivate;
+            if (onLinkActivate) onLinkActivate(openable, event);
+            else window.open(openable, '_blank', 'noopener,noreferrer');
+          },
+        });
       }
     }
 
@@ -309,5 +313,5 @@ export interface ITerminalForOSC8Provider {
     getScrollbackHyperlinkUri(offset: number, col: number): string | null;
     getScrollbackLength(): number;
   };
-  options?: BuiltInLinkOptions;
+  options?: Pick<ITerminalOptions, 'onLinkActivate'>;
 }

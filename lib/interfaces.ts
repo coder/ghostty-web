@@ -34,23 +34,8 @@ export interface ITerminalOptions {
   /** Opt in to ConPTY key records when DEC mode 9001 is set. Kitty takes precedence. Default: false. */
   win32InputMode?: boolean;
   /**
-   * How links from the built-in providers (OSC8LinkProvider and
-   * UrlRegexProvider, including instances passed to registerLinkProvider())
-   * activate. 'modifier' (the default) needs Ctrl/Cmd+click. 'click' also
-   * accepts a plain click that starts and ends on the same cell without
-   * selecting text; Ctrl/Cmd+click still works, and Shift/Alt clicks stay with
-   * selection. The first click of a double or triple click on a link opens it
-   * before the later clicks select the word or line; drag or Shift+click to
-   * select link text without opening it. The protocol restrictions and
-   * onLinkActivate apply either way, and apps with mouse tracking keep their
-   * clicks. Copied links retain gesture checks if they keep the original
-   * activate function. Providers that replace it handle their own gestures.
-   * Read on each click, so it can be changed at runtime.
-   */
-  linkActivation?: 'modifier' | 'click';
-  /**
    * Opens links that the built-in providers (plain text URLs and OSC 8
-   * hyperlinks) activate under linkActivation, instead of the default
+   * hyperlinks) activate on Ctrl/Cmd+click, instead of the default
    * window.open(url, '_blank', 'noopener,noreferrer'). Called only for URLs the
    * default would open: OSC 8 URIs must pass the built-in protocol allowlist and
    * arrive normalised. Links from registerLinkProvider() keep their own

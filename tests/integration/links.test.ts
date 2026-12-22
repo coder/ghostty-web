@@ -5,20 +5,19 @@
  * hover (pointer cursor and underline range) and Ctrl+click activation.
  */
 import { describe, expect, test } from 'bun:test';
-import { type Terminal, UrlRegexProvider } from '../../lib/index';
+import type { Terminal } from '../../lib/index';
 import { withTerminal } from './support/terminal';
 
 type Range = { startX: number; startY: number; endX: number; endY: number } | null;
 
 type Links = {
   term: Terminal;
-  dispatch: (type: string, x: number, y: number, init?: MouseEventInit) => boolean;
   /** URLs passed to onLinkActivate. */
   activated: string[];
   /** Every range the terminal asked the renderer to underline. */
   underlined: Range[];
-  /** Click the 0-based viewport cell, holding Ctrl by default. */
-  click: (x: number, y: number, ctrlKey?: boolean) => Promise<void>;
+  /** Ctrl+click the 0-based viewport cell. */
+  click: (x: number, y: number) => Promise<void>;
   /** Move the pointer over the 0-based viewport cell; returns the canvas cursor. */
   hover: (x: number, y: number) => Promise<string>;
 };
@@ -50,8 +49,8 @@ function withLinks(
           ...init,
         })
       );
-    const click = async (x: number, y: number, ctrlKey = true) => {
-      const init = { button: 0, ctrlKey };
+    const click = async (x: number, y: number) => {
+      const init = { button: 0, ctrlKey: true };
       dispatch('mousedown', x, y, { ...init, buttons: 1 });
       dispatch('mouseup', x, y, init);
       dispatch('click', x, y, init);
@@ -63,7 +62,7 @@ function withLinks(
       await new Promise<void>((resolve) => setTimeout(resolve, 20));
       return canvas.style.cursor;
     };
-    await body({ term, activated, underlined, click, hover, dispatch });
+    await body({ term, activated, underlined, click, hover });
   });
 }
 
@@ -134,51 +133,6 @@ describe('links: plain-text URLs', () => {
         expect(activated).toEqual([url, url]);
       }
     ));
-
-  test.each(['original', 'copied'])(
-    'manually registered URL providers require a plain click in place (%s links)',
-    (kind) =>
-      withLinks({ cols: 24, rows: 4 }, async ({ term, activated, click, dispatch }) => {
-        term.options.linkActivation = 'click';
-        // The real buffer is blank, so only the extra provider finds this URL.
-        const text = 'https://example.com/c';
-        const line = {
-          length: term.cols,
-          getCell: (x: number) => ({ getCodepoint: () => text.codePointAt(x) ?? 32 }),
-        };
-        const provider = new UrlRegexProvider({
-          buffer: { active: { getLine: (y) => (y === 1 ? line : undefined) } },
-          options: term.options,
-        });
-        term.registerLinkProvider(
-          kind === 'original'
-            ? provider
-            : {
-                provideLinks: (y, done) =>
-                  provider.provideLinks(y, (links) => done(links?.map((link) => ({ ...link })))),
-              }
-        );
-        dispatch('click', 5, 1, { button: 0 });
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        dispatch('mousedown', 2, 1, { button: 0, buttons: 1 });
-        dispatch('mousemove', 8, 1, { buttons: 1 });
-        dispatch('mouseup', 8, 1, { button: 0 });
-        dispatch('click', 8, 1, { button: 0 });
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        expect(activated).toEqual([]);
-        await click(15, 1, false);
-        expect(activated).toEqual([text]);
-      })
-  );
-
-  test('plain clicks prefer explicit links even after hovering the wrapped URL head', () =>
-    withLinks({ cols: 20, rows: 4 }, async ({ term, activated, click, hover }) => {
-      term.options.linkActivation = 'click';
-      term.write('https://example.com/\x1b]8;;https://other.example/\x07path\x1b]8;;\x07');
-      expect(await hover(2, 0)).toBe('pointer');
-      await click(1, 1, false);
-      expect(activated).toEqual(['https://other.example/']);
-    }));
 
   for (const order of ['head row first', 'continuation row first'] as const) {
     test(`OSC 8 on a continuation row outranks the wrapped plain URL, even refused (${order})`, () =>
