@@ -336,4 +336,21 @@ describe('refit after a font remeasurement', () => {
       restoreDpr();
     }
   });
+
+  // Browsers report the ratio as a float32: 90% zoom is 0.8999999761581421, so
+  // 240 x 200 CSS pixels multiply to just under the 216 x 180 device pixels they are.
+  test.each([
+    ['exactly fills the area at a float32 ratio', Math.fround(0.9), 27, 9],
+    ['falls genuinely short of the last cell', Math.fround(0.8999), 26, 8],
+  ])('fits 240 CSS pixels of 8 px cells when the device size %s', async (_, ratio, cols, rows) => {
+    const restoreDpr = setWindowDpr(ratio);
+    restoreGlyphs = measureGlyphsAs(8, 14, 4);
+    try {
+      const term = await fitted(15 + 240, 200);
+      expect(term.renderer!.getCellMetrics()).toMatchObject({ width: 8, height: 20 });
+      expect([term.cols, term.rows]).toEqual([cols, rows]);
+    } finally {
+      restoreDpr();
+    }
+  });
 });
