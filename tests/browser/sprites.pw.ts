@@ -44,6 +44,8 @@ const BLOCKS = [
   { start: 0x2500, ported: [0x2500, 0x25ff] },
   { start: 0x2800, ported: [0x2800, 0x28ff] },
   { start: 0xe000, ported: [0xe000, 0xe0ff] },
+  { start: 0xf500, ported: [0xf5d0, 0xf5ff] },
+  { start: 0xf600, ported: [0xf600, 0xf60d] },
 ] as const;
 
 for (const { start, ported } of BLOCKS) {
