@@ -241,13 +241,22 @@ function abbreviate(value: string): string {
   return value.length <= 120 ? value : `${value.slice(0, 60)}... (${value.length} characters)`;
 }
 
-/** The bytes of a base64 `data:` URL, or undefined for any other URL. */
+/**
+ * The bytes of a base64 `data:` URL, or undefined for any other URL. Like
+ * fetch, percent-decodes the body before base64 decoding it, so URL-encoded
+ * bodies such as `%2B` for `+` load as they did when fetched.
+ */
 function decodeBase64DataUrl(url: string): Uint8Array<ArrayBuffer> | undefined {
   const comma = url.indexOf(',');
   if (!url.startsWith('data:') || !url.slice(0, comma).endsWith(';base64')) return undefined;
   let binary: string;
   try {
-    binary = atob(url.slice(comma + 1));
+    const body = url
+      .slice(comma + 1)
+      .replace(/%([0-9A-Fa-f]{2})/g, (_, hex: string) =>
+        String.fromCharCode(Number.parseInt(hex, 16))
+      );
+    binary = atob(body);
   } catch (e) {
     const message = abbreviate(e instanceof Error ? e.message : String(e));
     throw new Error(`Invalid base64 WASM URL ${abbreviate(url)}: ${message}`);

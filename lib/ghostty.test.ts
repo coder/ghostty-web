@@ -191,6 +191,20 @@ test('a malformed or mismatched WASM fails loudly', () => {
   }
 });
 
+test('a percent-escaped base64 data URL loads as it would when fetched', async () => {
+  const base64 = readFileSync(NATIVE_WASM).toString('base64');
+  const escaped = encodeURIComponent(base64);
+  expect(escaped).toContain('%');
+  const ghostty = await Ghostty.load(`data:application/wasm;base64,${escaped}`);
+  const term = ghostty.createTerminal(10, 2);
+  try {
+    term.write('ok');
+    expect(term.getLine(0)?.[0]?.codepoint).toBe('o'.codePointAt(0));
+  } finally {
+    term.free();
+  }
+});
+
 test('load errors abbreviate a huge path or URL instead of repeating it', async () => {
   for (const path of [
     `/missing/${'x'.repeat(100_000)}.wasm`,
