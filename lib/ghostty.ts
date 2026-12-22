@@ -236,9 +236,13 @@ export class Ghostty {
   }
 }
 
-/** Limit diagnostics even when a path or loader error contains the embedded module. */
+/**
+ * Limit diagnostics even when a path or loader error contains the embedded
+ * module. Keeps the end too, where a long path names its file.
+ */
 function abbreviate(value: string): string {
-  return value.length <= 120 ? value : `${value.slice(0, 60)}... (${value.length} characters)`;
+  if (value.length <= 120) return value;
+  return `${value.slice(0, 60)}...${value.slice(-40)} (${value.length} characters)`;
 }
 
 /**

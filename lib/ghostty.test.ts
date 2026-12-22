@@ -205,17 +205,20 @@ test('a percent-escaped base64 data URL loads as it would when fetched', async (
   }
 });
 
-test('load errors abbreviate a huge path or URL instead of repeating it', async () => {
+test('load errors abbreviate a huge path or URL but keep its start and end', async () => {
   for (const path of [
-    `/missing/${'x'.repeat(100_000)}.wasm`,
+    `/missing/${'x'.repeat(100_000)}/ghostty-vt.wasm`,
     `data:application/wasm;base64,${'A'.repeat(100_000)}!`,
   ]) {
     const message = await Ghostty.load(path).then(
       () => 'loaded',
       (error: Error) => error.message
     );
-    expect(message).toContain(`${path.slice(0, 60)}... (${path.length} characters)`);
+    expect(message).toContain(
+      `${path.slice(0, 60)}...${path.slice(-40)} (${path.length} characters)`
+    );
     expect(message).not.toContain(path.slice(0, 1000));
+    expect(message).not.toContain(path.slice(-1000));
     expect(message.length).toBeLessThan(1000);
   }
 });
