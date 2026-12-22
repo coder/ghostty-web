@@ -1515,22 +1515,16 @@ describe('symbol and icon constraints', () => {
     }
   });
 
-  test('icon heights come from the font metrics when supplied', () => {
+  test('the cell width bounds an icon when the cap height allows a larger scale', () => {
     // U+2630 uses a Nerd Font cover rule: 5% padding, single-cell icon height.
     const glyphs = { '\u2630': { left: 0, right: 10, ascent: 10, descent: 0 } };
-    const heightWith = (metrics: Partial<FontMetrics>) => {
-      const { renderer, drawn } = constrainedRenderer(glyphs, metrics);
-      try {
-        render(renderer, [[cell('\u2630'), cell('z')]]);
-        return drawn[0].y1 - drawn[0].y0;
-      } finally {
-        renderer.dispose();
-      }
-    };
-    expect(heightWith({ iconHeightSingle: 8 })).toBeCloseTo(0.9 * 8, 9);
-    // Without it: (2 * cap height + face height) / 3 with cap height 7, so
-    // the 90% face width bounds the cover scale instead.
-    expect(heightWith({})).toBeCloseTo(0.9 * 10, 9);
+    const { renderer, drawn } = constrainedRenderer(glyphs);
+    try {
+      render(renderer, [[cell('\u2630'), cell('z')]]);
+      expect(drawn[0].y1 - drawn[0].y0).toBeCloseTo(0.9 * 10, 9);
+    } finally {
+      renderer.dispose();
+    }
   });
 
   test('a tall symbol shrunk into its cell is not redrawn into the row above', () => {

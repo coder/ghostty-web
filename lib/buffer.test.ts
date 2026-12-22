@@ -10,6 +10,7 @@ import { Terminal as XtermTerminal } from '@xterm/headless';
 import type { ITerminalOptions } from './interfaces';
 import type { Terminal } from './terminal';
 import { createIsolatedTerminal } from './test-helpers';
+import { UnderlineStyle } from './types';
 
 async function session(
   options: Omit<ITerminalOptions, 'ghostty'>,
@@ -217,13 +218,20 @@ describe('Buffer API', () => {
       expect(cell!.isItalic()).toBe(1);
     });
 
-    test('should detect underline text', () => {
-      term.write('\x1b[4mUnderline\x1b[0m');
-      const buffer = term.buffer.active;
-      const line = buffer.getLine(0);
-      const cell = line!.getCell(0);
-
-      expect(cell!.isUnderline()).toBe(1);
+    test('distinguishes underline styles and overline without changing isUnderline', () => {
+      term.write('\x1b[4mA\x1b[4:3;53mB\x1b[24mC\x1b[0mD');
+      const line = term.buffer.active.getLine(0)!;
+      expect(
+        [0, 1, 2, 3].map((x) => {
+          const cell = line.getCell(x)!;
+          return [cell.isUnderline(), cell.getUnderlineStyle(), cell.isOverline()];
+        })
+      ).toEqual([
+        [1, UnderlineStyle.SINGLE, 0],
+        [1, UnderlineStyle.CURLY, 1],
+        [0, UnderlineStyle.NONE, 1],
+        [0, UnderlineStyle.NONE, 0],
+      ]);
     });
 
     test('should detect strikethrough text', () => {
