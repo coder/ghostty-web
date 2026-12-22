@@ -402,7 +402,8 @@ interface Saved {
 
 /**
  * The Canvas 2D subset CanvasRenderer uses: axis-aligned transforms, rect clips,
- * and supersampled arc/Bézier paths (curly and dotted underlines).
+ * supersampled arc/Bézier paths (curly and dotted underlines) and straight
+ * polygon fills (sprite outlines such as diagonals).
  */
 class PixelModel {
   width = 0;
@@ -426,6 +427,8 @@ class PixelModel {
   private pen: number[] | null = null;
   /** Curved subpaths (arcs, Béziers) as device-pixel polylines. */
   private polylines: number[][][] = [];
+  /** Subpaths of moveTo/lineTo points in device pixels; curved ones are not filled as polygons. */
+  private subpaths: { points: number[][]; curved: boolean }[] = [];
 
   /** Assigning canvas.width/height resets the bitmap and the context state. */
   reset(width: number, height: number): void {
@@ -472,6 +475,7 @@ class PixelModel {
     this.segments = [];
     this.pen = null;
     this.polylines = [];
+    this.subpaths = [];
   }
 
   rect(x: number, y: number, w: number, h: number): void {
@@ -480,15 +484,18 @@ class PixelModel {
 
   moveTo(x: number, y: number): void {
     this.pen = [x, y];
+    this.subpaths.push({ points: [this.devicePoint(x, y)], curved: false });
   }
 
   lineTo(x: number, y: number): void {
     if (this.pen) this.segments.push([...this.pen, x, y]);
+    this.subpaths.at(-1)?.points.push(this.devicePoint(x, y));
     this.pen = [x, y];
   }
 
   bezierCurveTo(c1x: number, c1y: number, c2x: number, c2y: number, x: number, y: number): void {
     if (!this.pen) throw new Error('model: curve without a current point');
+    this.markCurved();
     const [x0, y0] = this.pen;
     const line = [this.devicePoint(x0, y0)];
     for (let i = 1; i <= 16; i++) {
@@ -503,6 +510,7 @@ class PixelModel {
   }
 
   arc(cx: number, cy: number, r: number, start: number, end: number): void {
+    this.markCurved();
     const line: number[][] = [];
     for (let i = 0; i <= 32; i++) {
       const a = start + ((end - start) * i) / 32;
@@ -514,11 +522,15 @@ class PixelModel {
 
   closePath(): void {}
 
-  /** Fill rect and closed curved subpaths (4x4 supersampled, nonzero winding). */
+  /** Fill rects, closed straight subpaths and curved subpaths (4x4 supersampled, nonzero winding). */
   fill(): void {
     for (const box of this.path) this.paint(box, this.fillStyle);
-    if (this.polylines.length === 0) return;
-    const lines = this.polylines.map((line) => ({ line, box: boundsOf(line, 0) }));
+    const polygons = this.subpaths
+      .filter((s) => !s.curved && s.points.length >= 3)
+      .map((s) => s.points);
+    const all = [...this.polylines, ...polygons];
+    if (all.length === 0) return;
+    const lines = all.map((line) => ({ line, box: boundsOf(line, 0) }));
     const inside = (x: number, y: number) => {
       let winding = 0;
       for (const { line, box } of lines) {
@@ -534,7 +546,7 @@ class PixelModel {
       }
       return winding !== 0;
     };
-    this.paintSampled(this.polylineBounds(0), inside, this.fillStyle);
+    this.paintSampled(boundsOf(all.flat(), 0), inside, this.fillStyle);
   }
 
   clip(): void {
@@ -681,6 +693,11 @@ class PixelModel {
   private devicePoint(x: number, y: number): number[] {
     const [sx, sy, tx, ty] = this.m;
     return [x * sx + tx, y * sy + ty];
+  }
+
+  private markCurved(): void {
+    const current = this.subpaths.at(-1);
+    if (current) current.curved = true;
   }
 
   private polylineBounds(pad: number): Box {
@@ -1146,7 +1163,7 @@ describe('incremental frames', () => {
             const roll = random();
             if (roll < 0.6) {
               const text = Array.from({ length: 1 + Math.floor(random() * 4) }, () =>
-                pick([...'AÉÅgx '])
+                pick([...'AÉÅgx \u2571\u2572'])
               ).join('');
               const style: Style = { fg: pick(COLORS), ...pick(DECORATIONS) };
               if (random() < 0.3) style.bg = pick(COLORS);

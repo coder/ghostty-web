@@ -287,7 +287,9 @@ export class CanvasRenderer {
     string,
     { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean }
   >();
-  // Only diagonal and curved joins need to be replayed in the band below.
+  // Only stroked sprites whose ends cross the cell's top and bottom edges
+  // (light diagonals, outlined Powerline angles and half circles) are replayed
+  // in the band below.
   private readonly downwardSprites = new Map<number, number[]>();
 
   // Selection manager (for rendering selection)
@@ -927,7 +929,7 @@ export class CanvasRenderer {
     if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange, true);
 
     // PASS 3: Tall glyphs of the row below that reach up into this band.
-    // Ordinary text, unlike diagonal sprites, never overflows downward.
+    // Ordinary text never overflows downward; only overshooting sprites do.
     const below = this.frameLine?.(y + 1);
     if (below) {
       for (let x = 0; x < below.length; x++) {
@@ -1107,8 +1109,9 @@ export class CanvasRenderer {
     line: readonly GhosttyCell[]
   ): boolean {
     if (cell.flags & CellFlags.INVISIBLE) return false;
-    // A sprite reaches up only where its geometry does: the diagonals overshoot
-    // the cell's corners, into the row above as upstream draws them.
+    // A sprite reaches up only where its geometry does: the stroke ends of the
+    // light diagonals and outlined Powerline angles and half circles overshoot
+    // the cell's top edge into the row above, as upstream draws them.
     if (this.isSpriteCell(cell)) return this.cellSprite(cell, x, y).inkTop < 0;
     if ((cell.codepoint === 0 || cell.codepoint === 32) && cell.grapheme_len === 0) return false;
     const font = this.cellFont(cell);
