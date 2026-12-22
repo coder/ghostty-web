@@ -43,8 +43,9 @@ export interface ITerminalOptions {
    * before the later clicks select the word or line; drag or Shift+click to
    * select link text without opening it. The protocol restrictions and
    * onLinkActivate apply either way, and apps with mouse tracking keep their
-   * clicks. Other registerLinkProvider() links keep their own activate(). Read
-   * on each click, so it can be changed at runtime.
+   * clicks. Copied links retain gesture checks if they keep the original
+   * activate function. Providers that replace it handle their own gestures.
+   * Read on each click, so it can be changed at runtime.
    */
   linkActivation?: 'modifier' | 'click';
   /**

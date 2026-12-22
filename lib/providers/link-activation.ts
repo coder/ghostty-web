@@ -30,21 +30,20 @@ export function activateBuiltInLink(
   else window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-const builtInLinks = new WeakSet<ILink>();
+const builtInActivations = new WeakSet<ILink['activate']>();
 
 /**
- * Mark `link` as created by a built-in provider class, so the terminal applies
- * its plain-click gesture checks to it wherever the provider is registered.
+ * Track the handler so a provider can copy a link to customize hover behavior
+ * without losing the built-in plain-click gesture checks.
  */
 export function builtInLink(link: ILink): ILink {
-  builtInLinks.add(link);
+  builtInActivations.add(link.activate);
   return link;
 }
 
 /**
- * Whether `link` came from OSC8LinkProvider or UrlRegexProvider. Links from
- * other providers keep their own activate() without gesture checks.
+ * Whether the link still uses a built-in activation handler.
  */
 export function isBuiltInLink(link: ILink): boolean {
-  return builtInLinks.has(link);
+  return builtInActivations.has(link.activate);
 }

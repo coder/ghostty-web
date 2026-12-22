@@ -119,32 +119,41 @@ describe('links: plain-text URLs', () => {
       }
     ));
 
-  test('manually registered URL providers require a plain click in place', () =>
-    withLinks({ cols: 24, rows: 4 }, async ({ term, activated, click, dispatch }) => {
-      term.options.linkActivation = 'click';
-      // The real buffer is blank, so only the extra provider finds this URL.
-      const text = 'https://example.com/c';
-      const line = {
-        length: term.cols,
-        getCell: (x: number) => ({ getCodepoint: () => text.codePointAt(x) ?? 32 }),
-      };
-      term.registerLinkProvider(
-        new UrlRegexProvider({
+  test.each(['original', 'copied'])(
+    'manually registered URL providers require a plain click in place (%s links)',
+    (kind) =>
+      withLinks({ cols: 24, rows: 4 }, async ({ term, activated, click, dispatch }) => {
+        term.options.linkActivation = 'click';
+        // The real buffer is blank, so only the extra provider finds this URL.
+        const text = 'https://example.com/c';
+        const line = {
+          length: term.cols,
+          getCell: (x: number) => ({ getCodepoint: () => text.codePointAt(x) ?? 32 }),
+        };
+        const provider = new UrlRegexProvider({
           buffer: { active: { getLine: (y) => (y === 1 ? line : undefined) } },
           options: term.options,
-        })
-      );
-      dispatch('click', 5, 1, { button: 0 });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      dispatch('mousedown', 2, 1, { button: 0, buttons: 1 });
-      dispatch('mousemove', 8, 1, { buttons: 1 });
-      dispatch('mouseup', 8, 1, { button: 0 });
-      dispatch('click', 8, 1, { button: 0 });
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(activated).toEqual([]);
-      await click(15, 1, false);
-      expect(activated).toEqual([text]);
-    }));
+        });
+        term.registerLinkProvider(
+          kind === 'original'
+            ? provider
+            : {
+                provideLinks: (y, done) =>
+                  provider.provideLinks(y, (links) => done(links?.map((link) => ({ ...link })))),
+              }
+        );
+        dispatch('click', 5, 1, { button: 0 });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        dispatch('mousedown', 2, 1, { button: 0, buttons: 1 });
+        dispatch('mousemove', 8, 1, { buttons: 1 });
+        dispatch('mouseup', 8, 1, { button: 0 });
+        dispatch('click', 8, 1, { button: 0 });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(activated).toEqual([]);
+        await click(15, 1, false);
+        expect(activated).toEqual([text]);
+      })
+  );
 
   test('plain clicks prefer explicit links even after hovering the wrapped URL head', () =>
     withLinks({ cols: 20, rows: 4 }, async ({ term, activated, click, hover }) => {
