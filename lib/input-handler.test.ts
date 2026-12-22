@@ -436,6 +436,7 @@ describe('InputHandler', () => {
         inputElement as any
       );
 
+      container.dispatchEvent(createCompositionEvent('compositionstart', ''));
       container.dispatchEvent(createCompositionEvent('compositionend', '你好'));
       inputElement.dispatchEvent(createBeforeInputEvent('insertText', '你好'));
 
@@ -459,9 +460,46 @@ describe('InputHandler', () => {
       );
 
       inputElement.dispatchEvent(createBeforeInputEvent('insertText', '你好'));
+      container.dispatchEvent(createCompositionEvent('compositionstart', ''));
       container.dispatchEvent(createCompositionEvent('compositionend', '你好'));
 
       expect(dataReceived).toEqual(['你好']);
+    });
+
+    test('identical commits separated by a key press are each sent', () => {
+      const inputElement = createMockContainer();
+      new InputHandler(
+        ghostty,
+        container as any,
+        (data) => dataReceived.push(data),
+        () => {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        inputElement as any
+      );
+      // Chromium's Korean IME: a keyCode 229 keydown precedes each commit.
+      const imeKey = () =>
+        simulateKey(container, { ...createKeyEvent('', 'Unidentified'), keyCode: 229 } as any);
+      const compose = (text: string) => {
+        imeKey();
+        container.dispatchEvent(createCompositionEvent('compositionstart', ''));
+        container.dispatchEvent(createCompositionEvent('compositionupdate', text));
+      };
+      const commitComposition = (text: string) => {
+        imeKey();
+        container.dispatchEvent(createCompositionEvent('compositionend', text));
+      };
+
+      compose('가');
+      commitComposition('가');
+      imeKey();
+      inputElement.dispatchEvent(createBeforeInputEvent('insertText', '가'));
+      compose('가');
+      commitComposition('가');
+
+      expect(dataReceived).toEqual(['가', '가', '가']);
     });
 
     test('focus leaving a composition without compositionend clears it and later keys are sent', () => {
