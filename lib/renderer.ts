@@ -335,8 +335,14 @@ export class CanvasRenderer {
   private glyphMetrics?: { source: CellMetrics; value: ConstraintMetrics };
 
   // Sprite drawing operations per codepoint and device-pixel cell size, with
-  // the top of their geometry relative to the cell
-  private sprites = new Map<string, { ops: readonly SpriteOp[]; inkTop: number }>();
+  // their overflow at the top and bottom of the cell.
+  private sprites = new Map<
+    string,
+    { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean }
+  >();
+  // Replay only strokes that cross the bottom edge, such as light diagonals
+  // and outlined Powerline angles.
+  private readonly downwardSprites = new Map<number, number[]>();
 
   // Selection manager (for rendering selection)
   private selectionManager?: SelectionManager;
@@ -690,7 +696,7 @@ export class CanvasRenderer {
     const cursorRows: number[] = [];
     if (!sameCursor(drawn, this.lastCursor)) {
       for (const changed of [drawn, this.lastCursor]) {
-        if (changed) cursorRows.push(changed.y, changed.y - 1);
+        if (changed) cursorRows.push(changed.y);
       }
     }
 
@@ -771,36 +777,24 @@ export class CanvasRenderer {
       this.previousHoveredLinkRange = this.hoveredLinkRange;
     }
 
-    // Determine which row bands to repaint. A band's pixels depend only on its
-    // own row and on the row below it, whose tall glyphs (accents, Devanagari
-    // vowel signs, box drawing) overflow upward into it (see renderLine). So a
-    // changed row repaints its own band and the band above it; untouched bands
-    // already hold exactly what a full redraw would paint.
-    const repaint: boolean[] = new Array(dims.rows).fill(false);
+    // Rows whose cells or drawing state (selection, hover, cursor, preedit)
+    // changed. Each repaints its own band and the band above, which shows its
+    // upward glyph overflow (including the preedit's and that of the cells the
+    // preedit covers). A changed row whose sprites spill down also repaints the
+    // band below, decided as rows are painted from top to bottom.
+    if (forceAll) this.downwardSprites.clear();
+    const changed: boolean[] = new Array(dims.rows).fill(false);
     for (let y = 0; y < dims.rows; y++) {
       // When scrolled, always force render all lines since we're showing scrollback
-      const needsRender =
+      changed[y] =
         !nativeViewport && viewportY > 0
           ? true
           : forceAll || buffer.isRowDirty(y) || selectionRows.has(y) || hyperlinkRows.has(y);
-
-      if (needsRender) {
-        repaint[y] = true;
-        // The band above shows this row's upward glyph overflow
-        if (y > 0) repaint[y - 1] = true;
-      }
     }
-    for (const y of cursorRows) {
-      if (y >= 0 && y < dims.rows) repaint[y] = true;
+    for (const y of [...cursorRows, ...preeditRows]) {
+      if (y >= 0 && y < dims.rows) changed[y] = true;
     }
-    // The band above draws the upward overflow of the preedit, and of the
-    // cells it covered (pass 3), so it repaints with the preedit row.
-    for (const y of preeditRows) {
-      if (y >= 0 && y < dims.rows) {
-        repaint[y] = true;
-        if (y > 0) repaint[y - 1] = true;
-      }
-    }
+    const repaint = changed.map((own, y) => own || changed[y + 1] === true);
 
     // Render each line
     let painted: { start: number; end: number } | undefined;
@@ -810,7 +804,12 @@ export class CanvasRenderer {
       }
       const line = this.frameLine(y);
       if (line) {
+        const hadSpill = this.downwardSprites.delete(y);
         this.renderLine(line, y, dims.cols);
+        // An unchanged row repainted for a neighbor draws the same overhang
+        // that the band below already holds, so the repaint does not cascade.
+        const spills = hadSpill || this.downwardSprites.has(y);
+        if (changed[y] && spills && y + 1 < dims.rows) repaint[y + 1] = true;
         if (painted) painted.end = y;
         else painted = { start: y, end: y };
       }
@@ -880,9 +879,12 @@ export class CanvasRenderer {
    * cover any left-extending portions of graphemes from cell N-1.
    *
    * Everything is confined to this row's band, so the band's pixels depend only
-   * on this row and the row below it (whose tall glyphs reach up into it). An
-   * incremental frame that repaints the band therefore produces exactly the
-   * pixels of a full redraw, and pixels outside the band are never touched.
+   * on this row, the row below it (whose tall glyphs reach up into it) and the
+   * sprites of the row above that spill down into it (recorded in
+   * downwardSprites when that row was last painted). An incremental frame that
+   * repaints the band therefore produces exactly the pixels of a full redraw,
+   * provided the band repaints whenever either neighbor's overflow changes, and
+   * pixels outside the band are never touched.
    */
   private renderLine(line: GhosttyCell[], y: number, cols: number): void {
     const top = this.deviceY(y);
@@ -962,13 +964,24 @@ export class CanvasRenderer {
     this.ctx.clip();
     this.ctx.setTransform(this.devicePixelRatio, 0, 0, this.devicePixelRatio, 0, 0);
 
+    // Restore the previous row's overhang after clearing this band's background.
+    const spill = this.downwardSprites.get(y - 1);
+    if (spill) {
+      const above = this.frameLine?.(y - 1);
+      if (above) {
+        for (const x of spill) {
+          this.renderCellText(above[x], x, y - 1, this.cursorTextColor(x, y - 1), above);
+        }
+      }
+    }
+
     // PASS 2: Draw all cell text and decorations
     // Now text can safely extend beyond cell boundaries (for complex scripts)
     this.renderLineText(line, y);
     if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange, true);
 
     // PASS 3: Tall glyphs of the row below that reach up into this band.
-    // (Downward overflow is not drawn: a top-to-bottom repaint always erased it.)
+    // Ordinary text never overflows downward; only overshooting sprites do.
     const below = this.frameLine?.(y + 1);
     if (below) {
       for (let x = 0; x < below.length; x++) {
@@ -989,12 +1002,17 @@ export class CanvasRenderer {
 
   /** Draw a line's text and decorations (pass 2), in CSS pixels. */
   private renderLineText(line: GhosttyCell[], y: number): void {
+    let spill: number[] | undefined;
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
       if (this.underPreedit(cell, x, y)) continue;
-      this.renderCellText(cell, x, y, this.cursorTextColor(x, y), line);
+      if (this.renderCellText(cell, x, y, this.cursorTextColor(x, y), line)) {
+        spill ??= [];
+        spill.push(x);
+      }
     }
+    if (spill) this.downwardSprites.set(y, spill);
   }
 
   /**
@@ -1294,7 +1312,7 @@ export class CanvasRenderer {
   }
 
   /**
-   * Render a cell's text and decorations (Pass 2 of two-pass rendering)
+   * Draw a cell and return whether its sprite extends into the next band.
    * Selection foreground color is applied here to match the selection background.
    */
   private renderCellText(
@@ -1303,14 +1321,14 @@ export class CanvasRenderer {
     y: number,
     colorOverride: string | undefined,
     line: readonly GhosttyCell[]
-  ): void {
+  ): boolean {
     const metrics = this.metrics;
     const cellX = this.deviceX(x) / this.devicePixelRatio;
     const cellY = this.deviceY(y) / this.devicePixelRatio;
 
     // Skip rendering if invisible
     if (cell.flags & CellFlags.INVISIBLE) {
-      return;
+      return false;
     }
 
     // Check if this cell is selected
@@ -1384,8 +1402,9 @@ export class CanvasRenderer {
     const textY = cellY + metrics.baseline;
 
     this.ctx.fillStyle = textColor;
+    let spillsBelow = false;
     if (this.isSpriteCell(cell)) {
-      this.renderCellSprite(cell, x, y);
+      spillsBelow = this.renderCellSprite(cell, x, y);
     } else {
       const text = this.cellText(cell, x, y);
       const placement = this.constrainedGlyph(x, line, font, text);
@@ -1406,6 +1425,7 @@ export class CanvasRenderer {
     if (faint) {
       this.ctx.globalAlpha = 1.0;
     }
+    return spillsBelow;
   }
 
   /** Whether a cell belongs to the hovered OSC 8 hyperlink or regex link range. */
@@ -1457,12 +1477,13 @@ export class CanvasRenderer {
    * Draw a sprite cell in the current fill style and alpha, on the device-pixel
    * edges its background uses, so neighbouring sprites tile without seams.
    */
-  private renderCellSprite(cell: GhosttyCell, x: number, y: number): void {
-    const { ops, left, top } = this.cellSprite(cell, x, y);
+  private renderCellSprite(cell: GhosttyCell, x: number, y: number): boolean {
+    const { ops, left, top, spillsBelow } = this.cellSprite(cell, x, y);
     this.ctx.save();
     try {
       this.ctx.setTransform(1, 0, 0, 1, left, top);
       drawSprite(this.ctx, ops);
+      return spillsBelow;
     } finally {
       this.ctx.restore();
     }
@@ -1473,7 +1494,7 @@ export class CanvasRenderer {
     cell: GhosttyCell,
     x: number,
     y: number
-  ): { ops: readonly SpriteOp[]; inkTop: number; left: number; top: number } {
+  ): { ops: readonly SpriteOp[]; inkTop: number; spillsBelow: boolean; left: number; top: number } {
     const left = this.deviceX(x);
     const top = this.deviceY(y);
     const metrics = {
@@ -1486,7 +1507,8 @@ export class CanvasRenderer {
     let sprite = this.sprites.get(key);
     if (sprite === undefined) {
       const ops = renderSprite(cell.codepoint, metrics, width) ?? [];
-      sprite = { ops, inkTop: spriteBounds(ops)?.y0 ?? 0 };
+      const bounds = spriteBounds(ops);
+      sprite = { ops, inkTop: bounds?.y0 ?? 0, spillsBelow: (bounds?.y1 ?? 0) > metrics.height };
       if (this.sprites.size >= 4096) this.sprites.clear();
       this.sprites.set(key, sprite);
     }
