@@ -31,6 +31,8 @@ const SETTLE_MAX_FRAMES = 60;
 interface Entry {
   term: Terminal;
   host: HTMLElement;
+  /** The element in #hosts: `host`, or the shadow host around it. */
+  mount: HTMLElement;
   events: TerminalEvents;
   resizes: number;
 }
@@ -180,7 +182,12 @@ const api: HarnessApi = {
     host.className = 'host';
     const hosts = document.getElementById('hosts');
     if (!hosts) fail('NO_HOSTS', '#hosts missing from harness.html');
-    hosts.appendChild(host);
+    let mount = host;
+    if (options.shadowRoot) {
+      mount = document.createElement('div');
+      mount.attachShadow({ mode: 'open' }).appendChild(host);
+    }
+    hosts.appendChild(mount);
     const term = new Terminal({
       ghostty,
       cols: options.cols,
@@ -196,7 +203,7 @@ const api: HarnessApi = {
       ...(options.scrollback === undefined ? {} : { scrollback: options.scrollback }),
     });
     term.open(host);
-    const entry: Entry = { term, host, events: emptyEvents(), resizes: 0 };
+    const entry: Entry = { term, host, mount, events: emptyEvents(), resizes: 0 };
     term.onData((d) => entry.events.data.push(d));
     term.onResize((size) => entry.events.resizes.push(size));
     const id = nextId++;
@@ -328,14 +335,14 @@ const api: HarnessApi = {
     entry.term.dispose();
     entries.delete(id);
     const remaining = entry.host.childElementCount;
-    entry.host.remove();
+    entry.mount.remove();
     return remaining;
   },
 
   disposeAll() {
     for (const [id, entry] of entries) {
       entry.term.dispose();
-      entry.host.remove();
+      entry.mount.remove();
       entries.delete(id);
     }
   },
