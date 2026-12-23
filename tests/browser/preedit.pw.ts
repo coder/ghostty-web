@@ -18,7 +18,7 @@ import {
   expectSameCells,
   test,
 } from './support/fixture';
-import { cellRect, cursorShape, inkCount } from './support/pixels';
+import { type Image, type Rect, cellRect, cursorShape, inkCount } from './support/pixels';
 
 type FocusTarget = 'container' | 'textarea';
 const TARGETS: readonly FocusTarget[] = ['container', 'textarea'];
@@ -173,6 +173,54 @@ test('a preedit takes the default colors OSC 10 and 11 set', async ({ harness })
   const actual = await term.capture();
   await expectSameCells('osc-colors', actual.image, expected.image, actual.grid);
   await term.dispose();
+});
+
+/** Pixels of `rect` with visible chroma: the theme is gray, so only a color glyph has any. */
+function chromaCount(image: Image, rect: Rect): number {
+  let count = 0;
+  for (let y = rect.y0; y < rect.y1; y++) {
+    for (let x = rect.x0; x < rect.x1; x++) {
+      const i = (y * image.width + x) * 4;
+      const [r, g, b] = [image.data[i], image.data[i + 1], image.data[i + 2]];
+      if (Math.max(r, g, b) - Math.min(r, g, b) > 64) count++;
+    }
+  }
+  return count;
+}
+
+test('an emoji preedit is drawn and constrained like the committed emoji', async ({ harness }) => {
+  // Widths are libghostty-vt's: VS16 widens with grapheme clustering (mode
+  // 2027, ghostty-web's default) and stays one cell without it. The ZWJ
+  // sequence is one that Noto Color Emoji draws in color.
+  const cases = [
+    { name: 'emoji', mode: '', text: '\u{1F600}', width: 2 },
+    { name: 'vs16-two-cells', mode: '', text: '\u2764\uFE0F', width: 2 },
+    { name: 'vs16-one-cell', mode: '\x1b[?2027l', text: '\u2764\uFE0F', width: 1 },
+    { name: 'keycap', mode: '', text: '#\uFE0F\u20E3', width: 2 },
+    { name: 'zwj', mode: '', text: '\u{1F469}\u200D\u{1F4BB}', width: 2 },
+  ];
+  for (const c of cases) {
+    const ref = await harness.create({ cols: 8, rows: 2 });
+    await ref.writeAndSettle(`${c.mode}ab\x1b[4m${c.text}\x1b[24m\x1b[?25l`);
+    expect((await ref.bufferCell(0, 2))?.width, `${c.name}-width`).toBe(c.width);
+    const expected = await ref.capture();
+    await ref.dispose();
+    // A real color glyph, over the cells its constraint may use.
+    const ink = { ...cellRect(expected.grid, 0, 2), x1: cellRect(expected.grid, 0, 3).x1 };
+    const color = chromaCount(expected.image, ink) > 0;
+    await expectProbe(`${c.name}-color`, color, true, expected.image);
+
+    const term = await harness.create({ cols: 8, rows: 2 });
+    await term.writeAndSettle(`${c.mode}ab`);
+    await focus(term, 'container');
+    await term.clearEvents();
+    await (await ime(harness.page)).compose(c.text);
+    await term.settle();
+    const actual = await term.capture();
+    await expectSameCells(c.name, actual.image, expected.image, actual.grid);
+    expect((await term.events()).data, `${c.name}-nothing-sent`).toEqual([]);
+    await term.dispose();
+  }
 });
 
 test('cancelling, blurring or resetting ends a composition from either focus target', async ({

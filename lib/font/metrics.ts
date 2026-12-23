@@ -76,6 +76,11 @@ export interface CellMetrics extends DecorationMetrics {
   faceWidth: number;
   /** Unrounded line height. */
   faceHeight: number;
+  /**
+   * Offset of the bottom of the face from the bottom of the cell (unrounded,
+   * +Y up): where the face sits after the baseline was rounded.
+   */
+  faceY: number;
 }
 
 /** Optional face values for deriveMetrics; missing ones use Ghostty's estimates. */
@@ -158,6 +163,7 @@ export function calcMetrics(face: FaceMetrics): CellMetrics {
     baseline,
     faceWidth: Math.max(1, faceWidth),
     faceHeight: Math.max(1, faceHeight),
+    faceY: baselineFromBottom - faceBaseline,
     ...deriveMetrics(width, height, baseline, { ...face, faceHeight }),
   };
 }
@@ -182,6 +188,8 @@ export function fitInk(cell: CellMetrics, ink: InkExtent): CellMetrics {
     ...cell,
     height: cell.height + above + below,
     baseline: cell.baseline + above,
+    // Relative to the bottom, so only the rows added below move the face.
+    faceY: cell.faceY + below,
     underlinePosition: cell.underlinePosition + above,
     strikethroughPosition: cell.strikethroughPosition + above,
     overlinePosition: cell.overlinePosition + above,
