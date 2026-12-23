@@ -1149,7 +1149,7 @@ describe('incremental frames', () => {
 
 describe('text decorations', () => {
   const GREEN: RGB = [13, 188, 121];
-  const LINK: RGB = [0x4a, 0x90, 0xe2];
+
   const hex = (rgb: RGB) => (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
 
   /**
@@ -1370,7 +1370,11 @@ describe('text decorations', () => {
     try {
       screen.cursor.visible = false;
       screen.put(0, 0, ' ', { fg: RED });
-      screen.put(0, 1, ' ', { fg: RED, underline: UnderlineStyle.SINGLE });
+      screen.put(0, 1, ' ', {
+        fg: RED,
+        underline: UnderlineStyle.SINGLE,
+        underlineColor: hex(GREEN),
+      });
       screen.put(0, 2, ' ', { fg: RED, underline: UnderlineStyle.CURLY });
       for (const cell of screen.cells[0]) cell.hyperlink_id = 7;
       renderer.setHoveredHyperlinkId(7);
@@ -1382,10 +1386,59 @@ describe('text decorations', () => {
         const y = Math.max(t, Math.min(m.underlinePosition, h - 2 * t));
         return within(dy, y - t, t) || within(dy, y + t, t);
       };
-      expect([0, 1, 2].map((col) => mask(model, col, 0, 1, LINK))).toEqual([
+      expect([RED, GREEN, RED].map((color, col) => mask(model, col, 0, 1, color))).toEqual([
         expected(0, 0, 1, single),
         expected(1, 0, 1, double),
         expected(2, 0, 1, single),
+      ]);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('a hovered regex link range decorates only its cells, keeps SGR 58 and clears incrementally', () => {
+    const { renderer, model, screen } = setup(1, 3, 2);
+    try {
+      screen.cursor.visible = false;
+      const sgr58 = { fg: RED, underline: UnderlineStyle.SINGLE, underlineColor: hex(GREEN) };
+      screen.put(0, 0, '   ', { fg: RED });
+      screen.put(0, 1, ' ', sgr58);
+      screen.put(1, 0, ' ', { fg: RED, underline: UnderlineStyle.CURLY });
+      screen.put(1, 1, '  ', { fg: RED });
+      screen.put(1, 2, ' ', sgr58);
+      // Wraps from (1, 0) to (1, 1): row 0 from column 1, row 1 up to column 1.
+      renderer.setHoveredLinkRange({ startX: 1, startY: 0, endX: 1, endY: 1 });
+      renderer.render(screen, true);
+      const m = renderer.getCellMetrics();
+      const t = m.underlineThickness;
+      const none = () => false;
+      const single = (_dx: number, dy: number) => within(dy, m.underlinePosition, t);
+      const double = (_dx: number, dy: number, _w: number, h: number) => {
+        const y = Math.max(t, Math.min(m.underlinePosition, h - 2 * t));
+        return within(dy, y - t, t) || within(dy, y + t, t);
+      };
+      const cells = [
+        [0, 0, RED],
+        [0, 1, GREEN],
+        [0, 2, RED],
+        [1, 0, RED],
+        [1, 1, RED],
+        [1, 2, GREEN],
+      ] as const;
+      const masks = () => cells.map(([row, col, color]) => mask(model, col, row, 1, color));
+      const want = (paints: ((dx: number, dy: number, w: number, h: number) => boolean)[]) =>
+        cells.map(([row, col], i) => expected(col, row, 1, paints[i]));
+      // Outside the range nothing changes; inside, curly becomes single and
+      // the SGR 58 single becomes double in its own colour.
+      expect(masks()).toEqual(want([none, double, single, single, single, single]));
+
+      renderer.setHoveredLinkRange(null);
+      expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+      const [, sgr58Cell, plainCell, , endCell] = masks();
+      expect([sgr58Cell, plainCell, endCell]).toEqual([
+        expected(1, 0, 1, single),
+        expected(2, 0, 1, none),
+        expected(1, 1, 1, none),
       ]);
     } finally {
       renderer.dispose();
@@ -1474,6 +1527,27 @@ describe('cursor', () => {
       renderer.render(screen, false);
       expect(model.colorAt(9, 13)).toEqual(CURSOR);
       expect(model.colorAt(13, 2 * METRICS.height - 2)).toEqual(FG);
+      expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+
+      // The accent also replaces a faint SGR 58 underline color; a hollow
+      // cursor leaves it (dimmed) to the cell.
+      screen.put(0, 3, ' ', {
+        fg: RED,
+        flags: CellFlags.FAINT,
+        underline: UnderlineStyle.SINGLE,
+        underlineColor: 0x2472c8,
+      });
+      screen.cursor = { x: 3, y: 0, visible: true };
+      renderer.setFocus(true);
+      renderer.render(screen, true);
+      const underlineAt = [
+        3 * METRICS.width + 4,
+        renderer.getCellMetrics().underlinePosition,
+      ] as const;
+      expect(model.colorAt(...underlineAt)).toEqual(ACCENT_RGB);
+      renderer.setFocus(false);
+      renderer.render(screen, false);
+      expect(model.colorAt(...underlineAt)).toEqual(BLUE.map((v, i) => (v + BACKGROUND[i]) / 2));
       expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
     } finally {
       renderer.dispose();
