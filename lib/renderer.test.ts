@@ -14,6 +14,7 @@ import { Ghostty, type GhosttyTerminal } from './ghostty';
 import type { ITheme } from './interfaces';
 import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
 
+import { Preedit } from './renderer/preedit';
 import type { SelectionManager } from './selection-manager';
 import { Terminal } from './terminal';
 import { measureFontAs, setWindowDpr } from './test-helpers';
@@ -1443,10 +1444,10 @@ describe('cursor', () => {
       renderer.setFocus(true, start + 600);
       renderer.render(screen, false, 0, undefined, 0, start + 600);
       expect([look(), renderer.nextCursorBlink]).toEqual([block, start + 1130]);
-      renderer.setPreedit(true);
+      renderer.setPreedit(Preedit.fromClusters(' ', [{ text: ' ', width: 1 }]));
       renderer.render(screen, false, 0, undefined, 0, start + 610);
       expect(look()).toEqual(none);
-      renderer.setPreedit(false);
+      renderer.setPreedit(null);
       renderer.render(screen, false, 0, undefined, 0, start + 1200);
       expect(look()).toEqual(none); // blink phase off
       renderer.resetCursorBlink(start + 1210);

@@ -159,6 +159,52 @@ describe('keyboard: text, layouts and composition', () => {
       expect(data).toEqual(['é']);
     }));
 
+  test('a cancelled composition drops its trailing beforeinput; later repeats are sent', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      const textarea = container.querySelector('textarea')!;
+      const imeKey = () => key(container, { key: 'Unidentified', code: '', keyCode: 229 });
+      const insertText = (text: string) =>
+        textarea.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: text,
+          })
+        );
+      const composition = (type: 'compositionstart' | 'compositionend', text: string) => {
+        // This Happy DOM version aliases CompositionEvent to Event and drops data.
+        const event = new Event(type, { bubbles: true });
+        Object.defineProperty(event, 'data', { value: text });
+        container.dispatchEvent(event);
+      };
+      const cancels = {
+        reset: () => term.reset(),
+        reenable: () => {
+          term.options.disableStdin = true;
+          term.options.disableStdin = false;
+        },
+      };
+      for (const [name, cancel] of Object.entries(cancels)) {
+        imeKey();
+        composition('compositionstart', '');
+        cancel();
+        imeKey();
+        composition('compositionend', '가');
+        // Android IMEs repeat a commit as beforeinput text after compositionend.
+        insertText('가');
+        expect(data, name).toEqual([]);
+      }
+      // A key press starts new input: the same syllable typed again is sent.
+      imeKey();
+      insertText('가');
+      imeKey();
+      composition('compositionstart', '');
+      imeKey();
+      composition('compositionend', '가');
+      expect(data).toEqual(['가', '가']);
+    }));
+
   test('a printable keydown and its beforeinput send the text once', () =>
     withTerminal({}, ({ container, data }) => {
       key(container, { key: 'a', code: 'KeyA' });
@@ -171,6 +217,40 @@ describe('keyboard: text, layouts and composition', () => {
         })
       );
       expect(data).toEqual(['a']);
+    }));
+
+  test('soft-keyboard text committed to the focused container is sent once', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      term.focus();
+      expect(document.activeElement).toBe(container);
+      // Gboard commits text with a keyCode 229 keydown and no composition.
+      for (const [inputType, text] of [
+        ['insertText', '1'],
+        ['insertText', ' '],
+        ['insertParagraph', null],
+        ['deleteContentBackward', null],
+      ] as const) {
+        key(container, { key: 'Unidentified', code: '', keyCode: 229 });
+        const event = new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType,
+          data: text,
+        });
+        container.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(true);
+      }
+      expect(data).toEqual(['1', ' ', '\r', '\x7f']);
+    }));
+
+  test('named keys without a physical code use the native encoder', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      const enter = key(container, { key: 'Enter', code: '' });
+      expect(enter.defaultPrevented).toBe(true);
+      key(container, { key: 'Backspace', code: '' });
+      term.write('\x1b[>11u');
+      key(container, { key: 'Enter', code: '' });
+      expect(data).toEqual(['\r', '\x7f', '\x1b[13u']);
     }));
 });
 
