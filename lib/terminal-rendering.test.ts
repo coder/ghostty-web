@@ -408,6 +408,12 @@ test('output scrolling a link out from under a stationary pointer clears hover',
 test('a stationary pointer tracks a link through in-place alternate-screen updates', async () => {
   const { term, host, frame, renderer } = await open();
   const canvas = renderer.getCanvas();
+  let underlined = false;
+  const setRange = renderer.setHoveredLinkRange.bind(renderer);
+  renderer.setHoveredLinkRange = (range) => {
+    underlined = range !== null;
+    setRange(range);
+  };
   const settle = async () => {
     frame();
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -420,8 +426,46 @@ test('a stationary pointer tracks a link through in-place alternate-screen updat
   expect(await settle()).toBe('pointer');
   term.write('\x1b[2;1Hother output');
   expect(await settle()).toBe('pointer');
+  expect(underlined).toBe(true);
   term.write('\x1b[H\x1b[2Knot a link');
   expect(await settle()).toBe('text');
+  expect(underlined).toBe(false);
+});
+
+test('a custom hover survives unrelated output and leaves when the cell moves', async () => {
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, host, frame, renderer } = await open({ fontSize: 15 });
+  const events: boolean[] = [];
+  term.registerLinkProvider({
+    provideLinks(y, done) {
+      done([
+        {
+          text: 'x',
+          range: { start: { x: 1, y }, end: { x: 1, y } },
+          activate: () => {},
+          hover: (active) => events.push(active),
+        },
+      ]);
+    },
+  });
+  const settle = async () => {
+    frame();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    frame();
+  };
+  term.write(' x');
+  frame();
+  host.dispatchEvent(new MouseEvent('mousemove', { clientX: renderer.charWidth + 1, clientY: 1 }));
+  await settle();
+  expect(events).toEqual([true]);
+  term.write('\x1b[2;1Hother output');
+  await settle();
+  expect(events).toEqual([true]);
+  expect(renderer.getCanvas().style.cursor).toBe('pointer');
+  term.options.fontSize = 30;
+  await settle();
+  expect(events).toEqual([true, false]);
+  expect(renderer.getCanvas().style.cursor).toBe('text');
 });
 
 test('DPR media changes re-arm at the new scale without an intersection observer', async () => {

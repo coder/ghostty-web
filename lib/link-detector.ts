@@ -24,6 +24,22 @@ export class LinkDetector {
   // Cache links by range, with the index of the provider that found them.
   private linkCache = new Map<string, { link: ILink; provider: number }>();
 
+  // A provider can return fresh link objects when a write invalidates the cache.
+  private readonly sources = new WeakMap<ILink, number>();
+
+  /** Match a refreshed hover without treating another provider's tooltip as the same link. */
+  sameHover(a: ILink, b: ILink): boolean {
+    return (
+      a === b ||
+      (this.sources.get(a) === this.sources.get(b) &&
+        a.text === b.text &&
+        a.range.start.x === b.range.start.x &&
+        a.range.start.y === b.range.start.y &&
+        a.range.end.x === b.range.end.x &&
+        a.range.end.y === b.range.end.y)
+    );
+  }
+
   // Track which rows have been scanned to avoid redundant provider calls
   private scannedRows = new Set<number>();
 
@@ -71,6 +87,7 @@ export class LinkDetector {
         best = entry;
       }
     }
+    if (best) this.sources.set(best.link, best.provider);
     return best?.link;
   }
 

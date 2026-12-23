@@ -97,7 +97,14 @@ export class Terminal implements ITerminalCore {
   // Link detection system
   private linkDetector?: LinkDetector;
   private currentHoveredLink?: ILink;
-  private hoverFrame?: { clientX: number; clientY: number; top: number; revision: number };
+  private hoverFrame?: {
+    clientX: number;
+    clientY: number;
+    top: number;
+    revision: number;
+    cellWidth: number;
+    cellHeight: number;
+  };
   private mouseMoveThrottleTimeout?: number;
   private pendingMouseMove?: MouseEvent;
   private hoverGeneration = 0;
@@ -1554,13 +1561,7 @@ export class Terminal implements ITerminalCore {
       this.selectionManager?.cancelGesture();
       this.handleMouseLeave();
       if (this.isDisposed) return;
-    } else if (
-      this.hoverFrame &&
-      (this.hoverFrame.top !== this.wasmTerm.getScrollState().offset ||
-        // Don't repeatedly invoke a custom hover callback that writes to the terminal.
-        (this.currentHoveredLink?.hover &&
-          this.hoverFrame.revision !== this.linkDetector?.revision))
-    ) {
+    } else if (this.hoverFrame && this.hoverFrame.top !== this.wasmTerm.getScrollState().offset) {
       this.handleMouseLeave();
       if (this.isDisposed) return;
     }
@@ -1594,7 +1595,12 @@ export class Terminal implements ITerminalCore {
     // Alternate-screen output can replace a link without scrolling. Recheck
     // after paint without flashing the underline off on unrelated writes.
     const pointer = this.hoverFrame;
-    if (pointer && pointer.revision !== this.linkDetector?.revision) {
+    if (
+      pointer &&
+      (pointer.revision !== this.linkDetector?.revision ||
+        pointer.cellWidth !== this.renderer.charWidth ||
+        pointer.cellHeight !== this.renderer.charHeight)
+    ) {
       queueMicrotask(() => {
         if (!this.isDisposed && pointer === this.hoverFrame && !this.pendingMouseMove) {
           this.processMouseMove(pointer);
@@ -1908,7 +1914,14 @@ export class Terminal implements ITerminalCore {
     const hyperlinkId = this.wasmTerm.getRenderView().getLine(y)?.[x]?.hyperlink_id ?? 0;
 
     const previousFrame = this.hoverFrame;
-    const pointer = { clientX: e.clientX, clientY: e.clientY, top, revision: position.revision };
+    const pointer = {
+      clientX: e.clientX,
+      clientY: e.clientY,
+      top,
+      revision: position.revision,
+      cellWidth: this.renderer.charWidth,
+      cellHeight: this.renderer.charHeight,
+    };
     if (this.currentHoveredLink || hyperlinkId) this.hoverFrame = pointer;
     // Update renderer for underline rendering
     const previousHyperlinkId = (this.renderer as any).hoveredHyperlinkId || 0;
@@ -1925,14 +1938,16 @@ export class Terminal implements ITerminalCore {
         if (generation !== this.hoverGeneration || !this.linkFrameIsCurrent(position)) return;
         // Don't rescan ordinary text on every subsequent write.
         this.hoverFrame = link || hyperlinkId ? pointer : undefined;
-        // Update hover state for cursor changes and click handling
-        if (link === this.currentHoveredLink) {
-          // A cached link can move within the viewport without changing identity.
-          if (!link || (top === previousFrame?.top && position.revision === previousFrame.revision))
-            return;
-        } else {
+        const previous = this.currentHoveredLink;
+        if (
+          link === previous &&
+          (!link || (top === previousFrame?.top && position.revision === previousFrame.revision))
+        )
+          return;
+        // Providers may construct a fresh object on every scan. Keep the original
+        // enter/leave callback pair for the same link after unrelated output.
+        if (!previous || !link || !this.linkDetector?.sameHover(previous, link)) {
           // A custom hover callback can reset the terminal or move the pointer.
-          const previous = this.currentHoveredLink;
           this.currentHoveredLink = link;
           previous?.hover?.(false);
           if (generation !== this.hoverGeneration || this.isDisposed) return;
