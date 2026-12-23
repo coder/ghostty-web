@@ -255,7 +255,7 @@ export class InputHandler {
   private getTerminalCallback?: () => GhosttyTerminal | undefined;
   private keyupListener: ((e: KeyboardEvent) => void) | null = null;
   // Only encode native releases for presses this handler forwarded to the application.
-  private readonly forwardedNativeKeys = new Set<string>();
+  private readonly forwardedNativeKeys = new Map<string, string>();
   private readonly clearForwardedNativeKeys = (event: FocusEvent): void => {
     const next = event.relatedTarget;
     if (next instanceof Node && this.container.contains(next)) return;
@@ -441,11 +441,15 @@ export class InputHandler {
       // A press the application received is released to it even when a
       // composition started before the key was let go (key rollover into a
       // dead key or IME): its keyup reports isComposing but is not part of it.
-      const forwarded = this.forwardedNativeKeys.delete(event.code || event.key);
-      if (!forwarded || this.isDisposed) return;
+      const id = event.code || event.key;
+      const pressed = this.forwardedNativeKeys.get(id);
+      if (pressed === undefined || this.isDisposed) return;
+      this.forwardedNativeKeys.delete(id);
       const terminal = this.nativeTerminal();
       if (terminal) {
-        this.encodeNativeKey(event, KeyAction.RELEASE, terminal);
+        // An IME can mask the released key's name while retaining its code.
+        const name = event.key === 'Process' || event.key === 'Dead' ? pressed : event.key;
+        this.encodeNativeKey(event, KeyAction.RELEASE, terminal, name);
       }
     };
     this.container.addEventListener('keyup', this.keyupListener);
@@ -774,19 +778,20 @@ export class InputHandler {
   private encodeNativeKey(
     event: KeyboardEvent,
     action: KeyAction,
-    terminal: GhosttyTerminal
+    terminal: GhosttyTerminal,
+    keyName = event.key
   ): void {
     // Do not cancel the browser's dead-key/IME handling. Committed text arrives
     // through composition/beforeinput, not through a fabricated terminal key.
-    if (event.key === 'Dead' || event.key === 'Process') return;
-    const printable = Array.from(event.key).length === 1;
+    if (keyName === 'Dead' || keyName === 'Process') return;
+    const printable = Array.from(keyName).length === 1;
     const modifier = NATIVE_MODIFIER_KEYS[event.code];
     // Soft keyboards send some named keys (e.g. Enter) without a physical code;
     // their key names match the code names of the same keys.
     const mapped =
-      (event.code.startsWith('Numpad') ? NATIVE_KEYPAD_NAVIGATION[event.key] : undefined) ??
+      (event.code.startsWith('Numpad') ? NATIVE_KEYPAD_NAVIGATION[keyName] : undefined) ??
       modifier ??
-      this.mapKeyCode(event.code || event.key);
+      this.mapKeyCode(event.code || keyName);
     if (mapped === null && !printable) return;
     const key = mapped ?? Key.UNIDENTIFIED;
     const altGraph = event.getModifierState?.('AltGraph') === true;
@@ -801,8 +806,8 @@ export class InputHandler {
     }
     if (event.getModifierState?.('CapsLock')) mods |= Mods.CAPSLOCK;
     if (event.getModifierState?.('NumLock')) mods |= Mods.NUMLOCK;
-    const lower = event.key.toLowerCase();
-    const lowerScalar = Array.from(lower).length === 1 ? lower : event.key;
+    const lower = keyName.toLowerCase();
+    const lowerScalar = Array.from(lower).length === 1 ? lower : keyName;
     const digit = /^Digit([0-9])$/.exec(event.code)?.[1];
     // Keep the existing numeric-key fallback: shifted digit symbols differ by
     // layout (e.g. Shift+8 is '(' on German layouts, not the US '*'). A complete
@@ -811,9 +816,9 @@ export class InputHandler {
       ? ''
       : altGraph
         ? lowerScalar
-        : (digit ?? (event.shiftKey ? UNSHIFTED_ASCII[event.key] : undefined) ?? lowerScalar);
+        : (digit ?? (event.shiftKey ? UNSHIFTED_ASCII[keyName] : undefined) ?? lowerScalar);
     const consumedMods =
-      printable && event.shiftKey && unshifted !== event.key ? Mods.SHIFT : Mods.NONE;
+      printable && event.shiftKey && unshifted !== keyName ? Mods.SHIFT : Mods.NONE;
 
     // Always synchronize, including zero/disabled modes after a pop, RIS or
     // screen switch. There is no independent JS copy of the terminal protocol.
@@ -828,7 +833,7 @@ export class InputHandler {
       key,
       mods,
       consumedMods,
-      utf8: printable ? event.key : undefined,
+      utf8: printable ? keyName : undefined,
       unshiftedCodepoint: unshifted.codePointAt(0) ?? 0,
       composing: false,
     });
@@ -840,7 +845,8 @@ export class InputHandler {
     }
     const data = new TextDecoder().decode(encoded);
     if (data && this.isInputEnabled?.() !== false) {
-      if (action !== KeyAction.RELEASE) this.forwardedNativeKeys.add(event.code || event.key);
+      if (action !== KeyAction.RELEASE)
+        this.forwardedNativeKeys.set(event.code || keyName, keyName);
       this.onDataCallback(
         data,
         modifier !== undefined,

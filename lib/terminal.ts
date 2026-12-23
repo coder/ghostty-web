@@ -97,7 +97,7 @@ export class Terminal implements ITerminalCore {
   // Link detection system
   private linkDetector?: LinkDetector;
   private currentHoveredLink?: ILink;
-  private hoveredLinkTop = 0;
+  private hoverFrame?: { clientX: number; clientY: number; top: number; revision: number };
   private mouseMoveThrottleTimeout?: number;
   private pendingMouseMove?: MouseEvent;
   private hoverGeneration = 0;
@@ -770,6 +770,10 @@ export class Terminal implements ITerminalCore {
       this.browserSurface.listen(parent, 'compositionstart', () => this.syncInputPosition());
       // After the input handler has taken the commit.
       this.browserSurface.listen(parent, 'compositionend', this.clearCompositionSink);
+      // Some input methods abandon container composition without compositionend.
+      this.browserSurface.listen(parent, 'focusout', (event) => {
+        if (event.target === parent) this.clearCompositionSink();
+      });
 
       // Create selection manager (pass textarea for context menu positioning)
       this.selectionManager = new SelectionManager(
@@ -1144,12 +1148,8 @@ export class Terminal implements ITerminalCore {
     this.surface!.resetWheel();
     this.selectionManager?.clearSelection();
     if (this.isDisposed) return;
-    this.hoverGeneration++;
-    this.currentHoveredLink?.hover?.(false);
+    this.handleMouseLeave();
     if (this.isDisposed) return;
-    this.currentHoveredLink = undefined;
-    this.renderer?.setHoveredHyperlinkId(0);
-    this.renderer?.setHoveredLinkRange(null);
     this.linkDetector?.invalidateCache();
     this.currentTitle = '';
 
@@ -1555,11 +1555,12 @@ export class Terminal implements ITerminalCore {
       this.handleMouseLeave();
       if (this.isDisposed) return;
     } else if (
-      this.currentHoveredLink &&
-      this.hoveredLinkTop !== this.wasmTerm.getScrollState().offset
+      this.hoverFrame &&
+      (this.hoverFrame.top !== this.wasmTerm.getScrollState().offset ||
+        // Don't repeatedly invoke a custom hover callback that writes to the terminal.
+        (this.currentHoveredLink?.hover &&
+          this.hoverFrame.revision !== this.linkDetector?.revision))
     ) {
-      // Output can move the link away from a stationary pointer. Its old
-      // viewport-relative underline would otherwise decorate unrelated text.
       this.handleMouseLeave();
       if (this.isDisposed) return;
     }
@@ -1590,6 +1591,16 @@ export class Terminal implements ITerminalCore {
       throw error;
     }
     this.redrawAll = false;
+    // Alternate-screen output can replace a link without scrolling. Recheck
+    // after paint without flashing the underline off on unrelated writes.
+    const pointer = this.hoverFrame;
+    if (pointer && pointer.revision !== this.linkDetector?.revision) {
+      queueMicrotask(() => {
+        if (!this.isDisposed && pointer === this.hoverFrame && !this.pendingMouseMove) {
+          this.processMouseMove(pointer);
+        }
+      });
+    }
     if (painted) this.queueRenderEvent(painted);
     this.queueCellSync();
     this.syncInputPosition();
@@ -1854,7 +1865,7 @@ export class Terminal implements ITerminalCore {
   };
 
   /** Link providers address the live buffer. Never hit-test a held presentation. */
-  private linkPosition(e: MouseEvent) {
+  private linkPosition(e: Pick<MouseEvent, 'clientX' | 'clientY'>) {
     if (
       !this.canvas ||
       !this.renderer ||
@@ -1887,12 +1898,18 @@ export class Terminal implements ITerminalCore {
     );
   }
 
-  private processMouseMove(e: MouseEvent): void {
+  private processMouseMove(e: Pick<MouseEvent, 'clientX' | 'clientY'>): void {
     const position = this.linkPosition(e);
-    if (!position || !this.renderer || !this.linkDetector || !this.wasmTerm) return;
+    if (!position || !this.renderer || !this.linkDetector || !this.wasmTerm) {
+      this.handleMouseLeave();
+      return;
+    }
     const { x, y, top } = position;
     const hyperlinkId = this.wasmTerm.getRenderView().getLine(y)?.[x]?.hyperlink_id ?? 0;
 
+    const previousFrame = this.hoverFrame;
+    const pointer = { clientX: e.clientX, clientY: e.clientY, top, revision: position.revision };
+    if (this.currentHoveredLink || hyperlinkId) this.hoverFrame = pointer;
     // Update renderer for underline rendering
     const previousHyperlinkId = (this.renderer as any).hoveredHyperlinkId || 0;
     if (hyperlinkId !== previousHyperlinkId) {
@@ -1906,19 +1923,21 @@ export class Terminal implements ITerminalCore {
       .getLinkAt(x, top + y)
       .then((link) => {
         if (generation !== this.hoverGeneration || !this.linkFrameIsCurrent(position)) return;
+        // Don't rescan ordinary text on every subsequent write.
+        this.hoverFrame = link || hyperlinkId ? pointer : undefined;
         // Update hover state for cursor changes and click handling
         if (link === this.currentHoveredLink) {
           // A cached link can move within the viewport without changing identity.
-          if (!link || top === this.hoveredLinkTop) return;
+          if (!link || (top === previousFrame?.top && position.revision === previousFrame.revision))
+            return;
         } else {
-          // Notify old link we're leaving
-          this.currentHoveredLink?.hover?.(false);
-
-          // Update current link
+          // A custom hover callback can reset the terminal or move the pointer.
+          const previous = this.currentHoveredLink;
           this.currentHoveredLink = link;
-
-          // Notify new link we're entering
+          previous?.hover?.(false);
+          if (generation !== this.hoverGeneration || this.isDisposed) return;
           link?.hover?.(true);
+          if (generation !== this.hoverGeneration || this.isDisposed) return;
 
           // Update cursor style on both container and canvas
           const cursorStyle = link ? 'pointer' : 'text';
@@ -1930,7 +1949,6 @@ export class Terminal implements ITerminalCore {
           }
         }
 
-        this.hoveredLinkTop = top;
         if (this.renderer) {
           if (link) {
             const startViewportY = link.range.start.y - top;
@@ -1963,6 +1981,7 @@ export class Terminal implements ITerminalCore {
    * Handle mouse leave to clear link hover
    */
   private handleMouseLeave = (): void => {
+    this.hoverFrame = undefined;
     this.pendingMouseMove = undefined;
     this.hoverGeneration++;
     // Clear hyperlink underline

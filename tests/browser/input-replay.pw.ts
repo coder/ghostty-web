@@ -83,6 +83,23 @@ const TRACES: Case[] = [
     },
     data: ['a', '\x1b[97;1:3u', 'é'],
   },
+  ...['Process', 'Dead'].map(
+    (release): Case => ({
+      name: `a ${release} keyup releases only a previously forwarded physical key`,
+      setup: '\x1b[>3u',
+      trace: {
+        source: 'synthetic: IME changes the key name but retains the physical code',
+        steps: [
+          key('keydown', 1, 'a', 'KeyA', 65),
+          composition('compositionstart', 2, '', ''),
+          key('keyup', 3, release, 'KeyA', 229, { isComposing: true }),
+          key('keyup', 3, release, 'KeyB', 229, { isComposing: true }),
+          composition('compositionend', 4, '가', '가'),
+        ],
+      },
+      data: ['a', '\x1b[97;1:3u', '가'],
+    })
+  ),
   {
     name: 'a held soft-keyboard Backspace deletes once per repeat',
     trace: {

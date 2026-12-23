@@ -405,6 +405,25 @@ test('output scrolling a link out from under a stationary pointer clears hover',
   expect(renderer.getCanvas().style.cursor).toBe('text');
 });
 
+test('a stationary pointer tracks a link through in-place alternate-screen updates', async () => {
+  const { term, host, frame, renderer } = await open();
+  const canvas = renderer.getCanvas();
+  const settle = async () => {
+    frame();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    frame();
+    return canvas.style.cursor;
+  };
+  term.write('\x1b[?1049h\x1b[Hhttps://example.com');
+  frame();
+  host.dispatchEvent(new MouseEvent('mousemove', { clientX: 1, clientY: 1 }));
+  expect(await settle()).toBe('pointer');
+  term.write('\x1b[2;1Hother output');
+  expect(await settle()).toBe('pointer');
+  term.write('\x1b[H\x1b[2Knot a link');
+  expect(await settle()).toBe('text');
+});
+
 test('DPR media changes re-arm at the new scale without an intersection observer', async () => {
   const { devicePixelRatio, matchMedia, IntersectionObserver } = window;
   cleanup.push(() => Object.assign(window, { devicePixelRatio, matchMedia, IntersectionObserver }));
