@@ -403,7 +403,8 @@ interface Saved {
 
 /**
  * The Canvas 2D subset CanvasRenderer uses: axis-aligned transforms, rect clips,
- * and supersampled arc/Bézier paths (curly and dotted underlines).
+ * supersampled arc/Bézier paths (curly and dotted underlines) and straight
+ * polygon fills (sprite outlines such as diagonals).
  */
 class PixelModel {
   width = 0;
@@ -427,6 +428,8 @@ class PixelModel {
   private pen: number[] | null = null;
   /** Curved subpaths (arcs, Béziers) as device-pixel polylines. */
   private polylines: number[][][] = [];
+  /** Subpaths of moveTo/lineTo points in device pixels; curved ones are not filled as polygons. */
+  private subpaths: { points: number[][]; curved: boolean }[] = [];
 
   /** Assigning canvas.width/height resets the bitmap and the context state. */
   reset(width: number, height: number): void {
@@ -473,6 +476,7 @@ class PixelModel {
     this.segments = [];
     this.pen = null;
     this.polylines = [];
+    this.subpaths = [];
   }
 
   rect(x: number, y: number, w: number, h: number): void {
@@ -481,15 +485,18 @@ class PixelModel {
 
   moveTo(x: number, y: number): void {
     this.pen = [x, y];
+    this.subpaths.push({ points: [this.devicePoint(x, y)], curved: false });
   }
 
   lineTo(x: number, y: number): void {
     if (this.pen) this.segments.push([...this.pen, x, y]);
+    this.subpaths.at(-1)?.points.push(this.devicePoint(x, y));
     this.pen = [x, y];
   }
 
   bezierCurveTo(c1x: number, c1y: number, c2x: number, c2y: number, x: number, y: number): void {
     if (!this.pen) throw new Error('model: curve without a current point');
+    this.markCurved();
     const [x0, y0] = this.pen;
     const line = [this.devicePoint(x0, y0)];
     for (let i = 1; i <= 16; i++) {
@@ -504,6 +511,7 @@ class PixelModel {
   }
 
   arc(cx: number, cy: number, r: number, start: number, end: number): void {
+    this.markCurved();
     const line: number[][] = [];
     for (let i = 0; i <= 32; i++) {
       const a = start + ((end - start) * i) / 32;
@@ -515,11 +523,15 @@ class PixelModel {
 
   closePath(): void {}
 
-  /** Fill rect and closed curved subpaths (4x4 supersampled, nonzero winding). */
+  /** Fill rects, closed straight subpaths and curved subpaths (4x4 supersampled, nonzero winding). */
   fill(): void {
     for (const box of this.path) this.paint(box, this.fillStyle);
-    if (this.polylines.length === 0) return;
-    const lines = this.polylines.map((line) => ({ line, box: boundsOf(line, 0) }));
+    const polygons = this.subpaths
+      .filter((s) => !s.curved && s.points.length >= 3)
+      .map((s) => s.points);
+    const all = [...this.polylines, ...polygons];
+    if (all.length === 0) return;
+    const lines = all.map((line) => ({ line, box: boundsOf(line, 0) }));
     const inside = (x: number, y: number) => {
       let winding = 0;
       for (const { line, box } of lines) {
@@ -535,7 +547,7 @@ class PixelModel {
       }
       return winding !== 0;
     };
-    this.paintSampled(this.polylineBounds(0), inside, this.fillStyle);
+    this.paintSampled(boundsOf(all.flat(), 0), inside, this.fillStyle);
   }
 
   clip(): void {
@@ -682,6 +694,11 @@ class PixelModel {
   private devicePoint(x: number, y: number): number[] {
     const [sx, sy, tx, ty] = this.m;
     return [x * sx + tx, y * sy + ty];
+  }
+
+  private markCurved(): void {
+    const current = this.subpaths.at(-1);
+    if (current) current.curved = true;
   }
 
   private polylineBounds(pad: number): Box {
@@ -1048,23 +1065,60 @@ describe('incremental frames', () => {
     }
   });
 
+  /** Record the rows each later frame repaints. */
+  function spyRepaints(renderer: CanvasRenderer): number[] {
+    const repainted: number[] = [];
+    const internals = renderer as unknown as {
+      renderLine(line: GhosttyCell[], y: number, cols: number): void;
+    };
+    const line = internals.renderLine.bind(renderer);
+    internals.renderLine = (cells, y, cols) => {
+      repainted.push(y);
+      line(cells, y, cols);
+    };
+    return repainted;
+  }
+
   test('a one-row edit repaints only its own band and the band above', () => {
     const { renderer, screen } = setup(1, 8, 10);
     try {
       screen.cursor.visible = false;
       renderer.render(screen, true);
-      const repainted: number[] = [];
-      const internals = renderer as unknown as {
-        renderLine(line: GhosttyCell[], y: number, cols: number): void;
-      };
-      const line = internals.renderLine.bind(renderer);
-      internals.renderLine = (cells, y, cols) => {
-        repainted.push(y);
-        line(cells, y, cols);
-      };
+      const repainted = spyRepaints(renderer);
       screen.put(4, 0, 'X');
       renderer.render(screen, false);
       expect(repainted).toEqual([3, 4]);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('a diagonal repaints the band below only when its own row changes', () => {
+    const { renderer, screen } = setup(1, 8, 10);
+    try {
+      screen.cursor.visible = false;
+      renderer.render(screen, true);
+      const repainted = spyRepaints(renderer);
+      const frame = () => {
+        renderer.render(screen, false);
+        return repainted.splice(0);
+      };
+      // Clipped Powerline half circles do not spill into the next row.
+      screen.put(2, 1, '\ue0b5\ue0b7');
+      expect(frame()).toEqual([1, 2]);
+      // A new diagonal's overhang reaches the band below.
+      screen.put(2, 1, '\u2572');
+      expect(frame()).toEqual([1, 2, 3]);
+      screen.put(3, 1, '\u2571');
+      screen.put(4, 1, '\u2572');
+      expect(frame()).toEqual([2, 3, 4, 5]);
+      // Row 2 repaints for the edited row's upward overflow and row 4 for its
+      // overhang. Neither changed, so their own overhangs are already drawn.
+      screen.put(3, 6, 'X');
+      expect(frame()).toEqual([2, 3, 4]);
+      // An erased diagonal clears its overhang from the band below.
+      screen.put(3, 1, ' ');
+      expect(frame()).toEqual([2, 3, 4]);
     } finally {
       renderer.dispose();
     }
@@ -1113,7 +1167,7 @@ describe('incremental frames', () => {
             const roll = random();
             if (roll < 0.6) {
               const text = Array.from({ length: 1 + Math.floor(random() * 4) }, () =>
-                pick([...'AÉÅgx '])
+                pick([...'AÉÅgx \u2571\u2572'])
               ).join('');
               const style: Style = { fg: pick(COLORS), ...pick(DECORATIONS) };
               if (random() < 0.3) style.bg = pick(COLORS);
