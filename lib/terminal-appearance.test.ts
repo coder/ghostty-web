@@ -403,25 +403,25 @@ describe('runtime font change', () => {
         term.options.fontSize = 20;
 
         const { width, height } = renderer.getMetrics();
+        const cell = renderer.getCellMetrics();
         expect(height).toBeGreaterThan(before.height); // control: the metrics changed
+        expect([width, height]).toEqual([cell.width / dpr, cell.height / dpr]);
         expect({
           backing: [canvas.width, canvas.height],
           css: [canvas.style.width, canvas.style.height],
         }).toEqual({
-          backing: [Math.floor(24 * width * dpr), Math.floor(4 * height * dpr)],
-          css: [`${24 * width}px`, `${4 * height}px`],
+          backing: [24 * cell.width, 4 * cell.height],
+          css: [`${(24 * cell.width) / dpr}px`, `${(4 * cell.height) / dpr}px`],
         });
         // A later resize keeps the device-pixel backing store.
         term.resize(30, 5);
-        expect([canvas.width, canvas.height]).toEqual([
-          Math.floor(30 * width * dpr),
-          Math.floor(5 * height * dpr),
-        ]);
-        // The engine reports the new cell size (XTWINOPS 16 t: cell size in pixels).
+        expect([canvas.width, canvas.height]).toEqual([30 * cell.width, 5 * cell.height]);
+        // The engine reports the new cell size in device pixels, like Ghostty's
+        // physical pixels (XTWINOPS 16 t: cell size in pixels).
         const replies: string[] = [];
         term.onData((data) => replies.push(data));
         term.write('\x1b[16t');
-        expect(replies).toEqual([`\x1b[6;${height};${width}t`]);
+        expect(replies).toEqual([`\x1b[6;${cell.height};${cell.width}t`]);
       }));
   }
 });

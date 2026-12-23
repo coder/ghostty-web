@@ -64,9 +64,18 @@ test('a display scale change resizes the canvas backing store once', async ({ ha
     const after = await term.capture();
     expect(after.raw.dpr, 'dpr-after-display-change').toStrictEqual(1.5);
     expect([after.raw.cols, after.raw.rows]).toStrictEqual([before.raw.cols, before.raw.rows]);
+    // The cell is remeasured at the 22.5 px device font size: hinted advance 14,
+    // font box 21 + 5 plus one row for ASCII ink 6 px below the baseline. It is
+    // not scaled from the 9 x 18 CSS cell (13.5 x 27 device pixels).
+    const deviceCell = (raw: typeof before.raw) => [
+      raw.cellWidth * raw.dpr,
+      raw.cellHeight * raw.dpr,
+    ];
+    expect(deviceCell(before.raw), 'device-cell-before').toStrictEqual([9, 18]);
+    expect(deviceCell(after.raw), 'device-cell-after').toStrictEqual([14, 27]);
     expect([after.raw.width, after.raw.height], 'backing-size-after-display-change').toStrictEqual([
-      Math.floor(before.raw.cols * before.raw.cellWidth * 1.5),
-      Math.floor(before.raw.rows * before.raw.cellHeight * 1.5),
+      before.raw.cols * 14,
+      before.raw.rows * 27,
     ]);
     expect(await term.resizeCount(), 'one-resize-for-display-change').toStrictEqual(1);
     await term.settle();

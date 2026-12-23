@@ -14,7 +14,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import type { Terminal } from './terminal';
-import { createIsolatedTerminal } from './test-helpers';
+import { createIsolatedTerminal, measureFontAs, setWindowDpr } from './test-helpers';
 
 /**
  * Helper to set selection using absolute coordinates
@@ -787,21 +787,32 @@ describe('Selection anchored to content', () => {
 });
 
 describe('Native selection gestures', () => {
-  test('a drag includes only the crossed cell thresholds and can shrink back to nothing', () =>
-    withTerminal({ cols: 20, rows: 4 }, (term, canvas) => {
-      term.write('0123456789');
-      const { width, height } = term.renderer!.getMetrics();
-      const move = (col: number) => mouseAt('mousemove', canvas, col * width, height / 2);
-      mouseAt('mousedown', canvas, 2.5 * width, height / 2);
-      expect(term.getSelection()).toBe('');
-      move(6.5);
-      expect(term.getSelection()).toBe('2345');
-      move(6.9);
-      expect(term.getSelection()).toBe('23456');
-      move(2.5);
-      expect(term.hasSelection()).toBe(false);
-      mouseAt('mouseup', document, 2.5 * width, height / 2);
-    }));
+  for (const dpr of [1, 1.25]) {
+    test(`a drag includes only the crossed cell thresholds and can shrink back to nothing at DPR ${dpr}`, async () => {
+      // At 1.25 the cell is 11 device pixels, 8.8 CSS pixels.
+      const restoreDpr = setWindowDpr(dpr);
+      const restoreFont = measureFontAs(0.6, 0.8, 0.2);
+      try {
+        await withTerminal({ cols: 20, rows: 4 }, (term, canvas) => {
+          term.write('0123456789');
+          const { width, height } = term.renderer!.getMetrics();
+          const move = (col: number) => mouseAt('mousemove', canvas, col * width, height / 2);
+          mouseAt('mousedown', canvas, 2.5 * width, height / 2);
+          expect(term.getSelection()).toBe('');
+          move(6.5);
+          expect(term.getSelection()).toBe('2345');
+          move(6.9);
+          expect(term.getSelection()).toBe('23456');
+          move(2.5);
+          expect(term.hasSelection()).toBe(false);
+          mouseAt('mouseup', document, 2.5 * width, height / 2);
+        });
+      } finally {
+        restoreFont();
+        restoreDpr();
+      }
+    });
+  }
 
   test('double click follows a wrapped path and triple click respects an OSC 133 prompt', () =>
     withTerminal({ cols: 12, rows: 4 }, (term, canvas) => {

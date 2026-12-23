@@ -19,6 +19,7 @@
 import type { Ghostty, GhosttyTerminal } from './ghostty';
 import type { KeyEncoder } from './ghostty';
 import type { IKeyEvent } from './interfaces';
+import { type SurfacePoint, cellAt, toSurface } from './renderer/geometry';
 import { Key, KeyAction, KeyEncoderOption, Mods } from './types';
 import type { NativeMouseEvent } from './vt/types';
 
@@ -231,10 +232,12 @@ export interface MouseTrackingConfig {
   hasSgrMouseMode: () => boolean;
   /** Host-owned controls or disabled stdin temporarily exclude application input. */
   isReportingEnabled?: () => boolean;
-  /** Get cell dimensions for pixel to cell conversion */
+  /** Cell size in device pixels (whole pixels for the native encoder) */
   getCellDimensions: () => { width: number; height: number };
   /** Get canvas/container offset for accurate position calculation */
   getCanvasOffset: () => { left: number; top: number };
+  /** Device pixels per CSS pixel (default 1: cell dimensions in CSS pixels) */
+  getPixelRatio?: () => number;
 }
 
 export class InputHandler {
@@ -944,6 +947,17 @@ export class InputHandler {
   // Mouse Event Handling (for terminal mouse tracking)
   // ==========================================================================
 
+  /** Pointer position on the canvas in the units of getCellDimensions(). */
+  private surfacePoint(event: MouseEvent): SurfacePoint {
+    const config = this.mouseConfig!;
+    return toSurface(
+      event.clientX,
+      event.clientY,
+      config.getCanvasOffset(),
+      config.getPixelRatio?.() ?? 1
+    );
+  }
+
   /**
    * Convert pixel coordinates to terminal cell coordinates
    */
@@ -951,16 +965,12 @@ export class InputHandler {
     if (!this.mouseConfig) return null;
 
     const dims = this.mouseConfig.getCellDimensions();
-    const offset = this.mouseConfig.getCanvasOffset();
-
     if (dims.width <= 0 || dims.height <= 0) return null;
-
-    const x = event.clientX - offset.left;
-    const y = event.clientY - offset.top;
+    const cell = cellAt(this.surfacePoint(event), dims);
 
     // Convert to 1-based cell coordinates (terminal uses 1-based)
-    const col = Math.floor(x / dims.width) + 1;
-    const row = Math.floor(y / dims.height) + 1;
+    const col = cell.col + 1;
+    const row = cell.row + 1;
 
     // Clamp to valid range (at least 1)
     return {
@@ -1074,7 +1084,7 @@ export class InputHandler {
     if (!terminal || !this.mouseConfig) return false;
     const { width, height } = this.mouseConfig.getCellDimensions();
     if (width <= 0 || height <= 0) return false;
-    const offset = this.mouseConfig.getCanvasOffset();
+    const { x, y } = this.surfacePoint(event);
     let mods = Mods.NONE;
     if (event.shiftKey) mods |= Mods.SHIFT;
     if (event.ctrlKey) mods |= Mods.CTRL;
@@ -1085,8 +1095,8 @@ export class InputHandler {
       button,
       mods,
       anyButtonPressed,
-      x: event.clientX - offset.left,
-      y: event.clientY - offset.top,
+      x,
+      y,
       cellWidth: width,
       cellHeight: height,
     });

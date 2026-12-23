@@ -14,24 +14,10 @@
  * - Ghostty's sprite canvas extends a quarter cell above and below the cell.
  *   Here every row is painted inside its own band (see CanvasRenderer.renderLine),
  *   so decorations are clamped into the cell instead of into that padding.
- * - The browser exposes no font underline/strikethrough tables, so
- *   `deriveDecorationMetrics` uses Ghostty's estimates for fonts without them.
  */
 
+import type { DecorationMetrics } from '../font/metrics';
 import { UnderlineStyle } from '../types';
-
-/** Decoration geometry in device pixels, measured from the top of the cell. */
-export interface DecorationMetrics {
-  /** Top of the underline stroke. */
-  underlinePosition: number;
-  underlineThickness: number;
-  /** Top of the strikethrough stroke. */
-  strikethroughPosition: number;
-  strikethroughThickness: number;
-  /** Top of the overline stroke. */
-  overlinePosition: number;
-  overlineThickness: number;
-}
 
 /** One cell column to decorate, in device pixels. */
 export interface DecorationBox {
@@ -39,34 +25,6 @@ export interface DecorationBox {
   top: number;
   width: number;
   height: number;
-}
-
-/**
- * Decoration metrics from the cell baseline (CSS pixels from the cell top),
- * font size and device pixel ratio, using Ghostty's estimates for a face
- * without decoration metrics: ascent 0.8em, cap height 0.75 ascent, ex height
- * 0.75 cap height, thickness 0.15 ex height, underline one thickness below
- * the baseline, strikethrough centered on the ex height, overline at the top.
- */
-export function deriveDecorationMetrics(
-  baseline: number,
-  fontSize: number,
-  dpr: number
-): DecorationMetrics {
-  const em = fontSize * dpr;
-  const exHeight = 0.75 * 0.75 * 0.8 * em;
-  // Ghostty takes the ceiling of the font's own thickness; rounding the
-  // estimate keeps a 1px stroke at common sizes instead of jumping to 2px.
-  const thickness = Math.max(1, Math.round(0.15 * exHeight));
-  const topToBaseline = Math.round(baseline * dpr);
-  return {
-    underlinePosition: topToBaseline + thickness,
-    underlineThickness: thickness,
-    strikethroughPosition: Math.round(topToBaseline - (exHeight + thickness) / 2),
-    strikethroughThickness: thickness,
-    overlinePosition: 0,
-    overlineThickness: thickness,
-  };
 }
 
 /**
