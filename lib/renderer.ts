@@ -28,7 +28,7 @@ import {
   glyphConstraint,
   placeGlyph,
 } from './renderer/glyph-constraint';
-import type { Preedit } from './renderer/preedit';
+import type { Preedit, PreeditRange } from './renderer/preedit';
 import { readState } from './renderer/state';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink, RGB } from './types';
@@ -134,6 +134,15 @@ export interface FontMetrics {
   width: number; // Character cell width in CSS pixels
   height: number; // Character cell height in CSS pixels
   baseline: number; // Distance from top to text baseline
+}
+
+/** Where a frame draws the preedit, and in which colors. */
+interface PreeditPlacement extends PreeditRange {
+  y: number;
+  /** CSS color of the text and underline: the terminal's default foreground. */
+  fg: string;
+  /** CSS color of the covered cells, or null when the row's theme fill shows. */
+  bg: string | null;
 }
 
 /** The cursor drawn by a frame: its first cell, cell count, style and colors. */
@@ -292,9 +301,11 @@ export class CanvasRenderer {
   // IME preedit drawn over the cursor row (see setPreedit)
   private preedit: Preedit | null = null;
   // Placement in the frame being drawn, and the row it was last drawn on
-  private preeditRange: { y: number; start: number; end: number; cellOffset: number } | null = null;
+  private preeditRange: PreeditPlacement | null = null;
   private lastPreeditKey = '';
   private lastPreeditRow = -1;
+  // Cursor cell of the last frame (see getFrameCursorCell)
+  private frameCursorCell: { x: number; y: number } | null = null;
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -619,15 +630,19 @@ export class CanvasRenderer {
       : viewportY === 0
         ? { x: cursor.x, y: cursor.y }
         : null;
-    const preeditRange =
+    // The input method anchors on the cursor this frame shows, which is the
+    // held one during synchronized output.
+    this.frameCursorCell = cursorCell ?? { x: cursor.x, y: -1 };
+    const preeditRange: PreeditPlacement | null =
       this.preedit && cursorCell && cursorCell.y < dims.rows && dims.cols > 0
         ? {
             y: cursorCell.y,
             ...this.preedit.range(Math.min(cursorCell.x, dims.cols - 1), dims.cols - 1),
+            ...this.preeditColors(buffer),
           }
         : null;
     const preeditKey = preeditRange
-      ? `${preeditRange.y}:${preeditRange.start}:${preeditRange.end}:${preeditRange.cellOffset}:${this.preedit!.text}`
+      ? `${preeditRange.y}:${preeditRange.start}:${preeditRange.end}:${preeditRange.cellOffset}:${preeditRange.fg}:${preeditRange.bg}:${this.preedit!.text}`
       : '';
     const preeditRows: number[] = [];
     if (preeditKey !== this.lastPreeditKey) {
@@ -772,8 +787,8 @@ export class CanvasRenderer {
     for (const y of cursorRows) {
       if (y >= 0 && y < dims.rows) repaint[y] = true;
     }
-    // The band above draws the upward overflow of the cells the preedit
-    // covers (pass 3), so it repaints with the preedit row.
+    // The band above draws the upward overflow of the preedit, and of the
+    // cells it covered (pass 3), so it repaints with the preedit row.
     for (const y of preeditRows) {
       if (y >= 0 && y < dims.rows) {
         repaint[y] = true;
@@ -902,10 +917,25 @@ export class CanvasRenderer {
     // PASS 1: Draw all cell backgrounds first
     // This ensures all backgrounds are painted before any text, allowing text
     // to "bleed" across cell boundaries without being covered by adjacent backgrounds
+    const preeditBg = this.preeditRange?.y === y ? this.preeditRange.bg : null;
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
-      if (this.underPreedit(cell, x, y)) continue;
+      if (this.underPreedit(cell, x, y)) {
+        // Upstream draws no cell here, so the terminal's default background
+        // shows (OSC 11 or reverse video included).
+        if (preeditBg) {
+          const left = this.deviceX(x);
+          this.ctx.fillStyle = preeditBg;
+          this.ctx.fillRect(
+            left,
+            top,
+            this.deviceX(x + Math.max(1, cell.width)) - left,
+            bottom - top
+          );
+        }
+        continue;
+      }
       this.renderCellBackground(cell, x, y, top, bottom);
     }
 
@@ -929,7 +959,7 @@ export class CanvasRenderer {
     // PASS 2: Draw all cell text and decorations
     // Now text can safely extend beyond cell boundaries (for complex scripts)
     this.renderLineText(line, y);
-    if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange);
+    if (this.preeditRange?.y === y) this.renderPreedit(this.preeditRange, true);
 
     // PASS 3: Tall glyphs of the row below that reach up into this band.
     // (Downward overflow is not drawn: a top-to-bottom repaint always erased it.)
@@ -941,6 +971,8 @@ export class CanvasRenderer {
         if (!this.mayReachRowAbove(cell, x, y + 1, below)) continue;
         this.renderCellText(cell, x, y + 1, this.cursorTextColor(x, y + 1), below);
       }
+      // Tall preedit text reaches up here like the text it previews.
+      if (this.preeditRange?.y === y + 1) this.renderPreedit(this.preeditRange, false);
     }
 
     if (cursor && cursor.style !== 'block') {
@@ -972,27 +1004,30 @@ export class CanvasRenderer {
   }
 
   /**
-   * Draw the preedit in the theme foreground over the default background,
-   * underlined across every cell it covers (`addPreeditCell`,
-   * src/renderer/generic.zig:2895-2918, 3628-3671 @58deb5f). Units past the
-   * last column are not drawn.
+   * Draw the preedit in the terminal's default foreground, underlined across
+   * every cell it covers (`addPreeditCell`, src/renderer/generic.zig:2895-2918,
+   * 3628-3671 @58deb5f), into the band being painted: its own row's, or
+   * without the underline the band above, which shows its upward overflow.
+   * Units past the last column are not drawn.
    */
-  private renderPreedit(range: { y: number; start: number; cellOffset: number }): void {
+  private renderPreedit(placement: PreeditPlacement, underline: boolean): void {
     const preedit = this.preedit;
     if (!preedit) return;
     const cols = this.currentBuffer?.getDimensions().cols ?? 0;
     const font = `${this.fontSize}px ${this.fontFamily}`;
-    const cellY = this.deviceY(range.y) / this.devicePixelRatio;
+    const cellY = this.deviceY(placement.y) / this.devicePixelRatio;
     this.ctx.font = font;
-    this.ctx.fillStyle = this.theme.foreground;
-    let x = range.start;
-    for (const cell of preedit.cells.slice(range.cellOffset)) {
+    this.ctx.fillStyle = placement.fg;
+    let x = placement.start;
+    for (const cell of preedit.cells.slice(placement.cellOffset)) {
       const width = cell.wide ? 2 : 1;
       if (x + width > cols) break;
       const cellX = this.deviceX(x) / this.devicePixelRatio;
-      this.drawDecorations(width, x, range.y, (ctx, box, metrics) => {
-        drawUnderline(ctx, UnderlineStyle.SINGLE, box, metrics);
-      });
+      if (underline) {
+        this.drawDecorations(width, x, placement.y, (ctx, box, metrics) => {
+          drawUnderline(ctx, UnderlineStyle.SINGLE, box, metrics);
+        });
+      }
       this.ctx.fillText(cell.text, cellX, cellY + this.cell.baseline / this.devicePixelRatio);
       x += width;
     }
@@ -1427,6 +1462,20 @@ export class CanvasRenderer {
   }
 
   /**
+   * The preedit's colors: the terminal's default foreground and background
+   * (upstream `state.colors`, generic.zig:2900-2904 and 1676-1680 @58deb5f),
+   * which follow OSC 10/11 and reverse video, else the theme's.
+   */
+  private preeditColors(buffer: IRenderable): Pick<PreeditPlacement, 'fg' | 'bg'> {
+    const colors = buffer.getColors?.();
+    if (!colors) return { fg: this.theme.foreground, bg: null };
+    return {
+      fg: cssColor(colors.foreground),
+      bg: colors.background ? cssColor(colors.background) : null,
+    };
+  }
+
+  /**
    * Text color under a block cursor for a theme background the terminal could
    * not take. A translucent background is drawn at full opacity. A fully
    * transparent one has no color of its own, so the text is black or white,
@@ -1670,6 +1719,16 @@ export class CanvasRenderer {
    */
   public getCellMetrics(): CellMetrics {
     return { ...this.cell };
+  }
+
+  /**
+   * @internal Viewport cell of the cursor the last frame showed (the held
+   * frame's during synchronized output), where a preedit is placed. While its
+   * row is not shown, `y` is -1 and `x` is the cursor's column. Null before
+   * the first frame.
+   */
+  public getFrameCursorCell(): { x: number; y: number } | null {
+    return this.frameCursorCell && { ...this.frameCursorCell };
   }
 
   /** @internal Device pixels per CSS pixel the cell was measured for. */

@@ -1626,19 +1626,18 @@ export class Terminal implements ITerminalCore {
   /**
    * Keep the input elements on the cursor cell: the browser anchors IME
    * composition and candidate windows to the focused editable element. The
-   * cell is the cursor's place in the visible viewport; while scrolled back
-   * it is below the viewport, so the bottom row stands in for it. Both stay
-   * inside the canvas so they never change the container's layout.
+   * cell is where the painted frame shows the cursor and places the preedit,
+   * so a synchronized-output hold keeps it on the held cursor. While scrolled
+   * back the cursor's row is below the viewport, so the bottom row stands in
+   * for it. Both stay inside the canvas so they never change the container's
+   * layout.
    */
   private syncInputPosition(): void {
     const textarea = this.textarea;
-    if (!textarea || !this.canvas || !this.renderer || !this.wasmTerm) return;
-    const cursor = this.wasmTerm.getRenderView().getCursor();
-    const viewportX = cursor.viewportX ?? -1;
-    const viewportY = cursor.viewportY ?? -1;
-    const inView = viewportX >= 0 && viewportY >= 0;
-    const col = Math.min(Math.max(inView ? viewportX : cursor.x, 0), this.cols - 1);
-    const row = inView ? Math.min(viewportY, this.rows - 1) : this.rows - 1;
+    const anchor = this.renderer?.getFrameCursorCell();
+    if (!textarea || !this.canvas || !this.renderer || !anchor) return;
+    const col = Math.min(Math.max(anchor.x, 0), this.cols - 1);
+    const row = anchor.y >= 0 ? Math.min(anchor.y, this.rows - 1) : this.rows - 1;
     const { charWidth, charHeight } = this.renderer;
     // Canvas and inputs are siblings, so they share a containing block.
     const left = `${this.canvas.offsetLeft + col * charWidth}px`;

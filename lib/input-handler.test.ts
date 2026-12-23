@@ -502,20 +502,66 @@ describe('InputHandler', () => {
       expect(dataReceived).toEqual(['가', '가', '가']);
     });
 
-    test('focus leaving a composition without compositionend clears it and later keys are sent', () => {
+    test('committed composition text is cleared from the input element after the composition', async () => {
+      const inputElement = Object.assign(createMockContainer(), { value: '' });
+      new InputHandler(
+        ghostty,
+        container as any,
+        (data) => dataReceived.push(data),
+        () => {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        inputElement as any
+      );
+      const composition = (type: 'compositionstart' | 'compositionend', data: string) =>
+        container.dispatchEvent({ ...createCompositionEvent(type, data), target: inputElement });
+      const nextTask = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+      composition('compositionstart', '');
+      inputElement.value = '안';
+      composition('compositionend', '안');
+      await nextTask();
+      expect(inputElement.value).toBe('');
+
+      // A composition that starts before the clear keeps its text until it ends.
+      composition('compositionstart', '');
+      inputElement.value = '녕';
+      composition('compositionend', '녕');
+      composition('compositionstart', '');
+      inputElement.value = '녕하';
+      await nextTask();
+      expect(inputElement.value).toBe('녕하');
+      composition('compositionend', '하');
+
+      // Text placed by someone else (the context menu's copy text) is kept.
+      inputElement.value = 'selected';
+      await nextTask();
+      expect(inputElement.value).toBe('selected');
+      expect(dataReceived).toEqual(['안', '녕', '하']);
+    });
+
+    test('focus leaving a composition without compositionend clears it; later keys and a late commit are sent', async () => {
+      const textarea = Object.assign(createMockContainer(), { value: '' });
       const handler = new InputHandler(
         ghostty,
         container as any,
         (data) => dataReceived.push(data),
-        () => {}
+        () => {},
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        textarea as any
       );
       const preedits: (string | null)[] = [];
       handler.setPreeditHandler((text) => preedits.push(text));
-      const textarea = {};
       container.dispatchEvent({
         ...createCompositionEvent('compositionstart', ''),
         target: textarea,
       });
+      textarea.value = '가';
       container.dispatchEvent({
         ...createCompositionEvent('compositionupdate', '가'),
         target: textarea,
@@ -526,8 +572,27 @@ describe('InputHandler', () => {
       container.dispatchEvent({ type: 'focusout', target: textarea });
       expect(preedits).toEqual(['가', null]);
 
+      // The next key is sent at once, and the abandoned text never is.
       simulateKey(container, createKeyEvent('KeyA', 'a'));
       expect(dataReceived).toEqual(['a']);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(textarea.value).toBe('');
+      expect(dataReceived).toEqual(['a']);
+
+      // A commit the browser sends after focusout is still the user's text.
+      container.dispatchEvent({
+        ...createCompositionEvent('compositionstart', ''),
+        target: textarea,
+      });
+      textarea.value = '나';
+      container.dispatchEvent({ type: 'focusout', target: textarea });
+      container.dispatchEvent({
+        ...createCompositionEvent('compositionend', '나'),
+        target: textarea,
+      });
+      expect(dataReceived).toEqual(['a', '나']);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(textarea.value).toBe('');
     });
   });
 
