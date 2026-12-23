@@ -16,10 +16,10 @@ export interface ITerminalOptions {
   rows?: number; // Default: 24
   /**
    * Blink the cursor while the terminal is focused (530 ms shown, 530 ms
-   * hidden). Output shows the cursor at once and restarts the period, at most
-   * once per 500 ms of output, so the cursor stays shown while a program
-   * writes. Unfocused, the cursor does not blink. A program's DECSCUSR
-   * overrides this. Default: false.
+   * hidden). Output restarts the visible phase at most once per 500 ms, so
+   * the cursor can still blink briefly between writes. The unfocused cursor
+   * never blinks. A program's DECSCUSR overrides the configured blink setting.
+   * Default: false.
    */
   cursorBlink?: boolean;
   /**
