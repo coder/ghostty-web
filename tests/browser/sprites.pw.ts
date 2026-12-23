@@ -34,6 +34,7 @@ const isPathGlyphOk = (d: GlyphDiff) => d.flipped === 0 && d.coverage <= Math.ma
 /** Reference blocks and the codepoints ported from each (U+25A0 onwards is not ported). */
 const BLOCKS = [
   { start: 0x2500, ported: [0x2500, 0x259f] },
+  { start: 0x2800, ported: [0x2800, 0x28ff] },
   { start: 0xe000, ported: [0xe000, 0xe0ff] },
 ] as const;
 
