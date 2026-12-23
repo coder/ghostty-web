@@ -67,9 +67,8 @@ export class Termio {
   }
 
   /**
-   * Termio.zig processOutputLocked (vt-1.1.0 @ 58deb5fb, 719-735): keep the
-   * cursor in its visible blink phase while output arrives, throttled under
-   * heavy output.
+   * Like Termio.zig processOutputLocked (vt-1.1.0 @ 58deb5fb, 719-735),
+   * throttle blink resets under heavy output rather than suppressing blinks.
    */
   private cursorReset(): void {
     if (!this.host.resetCursorBlink) return;

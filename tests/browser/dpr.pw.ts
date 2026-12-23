@@ -6,6 +6,9 @@
 import { type Harness, THEME, expect, expectProbe, test } from './support/fixture';
 import { type Grid, type Image, hexAt } from './support/pixels';
 
+// Include the actual scrollbar track in clientHeight measurements.
+test.use({ launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] } });
+
 async function idleResizes(harness: Harness): Promise<number> {
   const term = await harness.create({ cols: 81, rows: 5 });
   await term.writeAndSettle('idle frames must not resize the canvas');
@@ -82,6 +85,71 @@ test('a display scale change resizes the canvas backing store once', async ({ ha
     expect(await term.resizeCount(), 'no-extra-idle-resize').toStrictEqual(1);
   } finally {
     await cdp.detach();
+  }
+});
+
+test('fractional border-box padding does not shrink an auto-height terminal', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 80, rows: 24 });
+  const rows = await harness.page.evaluate((id) => {
+    const host = document.querySelector<HTMLElement>('.host')!;
+    host.style.cssText = 'width: 800px; box-sizing: border-box; padding: 5.3px';
+    return Array.from({ length: 3 }, () => {
+      window.__ghosttyHarness.fit(id);
+      return window.__ghosttyHarness.viewport(id).rows;
+    });
+  }, term.id);
+  expect(rows).toEqual([24, 24, 24]);
+});
+
+test('a horizontal scrollbar reduces the usable content-box height', async ({ harness }) => {
+  const term = await harness.create({ cols: 80, rows: 24 });
+  const result = await harness.page.evaluate((id) => {
+    const api = window.__ghosttyHarness;
+    const host = document.querySelector<HTMLElement>('.host')!;
+    const height = host.clientHeight;
+    host.style.cssText = `width: 400px; height: ${height}px; box-sizing: content-box; overflow-x: scroll`;
+    const usable = host.clientHeight;
+    api.fit(id);
+    return { height, usable, rows: api.viewport(id).rows };
+  }, term.id);
+  expect(result.usable).toBeLessThan(result.height);
+  expect(result.rows).toBe(Math.floor((24 * result.usable) / result.height));
+});
+
+test.describe('fractional layout height', () => {
+  test.use({ deviceScaleFactor: 1.25 });
+
+  for (const sizing of ['content-box', 'border-box']) {
+    test(`repeated fits preserve auto height and respect shrinkage with ${sizing}`, async ({
+      harness,
+    }) => {
+      const term = await harness.create({
+        cols: 80,
+        rows: 24,
+        fontFamily: 'monospace',
+        fontSize: 13,
+      });
+      const result = await harness.page.evaluate(
+        ({ id, sizing }) => {
+          const api = window.__ghosttyHarness;
+          const host = document.querySelector<HTMLElement>('.host')!;
+          host.style.cssText = `width: 800px; height: auto; box-sizing: ${sizing}; border: 1px solid; padding: 2px`;
+          const height = host.getBoundingClientRect().height;
+          const roundedDown = host.clientHeight < height - 2;
+          const fit = () => {
+            api.fit(id);
+            return api.viewport(id).rows;
+          };
+          const auto = [fit(), fit(), fit()];
+          host.style.height = `${Number.parseFloat(getComputedStyle(host).height) - 0.25}px`;
+          return { roundedDown, auto, shorter: fit() };
+        },
+        { id: term.id, sizing }
+      );
+      expect(result).toEqual({ roundedDown: true, auto: [24, 24, 24], shorter: 23 });
+    });
   }
 });
 

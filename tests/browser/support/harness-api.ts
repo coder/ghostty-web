@@ -212,6 +212,7 @@ export interface HarnessApi {
   spyWindowOpen(): void;
   openedUrls(): string[];
   selection(id: number): string;
+  fit(id: number): void;
   resize(id: number, cols: number, rows: number): void;
   /** Public `Terminal.reset()`. */
   reset(id: number): void;

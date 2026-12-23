@@ -390,6 +390,84 @@ test('hovering and leaving a URL repaint a previously idle canvas', async () => 
   expect(renderer.getCanvas().style.cursor).toBe('text');
 });
 
+test('output scrolling a link out from under a stationary pointer clears hover', async () => {
+  const { term, host, frame, renderer } = await open();
+  term.write('a\r\nb\r\nhttps://example.com');
+  frame();
+  host.dispatchEvent(
+    new MouseEvent('mousemove', { clientX: 1, clientY: 2 * renderer.charHeight + 1 })
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  frame();
+  expect(renderer.getCanvas().style.cursor).toBe('pointer');
+  term.write('\r\nzzz');
+  frame();
+  expect(renderer.getCanvas().style.cursor).toBe('text');
+});
+
+test('a stationary pointer tracks a link through in-place alternate-screen updates', async () => {
+  const { term, host, frame, renderer } = await open();
+  const canvas = renderer.getCanvas();
+  let underlined = false;
+  const setRange = renderer.setHoveredLinkRange.bind(renderer);
+  renderer.setHoveredLinkRange = (range) => {
+    underlined = range !== null;
+    setRange(range);
+  };
+  const settle = async () => {
+    frame();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    frame();
+    return canvas.style.cursor;
+  };
+  term.write('\x1b[?1049h\x1b[Hhttps://example.com');
+  frame();
+  host.dispatchEvent(new MouseEvent('mousemove', { clientX: 1, clientY: 1 }));
+  expect(await settle()).toBe('pointer');
+  term.write('\x1b[2;1Hother output');
+  expect(await settle()).toBe('pointer');
+  expect(underlined).toBe(true);
+  term.write('\x1b[H\x1b[2Knot a link');
+  expect(await settle()).toBe('text');
+  expect(underlined).toBe(false);
+});
+
+test('a custom hover survives unrelated output and leaves when the cell moves', async () => {
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, host, frame, renderer } = await open({ fontSize: 15 });
+  const events: boolean[] = [];
+  term.registerLinkProvider({
+    provideLinks(y, done) {
+      done([
+        {
+          text: 'x',
+          range: { start: { x: 1, y }, end: { x: 1, y } },
+          activate: () => {},
+          hover: (active) => events.push(active),
+        },
+      ]);
+    },
+  });
+  const settle = async () => {
+    frame();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    frame();
+  };
+  term.write(' x');
+  frame();
+  host.dispatchEvent(new MouseEvent('mousemove', { clientX: renderer.charWidth + 1, clientY: 1 }));
+  await settle();
+  expect(events).toEqual([true]);
+  term.write('\x1b[2;1Hother output');
+  await settle();
+  expect(events).toEqual([true]);
+  expect(renderer.getCanvas().style.cursor).toBe('pointer');
+  term.options.fontSize = 30;
+  await settle();
+  expect(events).toEqual([true, false]);
+  expect(renderer.getCanvas().style.cursor).toBe('text');
+});
+
 test('DPR media changes re-arm at the new scale without an intersection observer', async () => {
   const { devicePixelRatio, matchMedia, IntersectionObserver } = window;
   cleanup.push(() => Object.assign(window, { devicePixelRatio, matchMedia, IntersectionObserver }));
@@ -576,6 +654,67 @@ test('a DPR change during a hold ends it and paints the live screen without wait
   expect(frames.size).toBe(1);
   frame();
   expect(presentingHeldFrame()).toBe(false);
+});
+
+test('a DPR change with the same device cell notifies layout without releasing a hold', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, frame, renderer } = await open();
+  const before = renderer.getCanvas().width;
+  let changes = 0;
+  term.onFontMetricsChange(() => changes++);
+  term.write('\x1b[?2026hheld');
+  cleanup.push(setWindowDpr(1.01));
+  window.dispatchEvent(new Event('resize'));
+  frame();
+  await Promise.resolve();
+  expect(renderer.getCanvas().width).toBe(before);
+  expect(term.wasmTerm!.isPresentationHeld()).toBe(true);
+  expect(changes).toBe(1);
+});
+
+test('a throwing resize-report listener does not suppress a font-load repaint or refit', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, frame, draws } = await open();
+  term.write('\x1b[?2048h');
+  frame();
+  draws.length = 0;
+  let changes = 0;
+  term.onFontMetricsChange(() => changes++);
+  term.onData(() => {
+    throw new Error('report failed');
+  });
+  cleanup.push(measureFontAs(0.8, 0.9, 0.3));
+  expect(() => term.remeasureFont()).toThrow('report failed');
+  expect({ changes, full: draws.map((draw) => draw.full) }).toEqual({ changes: 1, full: [true] });
+});
+
+test('a throwing resize-report listener does not suppress DPR notifications', async () => {
+  cleanup.push(setWindowDpr(1));
+  const { term, frame } = await open();
+  term.write('\x1b[?2048h');
+  let changes = 0;
+  term.onFontMetricsChange(() => changes++);
+  term.onData(() => {
+    throw new Error('report failed');
+  });
+  cleanup.push(setWindowDpr(2));
+  window.dispatchEvent(new Event('resize'));
+  const pending: VoidFunction[] = [];
+  const enqueue = globalThis.queueMicrotask;
+  try {
+    globalThis.queueMicrotask = (callback) => {
+      pending.push(callback);
+    };
+    frame();
+  } finally {
+    globalThis.queueMicrotask = enqueue;
+  }
+  expect(() => {
+    for (const callback of pending) callback();
+  }).toThrow('report failed');
+  expect(changes).toBe(1);
 });
 
 test('a DPR change that keeps the CSS cell still reports its new device-pixel cell', async () => {

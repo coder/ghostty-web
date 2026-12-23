@@ -9,6 +9,7 @@
  * Every wait is tied to animation frames or promises; there are no timers.
  */
 
+import { FitAddon } from '../../lib/addons/fit';
 import { drawSprite, renderSprite } from '../../lib/font/sprite/face';
 import { Ghostty } from '../../lib/ghostty';
 import type { ITheme } from '../../lib/interfaces';
@@ -35,6 +36,7 @@ interface Entry {
   mount: HTMLElement;
   events: TerminalEvents;
   resizes: number;
+  fitAddon?: FitAddon;
 }
 
 const entries = new Map<number, Entry>();
@@ -312,6 +314,15 @@ const api: HarnessApi = {
 
   selection(id) {
     return get(id).term.getSelection();
+  },
+
+  fit(id) {
+    const entry = get(id);
+    if (!entry.fitAddon) {
+      entry.fitAddon = new FitAddon();
+      entry.term.loadAddon(entry.fitAddon);
+    }
+    entry.fitAddon.fit();
   },
 
   resize(id, cols, rows) {

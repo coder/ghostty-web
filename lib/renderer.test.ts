@@ -239,6 +239,27 @@ describe('canvas sizing', () => {
     }
   }
 
+  test.each([
+    [Math.fround(4 / 3), 1],
+    [Math.fround(4 / 3 + 0.001), 2],
+  ])('15px strokes at DPR %p ignore only float32 zoom noise', (devicePixelRatio, expected) => {
+    const renderer = new CanvasRenderer(document.createElement('canvas'), {
+      fontSize: 15,
+      devicePixelRatio,
+    });
+    try {
+      const m = renderer.getCellMetrics();
+      expect([
+        m.underlineThickness,
+        m.strikethroughThickness,
+        m.overlineThickness,
+        m.boxThickness,
+      ]).toEqual(Array(4).fill(expected));
+    } finally {
+      renderer.dispose();
+    }
+  });
+
   test('an explicit devicePixelRatio option is kept when the window DPR changes', () => {
     withWindowDpr((set) => {
       set(1);
@@ -1103,8 +1124,10 @@ describe('incremental frames', () => {
         renderer.render(screen, false);
         return repainted.splice(0);
       };
-      // Clipped Powerline half circles do not spill into the next row.
-      screen.put(2, 1, '\ue0b5\ue0b7');
+      // Clipped half circles and outline triangles do not spill into the next row.
+      screen.put(2, 1, '\ue0b5\ue0b7\u25f8\u25f9\u25fa\u25ff');
+      expect(frame()).toEqual([1, 2]);
+      screen.put(2, 8, 'X');
       expect(frame()).toEqual([1, 2]);
       // A new diagonal's overhang reaches the band below.
       screen.put(2, 1, '\u2572');
@@ -1992,6 +2015,20 @@ describe('symbol and icon constraints', () => {
     }
   });
 
+  test('a symbol cannot expand into the first preedit cell until composition ends', () => {
+    const { renderer, drawn } = constrainedRenderer({ [ARROW]: WIDE_ARROW });
+    try {
+      const row = [cell(ARROW), BLANK, BLANK];
+      renderer.setPreedit(Preedit.fromClusters('a', [{ text: 'a', width: 1 }]));
+      render(renderer, [row], { getCursor: () => ({ x: 1, y: 0, visible: true }) });
+      renderer.setPreedit(null);
+      render(renderer, [row]);
+      expect(drawn.map((box) => box.x1)).toEqual([10, 18]);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
   test('a preedit places emoji like the committed cells, a narrow one growing into a blank', () => {
     // A wide emoji, then a one-cell VS16 heart (mode 2027 off) before blanks.
     const heart = '\u2764\uFE0F';
@@ -2109,36 +2146,6 @@ describe('sprites', () => {
           }
         }
         expect({ dpr, wrong: wrong.slice(0, 8) }).toEqual({ dpr, wrong: [] });
-      } finally {
-        renderer.dispose();
-      }
-    }
-  });
-
-  test('only sprites whose clipped ink reaches the row below repaint it', () => {
-    // Outline triangles stroke past the cell but are clipped to it; a
-    // diagonal's overshoot really reaches the next row.
-    for (const [glyphs, want] of [
-      ['\u25f8\u25f9\u25fa\u25ff', [3, 4]],
-      ['\u2572', [3, 4, 5]],
-    ] as const) {
-      const { renderer, screen } = setup(1, 8, 10);
-      try {
-        screen.cursor.visible = false;
-        screen.put(4, 0, glyphs);
-        renderer.render(screen, true);
-        const repainted: number[] = [];
-        const internals = renderer as unknown as {
-          renderLine(line: GhosttyCell[], y: number, cols: number): void;
-        };
-        const line = internals.renderLine.bind(renderer);
-        internals.renderLine = (cells, y, cols) => {
-          repainted.push(y);
-          line(cells, y, cols);
-        };
-        screen.put(4, 6, 'X');
-        renderer.render(screen, false);
-        expect({ glyphs, repainted }).toEqual({ glyphs, repainted: [...want] });
       } finally {
         renderer.dispose();
       }

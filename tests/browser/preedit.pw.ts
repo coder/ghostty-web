@@ -335,9 +335,16 @@ test('a click on the host padding keeps the caret in the composition sink, focus
       const { host: size, canvas, textNodes } = await layout(page);
       return { size, canvas, textNodes };
     };
+    // Leave the caret visible but the lower row offscreen. Programmatic
+    // focus must not scroll the terminal into view when handling the press.
+    await host.evaluate((node) => {
+      const host = node as HTMLElement;
+      host.style.marginTop = `${innerHeight - host.getBoundingClientRect().top - 36}px`;
+    });
     const before = await frame();
     const box = (await host.boundingBox())!;
     await page.mouse.click(box.x + 4, box.y + 4);
+    expect(await frame(), `${state}-padding-scroll`).toEqual(before);
     expect(
       await host.evaluate((node) => {
         const selection = getSelection()!;
@@ -359,8 +366,29 @@ test('a click on the host padding keeps the caret in the composition sink, focus
     await harness.frame();
     expect((await term.events()).data, `${state}-commit`).toEqual(['가']);
     expect(await layout(page), `${state}-committed-layout`).toEqual(composing);
+    await page.mouse.click(before.canvas.left + 4, before.canvas.top + 4);
+    await expect(host.locator('textarea')).toBeFocused();
+    expect(await frame(), `${state}-canvas-scroll`).toEqual(before);
     await term.dispose();
   }
+});
+
+test('leaving the container without compositionend clears abandoned IME text', async ({
+  harness,
+}) => {
+  const term = await harness.create({ cols: 8, rows: 2 });
+  await focus(term, 'container');
+  await term.clearEvents();
+  const host = harness.page.locator('.host');
+  await host.evaluate((node) => {
+    node.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    node.querySelector('span[aria-hidden="true"]')!.textContent = '가';
+    node.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: '가' }));
+    document.querySelector<HTMLElement>('#outside')!.focus();
+  });
+  await harness.frame();
+  expect(await host.locator('span[aria-hidden="true"]').textContent()).toBe('');
+  expect((await term.events()).data).toEqual([]);
 });
 
 test('repeated identical commits are each sent', async ({ harness }) => {
