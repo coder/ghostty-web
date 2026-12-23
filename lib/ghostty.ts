@@ -490,6 +490,7 @@ export class GhosttyTerminal {
         getScrollbackLength: live(() => view.getScrollbackLength()),
         getLine: live((y: number) => view.getLine(y)),
         getCursor: live(() => view.getCursor()),
+        getColors: live(() => view.getColors()),
         getGraphemeString: live((row: number, col: number) => view.getGraphemeString(row, col)),
         getHyperlinkUri: live((row: number, col: number) => view.getHyperlinkUri(row, col)),
         isRowDirty: live((y: number) => view.isRowDirty(y)),

@@ -194,6 +194,11 @@ export interface HarnessApi {
   settle(id: number): Promise<number>;
   /** Stop the live render loop; frames are then produced only by `render`. */
   park(id: number): void;
+  /**
+   * Give the terminal DOM focus (Terminal.focus). Only one terminal on the page
+   * draws the focused cursor; the others draw a hollow block.
+   */
+  focus(id: number): void;
   render(id: number, force: boolean, viewportY?: number): void;
   capture(id: number): Capture;
   events(id: number): TerminalEvents;

@@ -94,10 +94,11 @@ for (const scene of SCENES) {
       );
     }
     if (scene.id === 'bar-cursor') {
-      const x = 7 * grid.cellW;
+      // Upstream's 1px bar is centered on the cell's left edge, rounded left.
+      const x = Math.round(7 * grid.cellW) - 1;
       const y = 4 * grid.cellH;
       expect(
-        uniformColor(image, { x0: x, x1: x + 2, y0: y, y1: y + grid.cellH }),
+        uniformColor(image, { x0: x, x1: x + 1, y0: y, y1: y + grid.cellH }),
         'bar-cursor'
       ).toStrictEqual(theme.cursor);
     }

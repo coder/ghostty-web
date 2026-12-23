@@ -14,6 +14,8 @@ test('a hold shows the frame completed before it, also across back-to-back holds
   await term.writeAndSettle(frame('old'));
   await oracle.writeAndSettle(frame('ready'));
   const ready = await oracle.capture();
+  // Captured focused, like the oracle (only the focused terminal draws a solid cursor).
+  await term.focus();
   await term.writeAndSettle(frame('ready') + '\x1b[?2026h' + frame('partial'));
   const held = await term.capture();
   await expectSameCells('prefix-is-the-held-frame', held.image, ready.image, held.grid);
@@ -27,7 +29,9 @@ test('a hold shows the frame completed before it, also across back-to-back holds
   // The completed frame between a release and the next hold must not be lost,
   // even when no browser paint occurs between those sequences.
   await oracle.writeAndSettle(frame('next'));
+  await oracle.focus();
   const next = await oracle.capture();
+  await term.focus();
   await term.writeAndSettle('\x1b[?2026l' + frame('next') + '\x1b[?2026h' + frame('unfinished'));
   const restarted = await term.capture();
   await expectSameCells('intermediate-complete-frame', restarted.image, next.image, restarted.grid);
@@ -39,6 +43,7 @@ test('a hold that times out paints the live frame', async ({ harness }) => {
   const frame = (text: string) => `\x1b[2J\x1b[H${text}\x1b[3;12H`;
   await oracle.writeAndSettle(frame('complete'));
   const complete = await oracle.capture();
+  await term.focus();
   await term.writeAndSettle(frame('ready') + '\x1b[?2026h' + frame('complete'));
   expect(await term.mode(2026), 'hold-started').toStrictEqual(true);
   await harness.page.waitForFunction((id) => !window.__ghosttyHarness.mode(id, 2026), term.id, {

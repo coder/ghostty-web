@@ -231,7 +231,8 @@ export function cursorShape(
   const h = (maxY - minY + 1) / (rect.y1 - rect.y0);
   if (w >= 0.85 && h >= 0.85) return 'block';
   if (w <= 0.5 && h >= 0.85 && minX - rect.x0 <= 1) return 'bar';
-  if (h <= 0.5 && w >= 0.85 && rect.y1 - 1 - maxY <= 1) return 'underline';
+  // Upstream draws the underline cursor at the font's underline position.
+  if (h <= 0.5 && w >= 0.85 && minY - rect.y0 >= (rect.y1 - rect.y0) / 2) return 'underline';
   return 'other';
 }
 

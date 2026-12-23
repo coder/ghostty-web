@@ -4,7 +4,7 @@
  * commands, and the renderer views. The public facades in lib/ghostty.ts
  * re-export the ones that appear in their method signatures.
  */
-import type { GhosttyCell, Mods, RenderStateCursor } from '../types';
+import type { GhosttyCell, Mods, RGB, RenderStateCursor } from '../types';
 import type { TerminalReport } from './reports';
 
 /**
@@ -130,6 +130,8 @@ export interface NativeRenderView {
    * `viewportX/Y` are -1 and `x/y` keep the active-area position (never drawn).
    */
   getCursor(): RenderStateCursor;
+  /** Default and cursor colors the rows below resolve against. */
+  getColors(): RenderViewColors;
   /** Full grapheme cluster of a visible cell (' ' when empty). */
   getGraphemeString(row: number, col: number): string;
   /** Hyperlink URI of a visible cell, or null. */
@@ -144,6 +146,17 @@ export interface NativeRenderView {
 export type RawExports = WebAssembly.Exports & { memory: WebAssembly.Memory };
 
 /**
+ * RenderState colors of a render view or held frame. `background` is null
+ * while the native default background is unset (the canvas theme shows);
+ * `cursor` is null when neither the configuration nor OSC 12 set one.
+ */
+export interface RenderViewColors {
+  readonly foreground: RGB;
+  readonly background: RGB | null;
+  readonly cursor: RGB | null;
+}
+
+/**
  * A frame captured at the start of a render hold. It has the renderer's read
  * shape (`IRenderable` in lib/renderer.ts) but is fixed: cells, grapheme
  * clusters, colors and cursor are those of the moment the hold began. Live getters, the public buffer and replies are unaffected by it.
@@ -156,6 +169,8 @@ export interface HeldFrameView {
   /** Copies of one captured row, or null if out of range. */
   getLine(y: number): GhosttyCell[] | null;
   getCursor(): RenderStateCursor;
+  /** The colors at capture. */
+  getColors(): RenderViewColors;
   /** The captured grapheme cluster at (row, col) (' ' when empty). */
   getGraphemeString(row: number, col: number): string;
   isRowDirty(y: number): boolean;

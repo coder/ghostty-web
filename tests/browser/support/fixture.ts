@@ -81,6 +81,12 @@ export class BrowserTerminal {
     return this.page.evaluate((id) => window.__ghosttyHarness.park(id), this.id);
   }
 
+  /** Focus this terminal (the others then draw a hollow cursor) and settle. */
+  async focus(): Promise<void> {
+    await this.page.evaluate((id) => window.__ghosttyHarness.focus(id), this.id);
+    await this.settle();
+  }
+
   render(force: boolean, viewportY?: number): Promise<void> {
     return this.page.evaluate(
       ([id, f, v]) => window.__ghosttyHarness.render(id, f, v ?? undefined),

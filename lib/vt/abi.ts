@@ -717,6 +717,7 @@ function resolveLayout(r: Resolver) {
         viewport_has_value: 1,
         viewport_x: 2,
         viewport_y: 2,
+        wide_tail: 1,
         visible: 1,
         blinking: 1,
         visual_style: 4,

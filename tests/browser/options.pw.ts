@@ -280,6 +280,8 @@ async function expectRuntimeMatchesFresh(
   for (const [step, change] of changes.entries()) {
     await live.setOptions(change);
     await live.settle();
+    // Only the focused terminal draws a solid cursor (the fresh one takes focus).
+    await live.focus();
     const actual = await live.capture();
     const fresh = await harness.create({ ...base, ...change });
     await writeGlyphScene(fresh);
@@ -444,7 +446,9 @@ test('a hold that starts after a runtime theme change shows the new theme withou
   const contents = '\u2588 \x1b[31m\u2588\x1b[0m\x1b[3;12H';
   await term.writeAndSettle(contents);
   await oracle.writeAndSettle(contents);
+  await oracle.focus();
   const expected = await oracle.capture();
+  await term.focus();
   await term.writeAndSettle('\x1b[?2026h');
   await term.setOptions({ theme: THEME_B });
   await term.writeAndSettle('\x1b[?2026l\x1b[?2026h');

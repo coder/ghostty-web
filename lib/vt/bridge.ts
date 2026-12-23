@@ -55,6 +55,7 @@ import type {
   NativeScrollCommand,
   NativeScrollState,
   NativeSelectionEvent,
+  RenderViewColors,
   ScreenPoint,
   ScreenSelection,
 } from './types';
@@ -162,6 +163,8 @@ interface HeldFrame {
   dirty: DirtyState;
   readonly rowDirty: Uint8Array;
   readonly cursor: RenderStateCursor;
+  /** Default and cursor colors at capture. */
+  readonly colors: RenderViewColors;
   /** Own copies of rows the live pool changed since; other rows are still shared. */
   readonly ownRows: GhosttyCell[][];
   /** Grapheme clusters of the own rows, keyed like `NativeTerminal.clusters`. */
@@ -1009,6 +1012,15 @@ export class NativeTerminal {
     };
   }
 
+  /** The pool's colors in the renderer's shape (unset background stays null). */
+  private viewColors(): RenderViewColors {
+    return {
+      foreground: rgbOf(this.foreground),
+      background: this.background === null ? null : rgbOf(this.background),
+      cursor: this.cursorColor === null ? null : rgbOf(this.cursorColor),
+    };
+  }
+
   isRowDirty(y: number): boolean {
     this.ensureFresh();
     if (this.dirty === DirtyState.FULL || !this.canvasCurrent) return true;
@@ -1078,6 +1090,10 @@ export class NativeTerminal {
       getCursor: () => {
         this.ensureFresh();
         return { ...this.viewCursor };
+      },
+      getColors: () => {
+        this.ensureFresh();
+        return this.viewColors();
       },
       getGraphemeString: (row, col) => {
         if (!this.validActive(row, col)) return ' ';
@@ -2151,7 +2167,9 @@ export class NativeTerminal {
           cleanSeq: this.cleanSeq,
           dirty: this.dirty,
           rowDirty: this.rowDirty.slice(),
-          cursor: { ...this.activeCursor },
+          // The pool is the active area, so the render state's wide tail applies.
+          cursor: { ...this.activeCursor, wideTail: this.viewCursor.wideTail },
+          colors: this.viewColors(),
           ownRows: [],
           clusters: new Map(),
           view: undefined as unknown as HeldFrameView,
@@ -2189,6 +2207,7 @@ export class NativeTerminal {
       dirty: DirtyState.FULL,
       rowDirty: new Uint8Array(this.rows).fill(1),
       cursor: { ...this.activeCursor },
+      colors: this.viewColors(),
       ownRows,
       clusters,
       view: undefined as unknown as HeldFrameView,
@@ -2227,6 +2246,7 @@ export class NativeTerminal {
         return line;
       },
       getCursor: () => ({ ...frame.cursor }),
+      getColors: () => frame.colors,
       getGraphemeString: (row, col) => {
         if (!Number.isInteger(row) || row < 0 || row >= frame.rows) return ' ';
         if (!Number.isInteger(col) || col < 0 || col >= frame.cols) return ' ';
@@ -2596,6 +2616,7 @@ export class NativeTerminal {
     const viewportX = inViewport ? view.getUint16(s.cursor + K.viewport_x, true) : -1;
     const viewportY = inViewport ? view.getUint16(s.cursor + K.viewport_y, true) : -1;
     const shown = view.getUint8(s.cursor + K.visible) !== 0;
+    const wideTail = inViewport && view.getUint8(s.cursor + K.wide_tail) !== 0;
     const blinking = view.getUint8(s.cursor + K.blinking) !== 0;
     const visualStyle = view.getInt32(s.cursor + K.visual_style, true);
     const style =
@@ -2618,6 +2639,7 @@ export class NativeTerminal {
     viewCursor.visible = shown && inViewport;
     viewCursor.blinking = blinking;
     viewCursor.style = style;
+    viewCursor.wideTail = wideTail;
     const activeCursor = this.activeCursor;
     activeCursor.x = x;
     activeCursor.y = y;
