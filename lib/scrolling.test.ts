@@ -31,7 +31,7 @@ describe('Terminal Scrolling', () => {
     }
   });
 
-  test('changing the scrollback budget prunes the native viewport before notifying observers', () => {
+  test('changing the scrollback budget prunes the native viewport without moving its top row', () => {
     terminal.write(Array.from({ length: 2000 }, (_, i) => `${i}\r\n`).join(''));
     terminal.scrollToTop();
     const view = terminal.wasmTerm!.getRenderView();
@@ -42,12 +42,14 @@ describe('Terminal Scrolling', () => {
         .join('')
         .trim();
     expect(firstRow()).toBe('0');
-    const scrolls: [number, number, string][] = [];
-    terminal.onScroll((offset) => scrolls.push([offset, terminal.options.scrollback, firstRow()]));
+    const scrolls: number[] = [];
+    terminal.onScroll((offset) => scrolls.push(offset));
     terminal.options.scrollback = 100;
     const retained = terminal.getScrollbackLength();
     expect(retained).toBeLessThan(1000); // Ghostty prunes whole pages.
-    expect(scrolls).toEqual([[retained, 100, String(2000 - terminal.rows + 1 - retained)]]);
+    expect(firstRow()).toBe(String(2000 - terminal.rows + 1 - retained));
+    expect(terminal.buffer.active.viewportY).toBe(0);
+    expect(scrolls).toEqual([]);
 
     terminal.options.scrollback = 0;
     expect(terminal.getScrollbackLength()).toBe(0);
@@ -290,7 +292,7 @@ describe('Terminal Scrolling', () => {
       let customHandlerCalled = false;
       terminal.attachCustomWheelEventHandler(() => {
         customHandlerCalled = true;
-        return true; // Override default behavior
+        return false; // Block default behavior
       });
 
       const wheelEvent = new WheelEvent('wheel', {
@@ -305,7 +307,7 @@ describe('Terminal Scrolling', () => {
 
     test('custom handler can delegate to default behavior', async () => {
       terminal.attachCustomWheelEventHandler(() => {
-        return false; // Don't override, use default
+        return true; // Continue with default behavior
       });
 
       // Enter alternate screen
@@ -449,8 +451,8 @@ describe('Scrolling Methods', () => {
     // Scroll up 2 pages
     term.scrollPages(-2);
 
-    // Should be scrolled by 2 * rows lines
-    expect((term as any).viewportY).toBe(2 * term.rows);
+    // A page keeps one row of context, like xterm.js
+    expect((term as any).viewportY).toBe(2 * (term.rows - 1));
   });
 
   test('scrollToTop() should scroll to top of buffer', async () => {
@@ -490,7 +492,8 @@ describe('Scrolling Methods', () => {
     // Scroll to line 15
     term.scrollToLine(15);
 
-    expect((term as any).viewportY).toBe(15);
+    expect(term.buffer.active.viewportY).toBe(15);
+    expect(term.getViewportY()).toBe(term.getScrollbackLength() - 15);
   });
 
   test('scrollToLine() should clamp to valid range', async () => {
@@ -516,8 +519,7 @@ describe('Scrolling Methods', () => {
     // Try negative line
     term.scrollToLine(-5);
 
-    // Should be clamped to 0 (bottom)
-    expect((term as any).viewportY).toBe(0);
+    expect(term.buffer.active.viewportY).toBe(0);
   });
 });
 
@@ -543,21 +545,23 @@ describe('Scroll Events', () => {
     let scrollPosition = -1;
     let fireCount = 0;
 
-    term.onScroll((position) => {
-      scrollPosition = position;
-      fireCount++;
-    });
-
     // Write content
     for (let i = 0; i < 50; i++) {
       term.write(`Line ${i}\r\n`);
     }
 
+    term.onScroll((position) => {
+      scrollPosition = position;
+      fireCount++;
+    });
+
     // Scroll up
     term.scrollLines(-5);
 
     expect(fireCount).toBe(1);
-    expect(scrollPosition).toBe(5);
+    // The absolute top row, like xterm.js buffer.active.viewportY
+    expect(scrollPosition).toBe(term.buffer.active.baseY - 5);
+    expect(scrollPosition).toBe(term.buffer.active.viewportY);
   });
 
   test('onScroll should not fire if position unchanged', async () => {
@@ -576,24 +580,22 @@ describe('Scroll Events', () => {
   test('onScroll should fire multiple times for multiple scrolls', async () => {
     const positions: number[] = [];
 
-    term.onScroll((position) => {
-      positions.push(position);
-    });
-
     // Write content
     for (let i = 0; i < 100; i++) {
       term.write(`Line ${i}\r\n`);
     }
+
+    term.onScroll((position) => {
+      positions.push(position);
+    });
 
     // Multiple scrolls
     term.scrollLines(-5);
     term.scrollLines(-3);
     term.scrollLines(2);
 
-    expect(positions.length).toBe(3);
-    expect(positions[0]).toBe(5);
-    expect(positions[1]).toBe(8);
-    expect(positions[2]).toBe(6);
+    const base = term.buffer.active.baseY;
+    expect(positions).toEqual([base - 5, base - 8, base - 6]);
   });
 
   // Note: onRender event implementation uses dirty tracking for performance
@@ -641,15 +643,15 @@ describe('Custom Wheel Event Handler', () => {
     term.attachCustomWheelEventHandler(handler);
     term.attachCustomWheelEventHandler(undefined);
 
-    expect((term as any).customWheelEventHandler).toBeUndefined();
+    expect((term as any).mount.customWheelEventHandler).toBeUndefined();
   });
 
-  test('custom wheel handler should block default scrolling when returning true', async () => {
+  test('custom wheel handler should block default scrolling when returning false', async () => {
     let handlerCalled = false;
 
     term.attachCustomWheelEventHandler(() => {
       handlerCalled = true;
-      return true; // Block default
+      return false; // Block default
     });
 
     // Write content
@@ -657,13 +659,25 @@ describe('Custom Wheel Event Handler', () => {
       term.write(`Line ${i}\r\n`);
     }
 
-    // Simulate wheel event
-    const wheelEvent = new WheelEvent('wheel', { deltaY: 100 });
+    // Simulate wheel up, which would scroll into history
+    const wheelEvent = new WheelEvent('wheel', { deltaY: -100, cancelable: true });
     container.dispatchEvent(wheelEvent);
 
     expect(handlerCalled).toBe(true);
-    // Viewport should not have changed (blocked)
+    // Viewport should not have changed (blocked), and the browser keeps the event
     expect((term as any).viewportY).toBe(0);
+    expect(wheelEvent.defaultPrevented).toBe(false);
+  });
+
+  test('custom wheel handler returning true continues with default scrolling', async () => {
+    term.attachCustomWheelEventHandler(() => true);
+    for (let i = 0; i < 50; i++) {
+      term.write(`Line ${i}\r\n`);
+    }
+    const wheelEvent = new WheelEvent('wheel', { deltaY: -100, cancelable: true });
+    container.dispatchEvent(wheelEvent);
+    expect((term as any).viewportY).toBeGreaterThan(0);
+    expect(wheelEvent.defaultPrevented).toBe(true);
   });
 
   test('wheel events should scroll terminal by default', async () => {
@@ -786,10 +800,14 @@ function scrollbarPointer(term: Terminal) {
 
 /** Samples scrollbar opacity on a manual clock; the render loop is stopped so frames cannot advance it. */
 function scrollbarClock(term: Terminal): (advance?: number) => number {
-  const host = term as unknown as {
-    cancelRenderLoop(): void;
-    scrollbar: { clock: () => number; getOpacity(): number };
-  };
+  const host = (
+    term as unknown as {
+      mount: {
+        cancelRenderLoop(): void;
+        scrollbar: { clock: () => number; getOpacity(): number };
+      };
+    }
+  ).mount;
   host.cancelRenderLoop();
   let time = 0;
   host.scrollbar.clock = () => time;
@@ -840,7 +858,7 @@ describe('Wheel remainder and modes', () => {
     wheel(term, Number.POSITIVE_INFINITY);
     expect(term.getViewportY()).toBe(8);
     wheel(term, -term.renderer!.getMetrics().height * 0.75);
-    term.scrollToLine(4);
+    term.scrollToLine(term.getScrollbackLength() - 4);
     wheel(term, -term.renderer!.getMetrics().height * 0.25);
     expect(term.getViewportY()).toBe(4);
   });
@@ -865,7 +883,7 @@ describe('Wheel remainder and modes', () => {
       const before = term.getViewportY();
       const scrolls: number[] = [];
       term.onScroll((row) => scrolls.push(row));
-      if (owner === 'a custom handler') term.attachCustomWheelEventHandler(() => true);
+      if (owner === 'a custom handler') term.attachCustomWheelEventHandler(() => false);
       else term.write('\x1b[?1000h\x1b[?1006h');
       const event = new WheelEvent('wheel', { deltaY: -99, bubbles: true, cancelable: true });
       // Happy DOM's WheelEvent omits the inherited pointer fields the mouse encoder reads.
@@ -891,18 +909,26 @@ describe('Wheel remainder and modes', () => {
 });
 
 describe('Output while reading history', () => {
-  test('output follows the live screen when the viewport is at the bottom', async () => {
+  test('output follows the live screen when the viewport is at the bottom and reports the new top row once', async () => {
     const term = await outputTerminal();
-    term.write('new output\r\n');
+    const scrolls: number[] = [];
+    term.onScroll((offset) => scrolls.push(offset));
+    term.write('new output\r\nmore\r\n');
     expect(term.viewportY).toBe(0);
     expect(viewed(term)).toContain('new output');
+    expect(scrolls).toEqual([term.buffer.active.baseY]);
+    term.write('no scroll');
+    expect(scrolls).toEqual([term.buffer.active.baseY]);
   });
 
   test('output keeps the viewed rows in place, not their distance from the bottom', async () => {
     const term = await outputTerminal();
     term.scrollLines(-20);
     const before = viewed(term);
+    const scrolls: number[] = [];
+    term.onScroll((offset) => scrolls.push(offset));
     term.write('new 1\r\nnew 2\r\nnew 3\r\n');
+    expect(scrolls).toEqual([]); // the top row did not move
     expect(viewed(term)).toEqual(before);
     expect(term.viewportY).toBe(23);
     term.write(new TextEncoder().encode('new 4\r\n'));
@@ -924,24 +950,26 @@ describe('Output while reading history', () => {
     }
   });
 
-  test('clear() at a semantic shell prompt keeps the viewed rows and reports their new offset', async () => {
+  test('clear() returns to the semantic prompt and discards old history', async () => {
     const term = await outputTerminal();
     term.write('\x1b]133;A\x07$ ');
     term.scrollLines(-10);
-    const before = viewed(term);
-    const history = term.getScrollbackLength();
     const scrolls: number[] = [];
     term.onScroll((offset) => {
       scrolls.push(offset);
-      expect(viewed(term)).toEqual(before);
+      expect(topText(term)).toBe('$ ');
     });
     term.clear();
-    expect(term.getScrollbackLength()).toBe(history + term.rows);
-    expect(term.viewportY).toBe(10 + term.rows);
-    expect(viewed(term)).toEqual(before);
-    expect(scrolls).toEqual([10 + term.rows]);
-    expect(term.wasmTerm!.getCursor().x).toBe(0);
-    expect(term.wasmTerm!.getCursor().y).toBe(0);
+    expect(term.getScrollbackLength()).toBe(0);
+    expect(term.viewportY).toBe(0);
+    expect(
+      viewed(term)
+        .slice(1)
+        .every((row) => row === '')
+    ).toBe(true);
+    expect(scrolls).toEqual([0]);
+    expect(term.buffer.active.cursorX).toBe(2);
+    expect(term.buffer.active.cursorY).toBe(0);
   });
 
   test('the viewed rows survive history pruning until they are pruned themselves', async () => {
@@ -1072,7 +1100,8 @@ describe('Output while reading history', () => {
     term.write('outer\r\n\x1b[5n');
     listener.dispose();
     expect(term.viewportY).toBe(0);
-    expect(scrolls).toEqual([12, 0]);
+    // Output below the pinned top row is silent; only the navigation moved it.
+    expect(scrolls).toEqual([term.buffer.active.baseY]);
   });
 
   for (const send of ['key', 'paste', 'input'] as const) {
@@ -1089,7 +1118,7 @@ describe('Output while reading history', () => {
           new KeyboardEvent('keydown', { key: 'x', code: 'KeyX', bubbles: true, cancelable: true })
         );
       } else if (send === 'paste') term.paste('pasted');
-      else term.input('typed', true);
+      else term.input('typed'); // user input by default, like xterm.js
       expect(offsets).toEqual([0]);
       expect(term.viewportY).toBe(0);
       expect(viewed(term).join('\n')).toContain(
@@ -1098,7 +1127,7 @@ describe('Output while reading history', () => {
     });
   }
 
-  test('modifier reports, key releases, rejected input, replies and mouse reports do not scroll to the bottom', async () => {
+  test('modifier reports, key releases, programmatic or rejected input, replies and mouse reports do not scroll to the bottom', async () => {
     const term = await outputTerminal();
     term.write('\x1b[>11u');
     const key = (type: string, key: string, code: string) =>
@@ -1111,16 +1140,25 @@ describe('Output while reading history', () => {
     key('keydown', 'Shift', 'ShiftLeft');
     key('keyup', 'Shift', 'ShiftLeft');
     term.paste('');
-    term.input('', true);
     term.write('\x1b[5n');
     expect(term.viewportY).toBe(10);
+    // Programmatic input still reaches the PTY but keeps the viewport and selection.
+    const programmatic: string[] = [];
+    const listener = term.onData((data) => programmatic.push(data));
+    term.select(0, term.buffer.active.viewportY, 4);
+    term.input('programmatic', false);
+    listener.dispose();
+    expect(programmatic).toEqual(['programmatic']);
+    expect(term.viewportY).toBe(10);
+    expect(term.hasSelection()).toBe(true);
+    term.clearSelection();
     term.options.disableStdin = true;
     key('keydown', 'x', 'KeyX');
     term.paste('disabled');
     term.input('disabled', true);
     expect(term.viewportY).toBe(10);
     term.options.disableStdin = false;
-    term.attachCustomKeyEventHandler(() => true);
+    term.attachCustomKeyEventHandler(() => false);
     key('keydown', 'x', 'KeyX');
     expect(term.viewportY).toBe(10);
     term.write('\x1b[?1003h\x1b[?1006h');
@@ -1137,23 +1175,21 @@ describe('Output while reading history', () => {
 describe('Resize while reading history', () => {
   test('resize clamps the viewport before resize observers run and notifies onScroll once', async () => {
     const term = await outputTerminal();
-    term.scrollToTop();
     const oldHistory = term.getScrollbackLength();
     const scrolls: number[] = [];
     term.onScroll((offset) => scrolls.push(offset));
     term.onResize(() => {
-      expect(term.viewportY).toBeLessThanOrEqual(term.getScrollbackLength());
+      expect(term.buffer.active.viewportY).toBe(term.buffer.active.baseY);
     });
     term.resize(80, 10);
     expect(term.getScrollbackLength()).toBeLessThan(oldHistory);
-    expect(term.viewportY).toBe(term.getScrollbackLength());
-    expect(scrolls).toEqual([term.viewportY]);
+    expect(term.viewportY).toBe(0);
+    expect(scrolls).toEqual([term.buffer.active.baseY]);
   });
 
   for (const nested of ['same-offset', 'new-offset', 'navigate', 'invalid', 'throw'] as const) {
     test(`a nested resize from onResize (${nested}) delivers the final scroll position once`, async () => {
       const term = await outputTerminal();
-      term.scrollToTop();
       const scrolls: number[] = [];
       term.onScroll((offset) => scrolls.push(offset));
       const error = new Error('nested resize observer');
@@ -1165,13 +1201,14 @@ describe('Resize while reading history', () => {
         }
         once = false;
         term.resize(nested === 'invalid' ? 0 : 81, nested === 'new-offset' ? 12 : 10);
-        if (nested === 'navigate') term.scrollToBottom();
+        if (nested === 'navigate') term.scrollToTop();
       });
       if (nested === 'invalid') expect(() => term.resize(80, 10)).toThrow();
       else if (nested === 'throw') expect(() => term.resize(80, 10)).toThrow(error);
       else term.resize(80, 10);
+      // A following viewport's top row is the new history length.
       const expected = nested === 'navigate' ? 0 : nested === 'new-offset' ? 89 : 91;
-      expect(term.viewportY).toBe(expected);
+      expect(term.buffer.active.viewportY).toBe(expected);
       expect(scrolls).toEqual([expected]);
     });
   }
@@ -1201,7 +1238,7 @@ describe('onScroll listeners', () => {
       });
       wheel(term, -5, 1);
       const expected = {
-        scrollToLine: 10,
+        scrollToLine: term.getScrollbackLength() - 10,
         scrollLines: 7,
         scrollToTop: term.getScrollbackLength(),
         scrollToBottom: 0,
@@ -1253,7 +1290,7 @@ describe('onScroll listeners', () => {
       calls++;
       throw error;
     });
-    expect(() => term.scrollToLine(5)).toThrow(error);
+    expect(() => term.scrollToLine(term.getScrollbackLength() - 5)).toThrow(error);
     expect(term.viewportY).toBe(5);
     term.write('');
     expect(calls).toBe(1);
@@ -1264,21 +1301,19 @@ describe('onScroll listeners', () => {
 
   test('a throwing onScroll listener does not lose replies from the write that scrolled', async () => {
     const term = await outputTerminal();
-    term.scrollLines(-10);
     const replies: string[] = [];
     term.onData((data) => replies.push(data));
     term.onScroll(() => {
       throw new Error('scroll observer');
     });
     expect(() => term.write('new\r\n\x1b[5n')).toThrow('scroll observer');
-    expect(term.viewportY).toBe(11);
+    expect(term.buffer.active.viewportY).toBe(term.buffer.active.baseY);
     expect(replies.join('')).toBe('\x1b[0n');
   });
 
   for (const kind of ['reply', 'bell', 'title'] as const) {
     test(`a throwing ${kind} listener propagates its error and onScroll still hears the move once`, async () => {
       const term = await outputTerminal();
-      term.scrollLines(-10);
       const error = new Error(`${kind} observer`);
       const subscribe =
         kind === 'reply' ? term.onData : kind === 'bell' ? term.onBell : term.onTitleChange;
@@ -1292,14 +1327,15 @@ describe('onScroll listeners', () => {
       });
       const effect = kind === 'reply' ? '\x1b[5n' : kind === 'bell' ? '\x07' : '\x1b]2;title\x07';
       expect(() => term.write('new\r\n' + effect)).toThrow(error);
-      expect(scrolls).toEqual([11]);
+      const top = term.buffer.active.baseY;
+      expect(scrolls).toEqual([top]);
       listener.dispose();
       term.write('');
-      expect(scrolls).toEqual([11]);
+      expect(scrolls).toEqual([top]);
     });
   }
 
-  test('assigning viewportY is silent, even across writes; later history growth still notifies', async () => {
+  test('assigning viewportY is silent, even across writes; later output that moves the top row still notifies', async () => {
     const term = await openTerminal({ cols: 40, rows: 5 });
     const opacity = scrollbarClock(term);
     term.write('line\r\n'.repeat(50));
@@ -1307,10 +1343,13 @@ describe('onScroll listeners', () => {
     term.onScroll((offset) => scrolls.push(offset));
     term.viewportY = 7;
     term.write('X'); // flushes host effects and polls the viewport
+    term.write('\r\n'); // below the pinned top row
+    term.viewportY = 0;
+    term.write('Y');
     expect(scrolls).toEqual([]);
     expect(opacity(150)).toBe(0);
     term.write('\r\n');
-    expect(scrolls).toEqual([8]);
+    expect(scrolls).toEqual([term.buffer.active.baseY]);
   });
 
   for (const kind of ['bell', 'reply', 'resize'] as const) {
@@ -1319,7 +1358,9 @@ describe('onScroll listeners', () => {
       term.write(
         kind === 'resize' ? 'a long wrapped history line\r\n'.repeat(40) : 'line\r\n'.repeat(50)
       );
-      term.scrollToLine(5);
+      // Output moves a following top row; reflow moves a pinned one.
+      if (kind === 'resize') term.scrollToLine(term.getScrollbackLength() - 5);
+      const before = term.buffer.active.viewportY;
       const scrolls: number[] = [];
       term.onScroll((offset) => scrolls.push(offset));
       const assignCurrent = () => {
@@ -1331,15 +1372,15 @@ describe('onScroll listeners', () => {
       else term.onResize(assignCurrent);
       if (kind === 'resize') {
         term.resize(8, 4);
-        expect(term.viewportY).not.toBe(5); // reflow must actually move the offset
-        expect(scrolls).toEqual([term.viewportY]);
+        expect(term.buffer.active.viewportY).not.toBe(before); // reflow must actually move it
+        expect(scrolls).toEqual([term.buffer.active.viewportY]);
         return;
       }
       term.write(`more\r\n${kind === 'bell' ? '\x07' : '\x1b[5n'}`);
-      expect(term.viewportY).toBe(6);
-      expect(scrolls).toEqual([6]);
+      expect(term.buffer.active.viewportY).toBe(before + 1);
+      expect(scrolls).toEqual([before + 1]);
       term.write('x');
-      expect(scrolls).toEqual([6]);
+      expect(scrolls).toEqual([before + 1]);
     });
   }
 });
@@ -1390,11 +1431,15 @@ describe('Scrollbar', () => {
     ['typing at the bottom', 'bottom', (term) => term.input('a', true)],
     ['paste at the bottom', 'bottom', (term) => term.paste('a')],
     ['scrollToBottom at the bottom', 'bottom', (term) => term.scrollToBottom()],
-    ['scrollToLine(0) at the bottom', 'bottom', (term) => term.scrollToLine(0)],
+    [
+      'scrollToLine at the bottom',
+      'bottom',
+      (term) => term.scrollToLine(term.getScrollbackLength()),
+    ],
     ['scrollLines(0)', 'bottom', (term) => term.scrollLines(0)],
     ['scrollPages(1) at the bottom', 'bottom', (term) => term.scrollPages(1)],
     ['scrollToTop at the top', 'top', (term) => term.scrollToTop()],
-    ['scrollToLine at the top', 'top', (term) => term.scrollToLine(term.getScrollbackLength())],
+    ['scrollToLine at the top', 'top', (term) => term.scrollToLine(0)],
     ['scrollLines(-1) at the top', 'top', (term) => term.scrollLines(-1)],
   ];
   for (const [name, start, action] of noOps) {
@@ -1447,6 +1492,64 @@ describe('Scrollbar', () => {
   });
 });
 
+// vt-1.1.0 terminal/c/terminal.zig: scroll_viewport ROW takes a SCREEN row.
+// onScroll reports that row; only Terminal.viewportY exposes the legacy distance from bottom.
+test('scrollToLine round-trips the visible SCREEN row and resumes following at baseY', async () => {
+  const term = await openTerminal({ cols: 10, rows: 4 });
+  term.wasmTerm!.scrollViewport({ kind: 'top' });
+  expect(term.wasmTerm!.getScrollState().following).toBe(false);
+  term.viewportY = 100; // an empty history clamps even a nonzero assignment to follow
+  expect(term.wasmTerm!.getScrollState().following).toBe(true);
+  term.wasmTerm!.scrollViewport({ kind: 'top' });
+  term.scrollToLine(0);
+  expect(term.wasmTerm!.getScrollState().following).toBe(true);
+  for (let i = 0; i < 20; i++) term.write(`L${i}\r\n`);
+  term.scrollLines(-3);
+  const buffer = term.buffer.active;
+  expect([buffer.baseY, buffer.viewportY]).toEqual([17, 14]);
+  const offsets: number[] = [];
+  term.onScroll((offset) => offsets.push(offset));
+  term.scrollToLine(buffer.viewportY);
+  expect(topText(term)).toBe('L14');
+  term.scrollToLine(0);
+  expect(topText(term)).toBe('L0');
+  term.scrollToLine(buffer.baseY);
+  expect(offsets).toEqual([0, 17]);
+  term.write('more\r\n');
+  expect(topText(term)).toBe('L18');
+  term.resize(3, 5);
+  term.scrollLines(-2);
+  const top = topText(term);
+  term.scrollToLine(buffer.viewportY);
+  expect(topText(term)).toBe(top);
+  term.write('\x1b[?1049h');
+  term.scrollToLine(10);
+  expect(term.buffer.active.viewportY).toBe(0);
+  term.write('\x1b[?1049l');
+  expect(topText(term)).toBe(top);
+});
+
+// PageList.zig (vt-1.1.0): growing the grid can move .pin to .active,
+// while .top stays pinned. Their identical scrollbar projections cannot tell us which.
+test('equal viewport geometry does not imply equal follow behavior after resize', async () => {
+  const top = await openTerminal({ cols: 10, rows: 3 });
+  const pinned = await openTerminal({ cols: 10, rows: 3 });
+  for (const term of [top, pinned]) term.write('a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng');
+  top.scrollToTop();
+  pinned.scrollToLine(1);
+  pinned.scrollLines(-1);
+  expect(top.wasmTerm!.getScrollState()).toEqual(pinned.wasmTerm!.getScrollState());
+  for (const term of [top, pinned]) term.resize(10, 20);
+  expect(top.wasmTerm!.getScrollState().following).toBe(false);
+  expect(pinned.wasmTerm!.getScrollState().following).toBe(true);
+  for (const term of [top, pinned]) {
+    term.resize(10, 3);
+    term.write('\r\nh\r\ni\r\nj');
+  }
+  expect(topText(top)).toBe('a');
+  expect(topText(pinned)).toBe('h');
+});
+
 test('prompt navigation follows OSC 133 marks relative to the viewport, not the cursor', async () => {
   const term = await openTerminal({ rows: 2 });
   const offsets: number[] = [];
@@ -1458,11 +1561,12 @@ test('prompt navigation follows OSC 133 marks relative to the viewport, not the 
     term.write(`${prompt(n)}\r\n\x1b]133;B\x07cmd${n}\r\n\x1b]133;C\x07out${n}\r\n`);
   }
   term.write(prompt(4));
+  offsets.length = 0; // output scrolled the following viewport
   term.scrollPrompts(-2);
   expect(topText(term)).toBe('p2');
   term.scrollPrompts(1);
   expect(topText(term)).toBe('p3');
-  expect(offsets).toEqual([5, 2]);
+  expect(offsets).toEqual([3, 6]);
   term.write('\x1b[?1049h');
   term.scrollPrompts(-1);
   expect(term.viewportY).toBe(0);

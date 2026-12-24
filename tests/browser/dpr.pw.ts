@@ -125,12 +125,9 @@ test.describe('fractional layout height', () => {
     test(`repeated fits preserve auto height and respect shrinkage with ${sizing}`, async ({
       harness,
     }) => {
-      const term = await harness.create({
-        cols: 80,
-        rows: 24,
-        fontFamily: 'monospace',
-        fontSize: 13,
-      });
+      // The pinned harness font gives 22 device pixels per row at 1.25x.
+      // 24 rows occupy 422.4 CSS pixels, so clientHeight rounds down.
+      const term = await harness.create({ cols: 80, rows: 24, fontSize: 15 });
       const result = await harness.page.evaluate(
         ({ id, sizing }) => {
           const api = window.__ghosttyHarness;

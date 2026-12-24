@@ -50,6 +50,29 @@ test('ASCII keys and inserted Unicode text in the textarea are sent once; Meta+C
   );
 });
 
+test('Ctrl+Shift+C copies a terminal selection without input or focus reports', async ({
+  harness,
+}) => {
+  const { page } = harness;
+  test.skip(
+    await page.evaluate(() => /Mac|iPhone|iPad|iPod/.test(navigator.platform)),
+    'Apple uses Cmd+C'
+  );
+  const term = await harness.create({ cols: 20, rows: 3 });
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.evaluate(() => navigator.clipboard.writeText('before'));
+  await term.writeAndSettle('copy this\x1b[?1004h');
+  await term.clickCell(1, 1);
+  await term.select(0, 0, 9);
+  await term.clearEvents();
+  await page.keyboard.press('Control+Shift+c');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('copy this');
+  expect((await term.events()).data).toEqual([]);
+  expect(await term.selection()).toBe('copy this');
+  await page.keyboard.press('Control+c');
+  expect((await term.events()).data).toEqual(['\x03']);
+});
+
 test('Ctrl+V pastes the real clipboard, sanitized and framed by the live bracketed mode', async ({
   harness,
 }) => {

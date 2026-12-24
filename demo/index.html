@@ -175,11 +175,12 @@
 
         // Navigate shell-integrated prompts without reserving keys in full-screen apps.
         term.attachCustomKeyEventHandler((event) => {
-          if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return false;
-          if (term.buffer.active.type !== 'normal') return false;
-          if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return false;
-          term.scrollPrompts(event.key === 'ArrowUp' ? -1 : 1);
-          return true;
+          if (!event.ctrlKey || !event.shiftKey || event.altKey || event.metaKey) return true;
+          if (term.buffer.active.type !== 'normal') return true;
+          if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return true;
+          event.preventDefault();
+          if (event.type === 'keydown') term.scrollPrompts(event.key === 'ArrowUp' ? -1 : 1);
+          return false;
         });
 
         // Handle user input

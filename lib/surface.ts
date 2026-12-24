@@ -373,7 +373,6 @@ export class Surface {
       dispose: () => {
         search.dispose();
         if (!this.closed && !this.host.disposed()) this.host.queueRender();
-        return undefined;
       },
     };
   }

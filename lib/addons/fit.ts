@@ -14,7 +14,7 @@
  */
 
 import type { IDisposable, ITerminalAddon, ITerminalCore } from '../interfaces';
-import { gridSize } from '../renderer/geometry';
+import { type CellSize, gridSize } from '../renderer/geometry';
 
 // ============================================================================
 // Constants
@@ -38,8 +38,20 @@ export interface ITerminalDimensions {
 // FitAddon Class
 // ============================================================================
 
+// Standalone hosts can provide CSS metrics only. The browser terminal also
+// exposes device-pixel geometry for fractional display scales.
+interface FitHost extends ITerminalCore {
+  resize?(cols: number, rows: number): void;
+  readonly renderer?: {
+    getMetrics(): CellSize;
+    getCanvas?(): HTMLCanvasElement;
+    getCellMetrics?(): CellSize;
+    getDevicePixelRatio?(): number;
+  };
+}
+
 export class FitAddon implements ITerminalAddon {
-  private _terminal?: ITerminalCore;
+  private _terminal?: FitHost;
   private _resizeObserver?: ResizeObserver;
   private _resizeDebounceTimer?: ReturnType<typeof setTimeout>;
   private _lastCols?: number;
@@ -51,7 +63,8 @@ export class FitAddon implements ITerminalAddon {
    * Activate the addon (called by Terminal.loadAddon)
    */
   public activate(terminal: ITerminalCore): void {
-    this._fontMetricsListener?.dispose();
+    if (this._terminal === terminal) return;
+    this.dispose();
     this._terminal = terminal;
     this._fontMetricsListener = terminal.onFontMetricsChange?.(this._handleFontMetricsChange);
   }
@@ -101,8 +114,7 @@ export class FitAddon implements ITerminalAddon {
       return;
     }
 
-    // Access terminal to check current dimensions
-    const terminal = this._terminal as any;
+    const terminal = this._terminal;
 
     // Remember the fitted size, even when it is already current, so a later
     // font load can tell whether this addon still owns the grid.
@@ -114,10 +126,7 @@ export class FitAddon implements ITerminalAddon {
 
     this._isResizing = true;
     try {
-      // Resize terminal
-      if (terminal.resize && typeof terminal.resize === 'function') {
-        terminal.resize(dims.cols, dims.rows);
-      }
+      terminal.resize?.(dims.cols, dims.rows);
     } finally {
       this._isResizing = false;
     }
@@ -152,8 +161,7 @@ export class FitAddon implements ITerminalAddon {
       return undefined;
     }
 
-    // Access terminal internals to get renderer
-    const terminal = this._terminal as any;
+    const terminal = this._terminal;
     const renderer = terminal.renderer;
 
     if (!renderer || typeof renderer.getMetrics !== 'function') {
@@ -230,7 +238,7 @@ export class FitAddon implements ITerminalAddon {
     // device pixels: divide in device pixels, so a fractional CSS cell size
     // cannot lose a column to float error.
     const fitted =
-      typeof renderer.getCellMetrics === 'function'
+      renderer.getCellMetrics && renderer.getDevicePixelRatio
         ? gridSize(
             availableWidth,
             availableHeight,
@@ -267,7 +275,8 @@ export class FitAddon implements ITerminalAddon {
     }
 
     // Create ResizeObserver that watches for external size changes
-    this._resizeObserver = new ResizeObserver((entries) => {
+    const observer = new ResizeObserver((entries) => {
+      if (this._resizeObserver !== observer) return;
       // Ignore resize events while we're actively resizing
       if (this._isResizing) {
         return;
@@ -289,6 +298,7 @@ export class FitAddon implements ITerminalAddon {
 
     // Observe the terminal element itself (the container we want to fit into)
     // This gives us stable resize events when the CONTAINER changes, not when our canvas changes
-    this._resizeObserver.observe(this._terminal.element);
+    this._resizeObserver = observer;
+    observer.observe(this._terminal.element);
   }
 }

@@ -5,7 +5,7 @@
  * keyboard protocol; no IME, OS shortcuts or browser default actions are
  * modelled here (tests/browser/input.pw.ts covers trusted events).
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import {
   Key,
   KeyAction,
@@ -30,6 +30,19 @@ function key(
   target.dispatchEvent(event);
   return event;
 }
+
+/** This Happy DOM version aliases CompositionEvent to Event and drops data. */
+function composition(
+  target: EventTarget,
+  type: 'compositionstart' | 'compositionupdate' | 'compositionend',
+  text: string
+): void {
+  const event = new Event(type, { bubbles: true });
+  Object.defineProperty(event, 'data', { value: text });
+  target.dispatchEvent(event);
+}
+
+const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 describe('keyboard: default encoding', () => {
   test('common keys send their default sequences', () =>
@@ -124,6 +137,22 @@ describe('keyboard: text, layouts and composition', () => {
       key(container, { key: '(', code: 'Digit8', shiftKey: true });
       key(container, { key: 'q', code: 'KeyA' });
       expect(data).toEqual(['\x1b[56;2u', '\x1b[113u']);
+    }));
+
+  test('Meta survives AltGraph: the layout text keeps Super and is never the copy binding', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      const copies: number[] = [];
+      term.onCopy(() => copies.push(1));
+      term.write('hello\x1b[>1u');
+      term.selectAll();
+      const altGraph = { ctrlKey: true, altKey: true, metaKey: true };
+      const meta = key(container, { key: '@', code: 'KeyQ', ...altGraph }, 'keydown', ['AltGraph']);
+      key(container, { key: 'ç', code: 'KeyC', ...altGraph }, 'keydown', ['AltGraph']);
+      key(container, { key: '@', code: 'KeyQ', ctrlKey: true, altKey: true }, 'keydown', [
+        'AltGraph',
+      ]);
+      expect(meta.defaultPrevented).toBe(true);
+      expect([data, copies]).toEqual([['\x1b[64;9u', '\x1b[231;9u', '@'], []]);
     }));
 
   test('Ctrl+Alt shortcuts are encoded but browser-reported AltGraph text is sent as text', () =>
@@ -251,6 +280,81 @@ describe('keyboard: text, layouts and composition', () => {
       expect(data).toEqual(['1', ' ', '\r', '\x7f']);
     }));
 
+  test('a commit seen as compositionend and as beforeinput is sent once in either order', () =>
+    withTerminal({}, ({ container, data }) => {
+      const textarea = container.querySelector('textarea')!;
+      const insert = (text: string) =>
+        textarea.dispatchEvent(
+          new InputEvent('beforeinput', {
+            bubbles: true,
+            cancelable: true,
+            inputType: 'insertText',
+            data: text,
+          })
+        );
+      composition(container, 'compositionstart', '');
+      composition(container, 'compositionend', '你好');
+      insert('你好');
+      insert('再见');
+      composition(container, 'compositionstart', '');
+      composition(container, 'compositionend', '再见');
+      expect(data).toEqual(['你好', '再见']);
+    }));
+
+  test('composition text is removed from the host and textarea, never the host children', async () => {
+    await withTerminal({}, async ({ container, data }) => {
+      const textarea = container.querySelector('textarea')!;
+      const children = Array.from(container.childNodes);
+      composition(container, 'compositionstart', '');
+      container.appendChild(document.createTextNode('你好'));
+      composition(container, 'compositionend', '你好');
+      expect(Array.from(container.childNodes)).toEqual(children);
+
+      composition(textarea, 'compositionstart', '');
+      textarea.value = '안';
+      composition(textarea, 'compositionend', '안');
+      await nextTask();
+      expect(textarea.value).toBe('');
+      // A composition started before the clear keeps its text until it ends.
+      composition(textarea, 'compositionstart', '');
+      textarea.value = '녕';
+      composition(textarea, 'compositionend', '녕');
+      composition(textarea, 'compositionstart', '');
+      textarea.value = '녕하';
+      await nextTask();
+      expect(textarea.value).toBe('녕하');
+      composition(textarea, 'compositionend', '하');
+      // Text placed by someone else (the context menu's copy text) is kept.
+      textarea.value = 'selected';
+      await nextTask();
+      expect(textarea.value).toBe('selected');
+      expect(data).toEqual(['你好', '안', '녕', '하']);
+    });
+  });
+
+  test('focus leaving a composition ends it: the next key and a late commit are sent, abandoned text never', async () => {
+    await withTerminal({}, async ({ container, data }) => {
+      const textarea = container.querySelector('textarea')!;
+      composition(textarea, 'compositionstart', '');
+      textarea.value = '가';
+      // Focus leaving another terminal element is not this composition's.
+      container.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      key(container, { key: 'a', code: 'KeyA' });
+      expect(data).toEqual([]);
+      textarea.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      key(container, { key: 'a', code: 'KeyA' });
+      await nextTask();
+      expect([data, textarea.value]).toEqual([['a'], '']);
+      // A commit the browser sends after focusout is still the user's text.
+      composition(textarea, 'compositionstart', '');
+      textarea.value = '나';
+      textarea.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      composition(textarea, 'compositionend', '나');
+      await nextTask();
+      expect([data, textarea.value]).toEqual([['a', '나'], '']);
+    });
+  });
+
   test('named keys without a physical code use the native encoder', () =>
     withTerminal({}, ({ term, container, data }) => {
       const enter = key(container, { key: 'Enter', code: '' });
@@ -275,7 +379,7 @@ describe('keyboard: browser and host ownership', () => {
     for (const flags of ['', '\x1b[>3u', '\x1b[?9001h']) {
       await withTerminal({ win32InputMode: true }, ({ term, container, data }) => {
         term.write(flags);
-        term.attachCustomKeyEventHandler((event) => event.code === 'KeyB');
+        term.attachCustomKeyEventHandler((event) => event.code !== 'KeyB');
         for (const event of [
           { key: 'b', code: 'KeyB' },
           { key: 'v', code: 'KeyV', ctrlKey: true },
@@ -289,6 +393,54 @@ describe('keyboard: browser and host ownership', () => {
       });
     }
   });
+
+  test('Ctrl+Shift+C only consumes a performable copy, never Ctrl+C or its release', async () => {
+    const copied: Promise<string>[] = [];
+    const write = spyOn(navigator.clipboard, 'write').mockImplementation(async (items) => {
+      copied.push(items[0].getType('text/plain').then((blob) => blob.text()));
+    });
+    const copy = { key: 'C', code: 'KeyC', ctrlKey: true, shiftKey: true };
+    try {
+      for (const flags of ['', '\x1b[>11u']) {
+        await withTerminal({}, async ({ term, container, data }) => {
+          term.write(`hello${flags}`);
+          term.select(0, 0, 5);
+          let successes = 0;
+          term.onCopy(() => successes++);
+          expect(key(container, copy).defaultPrevented).toBe(true);
+          key(container, copy, 'keyup');
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect([data, successes, term.getSelection()]).toEqual([[], 1, 'hello']);
+          term.clearSelection();
+          key(container, copy);
+          key(container, copy, 'keyup');
+          term.select(0, 0, 5);
+          key(container, { key: 'c', code: 'KeyC', ctrlKey: true });
+          expect(data).toEqual(
+            flags ? ['\x1b[99;6u', '\x1b[99;6:3u', '\x1b[99;5u'] : ['\x1b[99;6u', '\x03']
+          );
+        });
+      }
+      expect(await Promise.all(copied)).toEqual(['hello', 'hello']);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  test('host bindings precede copy and disposal during onKey stops input', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      term.write('hello');
+      term.selectAll();
+      let calls = 0;
+      term.attachCustomKeyEventHandler((event) => {
+        calls++;
+        return event.code !== 'KeyC';
+      });
+      key(container, { key: 'C', code: 'KeyC', ctrlKey: true, shiftKey: true });
+      term.onKey(() => term.dispose());
+      key(container, { key: 'a', code: 'KeyA' });
+      expect([calls, data]).toEqual([2, []]);
+    }));
 
   test('with stdin disabled, Tab and Shift+Tab keep their default so focus can leave', () =>
     withTerminal({}, ({ term, container, data }) => {
@@ -500,6 +652,54 @@ describe('keyboard: Kitty protocol', () => {
         outside.remove();
       }
     }));
+
+  test('selection observers can reject a press without leaving an orphan Kitty release', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      term.write('selected\x1b[>11u');
+      term.selectAll();
+      term.onSelectionChange(() => {
+        term.options.disableStdin = true;
+      });
+      const press = { key: 'a', code: 'KeyA' };
+      key(container, press);
+      term.options.disableStdin = false;
+      key(container, press, 'keyup');
+      expect(data).toEqual([]);
+    }));
+
+  test('a press losing focus in its selection or scroll callbacks is sent without a later release', async () => {
+    const callbacks: Record<string, (term: Terminal, leave: () => void) => void> = {
+      selection: (term, leave) => {
+        term.write('selected');
+        term.selectAll();
+        term.onSelectionChange(leave);
+      },
+      scroll: (term, leave) => {
+        term.write('line\r\n'.repeat(10));
+        term.scrollLines(-3);
+        term.onScroll(leave);
+      },
+    };
+    const sent: Record<string, string[]> = {};
+    for (const [name, arrange] of Object.entries(callbacks)) {
+      await withTerminal({}, ({ term, container, data }) => {
+        const outside = document.createElement('button');
+        document.body.appendChild(outside);
+        try {
+          term.write('\x1b[>3u');
+          container.focus();
+          arrange(term, () => outside.focus());
+          key(container, { key: 'a', code: 'KeyA' });
+          container.focus();
+          key(container, { key: 'a', code: 'KeyA' }, 'keyup');
+          sent[name] = [...data];
+        } finally {
+          outside.remove();
+        }
+      });
+    }
+    expect(sent).toEqual({ selection: ['a'], scroll: ['a'] });
+  });
 
   test('a key press suppressed by disabled stdin never reports its release', () =>
     withTerminal({}, ({ term, container, data }) => {

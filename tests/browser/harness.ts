@@ -193,6 +193,7 @@ const api: HarnessApi = {
     const term = new Terminal({
       ghostty,
       cols: options.cols,
+      screenReaderMode: options.screenReaderMode,
       rows: options.rows,
       // Defaults only fill gaps; caller-supplied font options always win.
       fontFamily: options.fontFamily ?? `${lock.family}, monospace`,
@@ -230,12 +231,16 @@ const api: HarnessApi = {
   },
 
   park(id) {
-    const term = get(id).term as unknown as { cancelRenderLoop(): void };
-    term.cancelRenderLoop();
+    const term = get(id).term as unknown as { mount: { cancelRenderLoop(): void } };
+    term.mount.cancelRenderLoop();
   },
 
   focus(id) {
     get(id).term.focus();
+  },
+
+  focusAccessibility(id) {
+    get(id).term.focusAccessibility();
   },
 
   render(id, force, viewportY) {
@@ -363,6 +368,7 @@ const api: HarnessApi = {
   setOptions(id, options) {
     const target = get(id).term.options as unknown as Record<string, unknown>;
     if (options.cursorStyle !== undefined) target.cursorStyle = options.cursorStyle;
+    if (options.screenReaderMode !== undefined) target.screenReaderMode = options.screenReaderMode;
     if (options.disableStdin !== undefined) target.disableStdin = options.disableStdin;
     if (options.fontFamily !== undefined) target.fontFamily = options.fontFamily;
     if (options.fontSize !== undefined) target.fontSize = options.fontSize;
@@ -493,9 +499,9 @@ const api: HarnessApi = {
 
   scrollbarState(id) {
     // Test-only adapter boundary; no duplicate private visibility state on Terminal.
-    const term = get(id).term as unknown as { scrollbar?: { getOpacity(): number } };
-    if (!term.scrollbar) fail('NO_CAPABILITY', 'scrollbar-state: browser adapter not found');
-    const opacity = term.scrollbar.getOpacity();
+    const term = get(id).term as unknown as { mount: { scrollbar?: { getOpacity(): number } } };
+    if (!term.mount.scrollbar) fail('NO_CAPABILITY', 'scrollbar-state: browser adapter not found');
+    const opacity = term.mount.scrollbar.getOpacity();
     return { opacity, visible: opacity > 0 };
   },
 };

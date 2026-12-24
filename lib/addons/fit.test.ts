@@ -311,6 +311,25 @@ describe('refit after a font remeasurement', () => {
     expect(sizes).toEqual([after]);
   });
 
+  test('reactivation does not transfer ownership of the old fitted dimensions', async () => {
+    const first = await fitted(655, 408);
+    const fit = new FitAddon();
+    fit.activate(first);
+    fit.fit();
+    const second = await createIsolatedTerminal({ cols: first.cols, rows: first.rows });
+    opened.push(second);
+    const container = document.createElement('div');
+    Object.defineProperty(container, 'clientWidth', { value: 815 });
+    Object.defineProperty(container, 'clientHeight', { value: 510 });
+    second.open(container);
+    second.loadAddon(fit);
+    restoreGlyphs = measureGlyphsAs(10, 16, 4);
+    second.remeasureFont();
+    expect([second.cols, second.rows]).toEqual([80, 24]);
+    fit.fit();
+    expect([second.cols, second.rows]).toEqual([80, 23]);
+  });
+
   test('keeps a grid sized by hand after the last fit', async () => {
     const term = await fitted(815, 510);
     term.resize(40, 10);

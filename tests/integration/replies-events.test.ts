@@ -161,6 +161,23 @@ describe('resize notifications', () => {
       expect(sizes).toEqual([[12, 3]]);
     }));
 
+  test('a transient canvas resize error cannot suppress a committed PTY resize', () =>
+    withTerminal({ cols: 10, rows: 2 }, ({ term }) => {
+      const sizes: number[] = [];
+      term.onResize(({ cols }) => sizes.push(cols));
+      const renderer = term.renderer!;
+      const resize = renderer.resize;
+      renderer.resize = () => {
+        renderer.resize = resize;
+        throw new Error('resize canvas');
+      };
+      expect(() => term.resize(14, 4)).toThrow('resize canvas');
+      expect(sizes).toEqual([14]);
+      expect(renderer.getCanvas().width).toBe(14 * renderer.getCellMetrics().width);
+      term.resize(14, 4);
+      expect(sizes).toEqual([14]);
+    }));
+
   test('a throwing resize listener cannot hold the size report behind later input', () =>
     withTerminal({ cols: 10, rows: 2 }, ({ term, data }) => {
       term.write(IN_BAND_RESIZE);
@@ -403,6 +420,25 @@ describe('application reports', () => {
       expect(data).toEqual([]);
       expect(titles).toEqual([]);
       expect(states).toEqual(['clear', 'clear', 'clear']);
+    }));
+
+  test('a failed reset paint does not strand progress or status clears', () =>
+    withTerminal({}, ({ term }) => {
+      const states: string[] = [];
+      term.onProgress(({ state }) => states.push(state));
+      term.onProgramStatus(({ state }) => states.push(state));
+      term.write(`${E}]7501;state=working\x07${E}]9;4;1;12\x07`);
+      const renderer = term.renderer!;
+      const draw = renderer.render;
+      renderer.render = () => {
+        throw new Error('failed paint');
+      };
+      try {
+        expect(() => term.reset()).toThrow('failed paint');
+        expect(states).toEqual(['working', 'set', 'remove', 'clear']);
+      } finally {
+        renderer.render = draw;
+      }
     }));
 
   test('reset clears progress and program status without delivering the superseded report', () =>
