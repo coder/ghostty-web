@@ -2277,12 +2277,7 @@ describe('Options Proxy handleOptionChange', () => {
     // Verify option was updated
     expect(term.options.cursorStyle).toBe('underline');
 
-    // Access renderer to verify it was updated
-    // @ts-ignore - accessing private for test
-    const renderer = term.renderer;
-    expect(renderer).toBeDefined();
-    // @ts-ignore - accessing private for test
-    expect(renderer.cursorStyle).toBe('underline');
+    expect(term.wasmTerm!.getRenderView().getCursor().style).toBe('underline');
 
     term.dispose();
   });

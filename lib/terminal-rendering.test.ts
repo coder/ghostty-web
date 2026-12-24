@@ -50,7 +50,7 @@ async function open(options: ITerminalOptions = {}) {
   const render = renderer.render.bind(renderer);
   const draws: Array<{ full: boolean; opacity: number }> = [];
   renderer.render = (...args) => {
-    draws.push({ full: !!args[1], opacity: args[4]! });
+    draws.push({ full: !!args[1], opacity: args[2]! });
     return render(...args);
   };
   const frame = (timestamp = now) => {
@@ -180,7 +180,7 @@ test('a failed immediate paint is repaired by a bounded number of frames', async
   renderer.render = (...args) => {
     if (failures > 0) {
       failures--;
-      draws.push({ full: !!args[1], opacity: args[4]! });
+      draws.push({ full: !!args[1], opacity: args[2]! });
       throw new Error('paint failed');
     }
     return paint(...args);

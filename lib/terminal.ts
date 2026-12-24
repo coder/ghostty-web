@@ -326,7 +326,6 @@ export class Terminal implements ITerminalCore {
       case 'cursorBlink':
       case 'cursorStyle':
         if (this.renderer) {
-          this.renderer.setCursorStyle(this.options.cursorStyle);
           this.renderer.setCursorBlink(this.options.cursorBlink);
           this.wasmTerm?.setDefaultCursorStyle(this.options.cursorStyle, this.options.cursorBlink);
           this.rendererThread?.wakeup();
@@ -695,7 +694,6 @@ export class Terminal implements ITerminalCore {
       this.renderer = new CanvasRenderer(this.canvas, {
         fontSize: this.options.fontSize,
         fontFamily: this.options.fontFamily,
-        cursorStyle: this.options.cursorStyle,
         cursorBlink: this.options.cursorBlink,
         theme: this.options.theme,
       });
@@ -793,9 +791,6 @@ export class Terminal implements ITerminalCore {
         this.textarea,
         requestRender
       );
-
-      // Connect selection manager to renderer
-      this.renderer.setSelectionManager(this.selectionManager);
 
       // Forward selection change events
       this.selectionManager.onSelectionChange(() => {
@@ -1577,8 +1572,6 @@ export class Terminal implements ITerminalCore {
       painted = this.renderer.render(
         this.wasmTerm,
         full,
-        this.viewportY,
-        this,
         this.scrollbar?.getOpacity(timestamp) ?? 0,
         timestamp
       );

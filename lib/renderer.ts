@@ -21,7 +21,7 @@ import {
   drawStrikethrough,
   drawUnderline,
 } from './renderer/decorations';
-import { type SurfacePoint, deviceExtent, toSurface } from './renderer/geometry';
+import { type SurfacePoint, deviceExtent, scrollbarGeometry, toSurface } from './renderer/geometry';
 import {
   type ConstraintCell,
   type ConstraintMetrics,
@@ -34,84 +34,74 @@ import {
   placeGlyph,
 } from './renderer/glyph-constraint';
 import type { Preedit, PreeditRange } from './renderer/preedit';
-import { readState } from './renderer/state';
-import type { SelectionManager } from './selection-manager';
+import { type State, readState } from './renderer/state';
 import type { GhosttyCell, ILink, RGB } from './types';
 import { CellFlags, UnderlineStyle } from './types';
-import type { NativeScrollState, RenderViewColors } from './vt/types';
+import type { HeldFrameView, NativeRenderView, SearchHighlight } from './vt/types';
 
 const BLINK_MS = 530;
+
+/**
+ * Ghostty's default search-foreground/-background and
+ * search-selected-foreground/-background (config/Config.zig @58deb5f).
+ */
+const SEARCH_COLORS = {
+  match: { background: '#ffe082', foreground: '#000000' },
+  selected: { background: '#f2a57e', foreground: '#000000' },
+} as const;
 
 /** Ghostty's default `faint-opacity`, for faint glyphs and their decorations. */
 const FAINT_OPACITY = 0.5;
 
-/** A cell's underline variant; renderables without one report only the flag. */
+/** A cell's underline variant; cells without one report only the flag. */
 function cellUnderline(cell: GhosttyCell): UnderlineStyle {
   if (!(cell.flags & CellFlags.UNDERLINE)) return UnderlineStyle.NONE;
   return cell.underline_style || UnderlineStyle.SINGLE;
 }
 
-// Interface for objects that can be rendered
-export interface IRenderable {
+/**
+ * What the renderer draws from: a native terminal (GhosttyTerminal). Each
+ * frame draws exactly one view, the live native viewport or the frame a
+ * render hold captured, and acknowledges only that view's dirty state.
+ */
+export interface RenderSource {
+  /** The live native viewport and its scroll state. */
+  getRenderView(): NativeRenderView;
   /**
-   * Native visible viewport, distinct from the public active-buffer facade.
-   * When present the renderer draws it (and its `getScrollState()`) instead
-   * of stitching history from a scrollback provider.
+   * This source, or during a render hold (synchronized output, mode 2026)
+   * the frame captured when the hold began. Read on every frame, since it
+   * also releases a timed-out hold. A held frame is drawn only at the bottom
+   * of the viewport with no selection; otherwise the live view is drawn while
+   * the hold continues.
    */
-  getRenderView?(): IRenderable;
-  getScrollState?(): NativeScrollState;
-  getLine(y: number): GhosttyCell[] | null;
+  getPresentation(): this | HeldFrameView;
+  /** Whether the terminal has a selection now. Without it nothing is drawn selected. */
+  hasSelection(): boolean;
   /**
-   * `style`/`blinking`, when reported, override the renderer's cursor options.
-   * `wideTail` reports a cursor on a wide character's spacer tail; when absent
-   * the renderer derives it from the row.
-   * A native view also reports the viewport cell of the cursor (-1 while its
-   * row is not visible), independent of the terminal's cursor visibility.
+   * Selected columns (inclusive) of viewport row `y` of the live view, read
+   * from the native render state; undefined for a row without selected cells.
+   * Read only while `hasSelection()` is true, never for a held frame.
    */
-  getCursor(): {
-    x: number;
-    y: number;
-    visible: boolean;
-    style?: 'block' | 'bar' | 'underline';
-    blinking?: boolean;
-    wideTail?: boolean;
-    viewportX?: number;
-    viewportY?: number;
-  };
-  /**
-   * Terminal colors (RenderState colors). When present, the cursor uses the
-   * terminal's cursor color (configured or OSC 12), else its foreground, and a
-   * block cursor's text uses its background, unless the theme sets
-   * `cursorAccent`. Without it the cursor uses the theme's colors.
-   */
-  getColors?(): RenderViewColors;
-  getDimensions(): { cols: number; rows: number };
-  isRowDirty(y: number): boolean;
-  /** Returns true if a full redraw is needed (e.g., screen change) */
-  needsFullRedraw?(): boolean;
-  clearDirty(): void;
-  /**
-   * Get the full grapheme string for a cell at (row, col).
-   * For cells with grapheme_len > 0, this returns all codepoints combined.
-   * For simple cells, returns the single character.
-   */
-  getGraphemeString?(row: number, col: number): string;
-  /**
-   * What to draw instead of this buffer, if anything: during a render hold
-   * (synchronized output, mode 2026) the frame captured when the hold began.
-   * Displayed only at the bottom of the viewport with no selection, so a held
-   * frame is never mixed with live history rows or a live selection overlay
-   * (those views show the live screen while the hold continues).
-   */
-  getPresentation?(): IRenderable;
-  /** Optional captured history length on a presentation view. */
-  getScrollbackLength?(): number;
+  getRowSelection(y: number): SelectedColumns | undefined;
+  /** Live search highlights of viewport row `y`, current match first. */
+  getRowHighlights(y: number): readonly SearchHighlight[];
 }
 
-export interface IScrollbackProvider {
-  getScrollbackLine(offset: number): GhosttyCell[] | null;
-  getScrollbackLength(): number;
-  getScrollbackGraphemeString?(offset: number, col: number): string;
+/** Inclusive selected column range of one viewport row. */
+type SelectedColumns = { start: number; end: number };
+
+const NO_HIGHLIGHTS: readonly SearchHighlight[] = [];
+
+function sameColumns(a: SelectedColumns | null, b: SelectedColumns | null): boolean {
+  return a === b || (a !== null && b !== null && a.start === b.start && a.end === b.end);
+}
+
+function sameHighlights(a: readonly SearchHighlight[], b: readonly SearchHighlight[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return a.every(
+    (h, i) => h.start === b[i].start && h.end === b[i].end && h.selected === b[i].selected
+  );
 }
 
 // ============================================================================
@@ -121,7 +111,6 @@ export interface IScrollbackProvider {
 export interface RendererOptions {
   fontSize?: number; // Default: 15
   fontFamily?: string; // Default: 'monospace'
-  cursorStyle?: 'block' | 'underline' | 'bar'; // Default: 'block'
   cursorBlink?: boolean; // Default: false
   theme?: ITheme;
   devicePixelRatio?: number; // Default: window.devicePixelRatio
@@ -271,7 +260,7 @@ export class CanvasRenderer {
   private ctx: CanvasRenderingContext2D;
   private fontSize: number;
   private fontFamily: string;
-  private cursorStyle: 'block' | 'underline' | 'bar';
+  private readonly cellFonts: string[] = [];
   private cursorBlink: boolean;
   // Theme of the frame being drawn (all drawing reads this)
   private theme: Required<ITheme>;
@@ -282,10 +271,9 @@ export class CanvasRenderer {
   private themeInputs = new WeakMap<Required<ITheme>, ITheme>();
   // Theme each synchronized-output frame was captured with, pinned when the
   // theme changes while it is the active presentation (see setTheme)
-  private heldThemes = new WeakMap<IRenderable, Required<ITheme>>();
-  // Buffer last passed to render(), before any held presentation replaced it
-  // (currentBuffer may be a held view); setTheme asks it for the active capture
-  private sourceBuffer?: IRenderable;
+  private heldThemes = new WeakMap<HeldFrameView, Required<ITheme>>();
+  // setTheme asks the source (not a held view) for the active capture.
+  private source?: RenderSource;
   // Ratio the cell was measured for; render() follows the window's unless fixed
   private devicePixelRatio: number;
   private readonly followsWindowDevicePixelRatio: boolean;
@@ -314,18 +302,11 @@ export class CanvasRenderer {
   // Cursor cell of the last frame (see getFrameCursorCell)
   private frameCursorCell: { x: number; y: number } | null = null;
 
-  // Viewport tracking (for scrolling)
-  private lastViewportY: number = 0;
+  // Scrollbar overlay the last frame drew ('hidden' when none)
   private lastScrollbarState = '';
 
-  // Current buffer being rendered (for grapheme lookups)
-  private currentBuffer: IRenderable | null = null;
-  private currentHistory?: IScrollbackProvider;
-  private currentRowOffset = 0;
-  private currentHistoryLength = 0;
-
-  // Viewport lines of the frame being rendered (a band also draws the row below)
-  private frameLine?: (y: number) => GhosttyCell[] | null;
+  // Borrowed only for the duration of a synchronous paint.
+  private frame?: State;
 
   // Measured ink ascent per font and text (see mayReachRowAbove)
   private inkAscents = new Map<string, number>();
@@ -346,15 +327,33 @@ export class CanvasRenderer {
   // and outlined Powerline angles.
   private readonly downwardSprites = new Map<number, number[]>();
 
-  // Selection manager (for rendering selection)
-  private selectionManager?: SelectionManager;
-  // Cached selection coordinates for current render pass (viewport-relative)
-  private currentSelectionCoords: {
-    startCol: number;
-    startRow: number;
-    endCol: number;
-    endRow: number;
-  } | null = null;
+  private invalidated?: { start: number; end: number };
+
+  /** @internal Drop cached glyph metrics, placement and procedural sprites. */
+  clearGlyphCache(): void {
+    this.inkAscents.clear();
+    this.glyphPlacements.clear();
+    this.sprites.clear();
+  }
+
+  /** @internal A refresh requests presentation, not a mutation of VT dirty state. */
+  invalidateRows(start: number, end: number): void {
+    const pending = this.invalidated;
+    this.invalidated = pending
+      ? { start: Math.min(start, pending.start), end: Math.max(end, pending.end) }
+      : { start, end };
+  }
+
+  // Selected columns of each viewport row in the current render pass
+  private frameSelection: Array<SelectedColumns | null> = [];
+  // Selected columns each viewport row was last painted with, so a frame
+  // repaints rows whose highlight changed whichever view painted them last
+  // (live or held).
+  private paintedSelection: Array<SelectedColumns | null> = [];
+  // Search highlights of the current pass and those each row was last
+  // painted with, compared the same way.
+  private frameHighlights: Array<readonly SearchHighlight[]> = [];
+  private paintedHighlights: Array<readonly SearchHighlight[]> = [];
 
   // Link rendering state
   private hoveredHyperlinkId: number = 0;
@@ -381,7 +380,6 @@ export class CanvasRenderer {
     // Apply options
     this.fontSize = options.fontSize ?? 15;
     this.fontFamily = options.fontFamily ?? 'monospace';
-    this.cursorStyle = options.cursorStyle ?? 'block';
     this.cursorBlink = options.cursorBlink ?? false;
     this.theme = { ...DEFAULT_THEME, ...options.theme };
     this.themeInputs.set(this.theme, { ...options.theme });
@@ -427,6 +425,7 @@ export class CanvasRenderer {
    * like Ghostty sizes faces in physical pixels.
    */
   private measureFont(): CellMetrics {
+    this.cellFonts.length = 0;
     // Use an offscreen canvas for measurement
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d')!;
@@ -468,8 +467,18 @@ export class CanvasRenderer {
   // Color Conversion
   // ==========================================================================
 
+  // Adjacent glyphs commonly share a color. Retain just the last one so
+  // true-color output cannot grow the cache.
+  private lastRgb = -1;
+  private lastCss = '';
+
   private rgbToCSS(r: number, g: number, b: number): string {
-    return `rgb(${r}, ${g}, ${b})`;
+    const rgb = (r << 16) | (g << 8) | b;
+    if (rgb !== this.lastRgb) {
+      this.lastRgb = rgb;
+      this.lastCss = `rgb(${r}, ${g}, ${b})`;
+    }
+    return this.lastCss;
   }
 
   // ==========================================================================
@@ -508,73 +517,57 @@ export class CanvasRenderer {
   // ==========================================================================
 
   /**
-   * Render the terminal buffer to canvas.
+   * Draw one frame of `source`: its held frame or its live native viewport
+   * (see RenderSource.getPresentation), with the scrollbar overlay at
+   * `scrollbarOpacity` (0 hides it).
+   *
+   * `presented` is called once per successful pass, after drawing and before
+   * the drawn view's dirty state is acknowledged, with that view, also when
+   * no rows changed. It must not write, resize or re-enter the renderer; the
+   * view's rows are borrowed only for the call. A throw from drawing or from
+   * `presented` leaves the view unacknowledged.
    *
    * @returns The inclusive range of viewport rows repainted, or undefined when
    * the frame changed no rows.
    */
   public render(
-    buffer: IRenderable,
+    source: RenderSource,
     forceAll: boolean = false,
-    viewportY: number = 0,
-    scrollbackProvider?: IScrollbackProvider,
-    scrollbarOpacity: number = 1,
-    timestamp: number = performance.now()
+    scrollbarOpacity: number = 0,
+    timestamp: number = performance.now(),
+    presented?: (view: NativeRenderView | HeldFrameView, line: State['line']) => void
   ): { start: number; end: number } | undefined {
-    // Synchronized output: draw the held frame (every read below, including
-    // graphemes, cursor and dirty tracking, then comes from it).
-    let heldHistory: number | undefined;
-    let held = false;
-    const state = readState(buffer);
-    this.sourceBuffer = state.source;
-    const nativeViewport = state.scroll !== undefined;
-    if (state.scroll)
-      viewportY = Math.max(0, state.scroll.total - state.scroll.len - state.scroll.offset);
-    buffer = state.live;
-    // Advance the hold timeout even when a selection or history view needs live rows.
-    const presentation = state.source.getPresentation?.();
-    if (
-      presentation &&
-      presentation !== state.source &&
-      viewportY === 0 &&
-      !this.selectionManager?.hasSelection()
-    ) {
-      held = true;
-      heldHistory = presentation.getScrollbackLength?.();
-      buffer = presentation;
+    const state = readState(source);
+    this.source = source;
+    this.frame = state;
+    try {
+      return this.paint(state, forceAll, scrollbarOpacity, timestamp, presented);
+    } finally {
+      // A failed glyph or overlay must not retain the borrowed frame for retry.
+      this.frame = undefined;
+      this.frameCursor = null;
     }
+  }
+
+  private paint(
+    state: State,
+    forceAll: boolean,
+    scrollbarOpacity: number,
+    timestamp: number,
+    presented: ((view: NativeRenderView | HeldFrameView, line: State['line']) => void) | undefined
+  ): { start: number; end: number } | undefined {
+    const { view: buffer, held, viewportY, cursor, dims, scrollbackLength } = state;
 
     // Live frames use the latest theme; a held frame keeps the theme it was
     // captured with. Switching between them repaints every row.
-    const frameTheme = (held ? this.heldThemes.get(buffer) : undefined) ?? this.liveTheme;
+    const frameTheme = (held ? this.heldThemes.get(held) : undefined) ?? this.liveTheme;
     if (frameTheme !== this.theme) {
       this.theme = frameTheme;
       forceAll = true;
     }
 
-    // Store buffer reference for grapheme lookups in renderCell
-    this.currentBuffer = buffer;
-
-    // getCursor() calls update() internally to ensure fresh state.
-    // Multiple update() calls are safe - dirty state persists until clearDirty().
-    const cursor = buffer.getCursor();
-    const dims = buffer.getDimensions();
-    const scrollbackLength =
-      heldHistory ??
-      (state.scroll
-        ? state.scroll.total - state.scroll.len
-        : scrollbackProvider
-          ? scrollbackProvider.getScrollbackLength()
-          : 0);
-    // Smooth animation may be fractional, but cell/grid lookups always use the
-    // same whole-row boundary, including glyphs that overflow from a neighbor.
-    const rowOffset = nativeViewport ? 0 : Math.max(0, Math.floor(viewportY));
-    this.currentHistory = nativeViewport ? undefined : scrollbackProvider;
-    this.currentRowOffset = rowOffset;
-    this.currentHistoryLength = scrollbackLength;
-
     // Check if buffer needs full redraw (e.g., screen change between normal/alternate)
-    if (buffer.needsFullRedraw?.()) {
+    if (buffer.needsFullRedraw()) {
       forceAll = true;
     }
 
@@ -590,63 +583,38 @@ export class CanvasRenderer {
 
     if (needsResize) {
       this.resize(dims.cols, dims.rows);
+      this.paintedSelection = [];
+      this.paintedHighlights = [];
       forceAll = true; // Force full render after resize
     }
 
-    // A render view's dirty state covers viewport moves (native RenderState).
-    // A generic renderable is stitched from history, so a move repaints all.
-    if (!nativeViewport && viewportY !== this.lastViewportY) {
-      forceAll = true;
-      this.lastViewportY = viewportY;
-    }
-
+    // Viewport moves are covered by the view's dirty state (native
+    // RenderState), so only host presentation is tracked here.
     // The overlay is host presentation, not native dirty state. Repaint its old
     // pixels when opacity/range changes, including the last frame that hides it.
     // Hidden metadata cannot change pixels. A stable hidden key avoids overriding
     // native clean rows as output grows pinned history, but still differs from the
     // last visible key so the final hiding frame erases the old overlay.
     const scrollbarState =
-      scrollbackProvider && scrollbarOpacity > 0
+      scrollbackLength > 0 && scrollbarOpacity > 0
         ? `${viewportY}:${scrollbackLength}:${dims.rows}:${scrollbarOpacity}`
         : 'hidden';
-    if (scrollbarState !== this.lastScrollbarState) {
-      forceAll = true;
-      this.lastScrollbarState = scrollbarState;
-    }
-
-    // Lines for this frame, each fetched at most once (a band also reads the row below).
-    const lines: Array<GhosttyCell[] | null | undefined> = new Array(dims.rows);
-    this.frameLine = (y: number): GhosttyCell[] | null => {
-      if (y < 0 || y >= dims.rows) return null;
-      if (lines[y] === undefined) {
-        lines[y] = this.fetchLine(buffer, y, rowOffset, scrollbackProvider, scrollbackLength);
-      }
-      return lines[y] ?? null;
-    };
+    if (scrollbarState !== this.lastScrollbarState) forceAll = true;
 
     // The cursor this frame draws (renderer/cursor.ts). A reported style/blink
     // (the terminal's DECSCUSR state) wins over the options.
-    if (cursor.blinking !== undefined && cursor.blinking !== this.cursorBlink) {
+    if (cursor.blinking !== this.cursorBlink) {
       this.setCursorBlink(cursor.blinking);
     }
-    const inViewport = nativeViewport || viewportY === 0;
     // The preedit is placed on the cursor's viewport cell and drawn only while
     // that cell is visible, even if the cursor itself is hidden
     // (src/renderer/generic.zig:2698-2719 @58deb5f).
-    const cursorCell = nativeViewport
-      ? cursor.viewportX !== undefined && cursor.viewportY !== undefined
-        ? cursor.viewportX >= 0 && cursor.viewportY >= 0
-          ? { x: cursor.viewportX, y: cursor.viewportY }
-          : null
-        : cursor.visible
-          ? { x: cursor.x, y: cursor.y }
-          : null
-      : viewportY === 0
-        ? { x: cursor.x, y: cursor.y }
+    const cursorCell =
+      cursor.viewportX >= 0 && cursor.viewportY >= 0
+        ? { x: cursor.viewportX, y: cursor.viewportY }
         : null;
-    // The input method anchors on the cursor this frame shows, which is the
-    // held one during synchronized output.
-    this.frameCursorCell = cursorCell ?? { x: cursor.x, y: -1 };
+    const inViewport = cursorCell !== null;
+
     const preeditRange: PreeditPlacement | null =
       this.preedit && cursorCell && cursorCell.y < dims.rows && dims.cols > 0
         ? {
@@ -685,12 +653,15 @@ export class CanvasRenderer {
         inViewport,
         visible: cursor.visible,
         blinking: this.cursorBlink,
-        style: cursor.style ?? this.cursorStyle,
+        style: cursor.style,
       },
       { preedit: this.preedit !== null, focused: this.focused, blinkVisible }
     );
     // Preedit text replaces the cursor (vt-1.1.0 generic.zig 2782-2783).
-    const drawn = style && !this.preedit ? this.frameCursorFor(buffer, cursor, style) : null;
+    const drawn =
+      style && cursorCell && !this.preedit
+        ? this.frameCursorFor(buffer, cursorCell, cursor.wideTail, style)
+        : null;
     this.frameCursor = drawn;
     // The cursor is painted with its row band (see renderLine), so the bands of
     // its old and new rows repaint whenever it changes, with the bands above
@@ -702,31 +673,28 @@ export class CanvasRenderer {
       }
     }
 
-    // Check if we need to redraw selection-related lines
-    const hasSelection = this.selectionManager && this.selectionManager.hasSelection();
-    const selectionRows = new Set<number>();
-
-    // Cache selection coordinates for use during cell rendering
-    // This is used by isInSelection() to determine if a cell needs selection colors
-    this.currentSelectionCoords = hasSelection ? this.selectionManager!.getSelectionCoords() : null;
-
-    // Mark current selection rows for redraw (includes programmatic selections)
-    if (this.currentSelectionCoords) {
-      const coords = this.currentSelectionCoords;
-      for (let row = coords.startRow; row <= coords.endRow; row++) {
-        selectionRows.add(row);
-      }
+    // Selected columns and search highlights per viewport row: the render
+    // state's own selection spans (wide-character edges included) and the
+    // drawn view's highlights, independent of each other. Only rows whose
+    // overlay differs from what they were painted with repaint. A held frame
+    // is shown only without a selection and carries its own highlights.
+    const overlayRows = new Set<number>();
+    const spans: Array<SelectedColumns | null> = new Array(dims.rows).fill(null);
+    const highlights: Array<readonly SearchHighlight[]> = new Array(dims.rows);
+    const source = state.source;
+    if (!held && state.hasSelection) {
+      for (let y = 0; y < dims.rows; y++) spans[y] = source.getRowSelection(y) ?? null;
     }
-
-    // Always mark dirty selection rows for redraw (to clear old overlay)
-    if (this.selectionManager) {
-      const dirtyRows = this.selectionManager.getDirtySelectionRows();
-      if (dirtyRows.size > 0) {
-        for (const row of dirtyRows) {
-          selectionRows.add(row);
-        }
-        // Clear the dirty rows tracking after marking for redraw
-        this.selectionManager.clearDirtySelectionRows();
+    const highlighted = held ?? source;
+    for (let y = 0; y < dims.rows; y++) highlights[y] = highlighted.getRowHighlights(y);
+    this.frameSelection = spans;
+    this.frameHighlights = highlights;
+    for (let y = 0; y < dims.rows; y++) {
+      if (
+        !sameColumns(spans[y], this.paintedSelection[y] ?? null) ||
+        !sameHighlights(highlights[y], this.paintedHighlights[y] ?? NO_HIGHLIGHTS)
+      ) {
+        overlayRows.add(y);
       }
     }
 
@@ -737,10 +705,9 @@ export class CanvasRenderer {
       JSON.stringify(this.hoveredLinkRange) !== JSON.stringify(this.previousHoveredLinkRange);
 
     if (hyperlinkChanged) {
-      // Find rows containing the old or new hovered hyperlink
-      // Must check the correct buffer based on viewportY (scrollback vs screen)
+      // Find rows of the drawn view containing the old or new hovered hyperlink
       for (let y = 0; y < dims.rows; y++) {
-        const line = this.fetchLine(buffer, y, rowOffset, scrollbackProvider, scrollbackLength);
+        const line = state.line(y);
 
         if (line) {
           for (const cell of line) {
@@ -787,16 +754,14 @@ export class CanvasRenderer {
     if (forceAll) this.downwardSprites.clear();
     const changed: boolean[] = new Array(dims.rows).fill(false);
     for (let y = 0; y < dims.rows; y++) {
-      // When scrolled, always force render all lines since we're showing scrollback
-      changed[y] =
-        !nativeViewport && viewportY > 0
-          ? true
-          : forceAll || buffer.isRowDirty(y) || selectionRows.has(y) || hyperlinkRows.has(y);
+      changed[y] = forceAll || buffer.isRowDirty(y) || overlayRows.has(y) || hyperlinkRows.has(y);
     }
     for (const y of [...cursorRows, ...preeditRows]) {
       if (y >= 0 && y < dims.rows) changed[y] = true;
     }
     const repaint = changed.map((own, y) => own || changed[y + 1] === true);
+    const requested = this.invalidated;
+    if (requested) repaint.fill(true, requested.start, requested.end + 1);
 
     // Render each line
     let painted: { start: number; end: number } | undefined;
@@ -804,10 +769,13 @@ export class CanvasRenderer {
       if (!repaint[y]) {
         continue;
       }
-      const line = this.frameLine(y);
-      if (line) {
+      const line = state.line(y);
+      if (!line) repaint[y] = false;
+      else {
         const hadSpill = this.downwardSprites.delete(y);
         this.renderLine(line, y, dims.cols);
+        this.paintedSelection[y] = spans[y];
+        this.paintedHighlights[y] = highlights[y];
         // An unchanged row repainted for a neighbor draws the same overhang
         // that the band below already holds, so the repaint does not cascade.
         const spills = hadSpill || this.downwardSprites.has(y);
@@ -816,56 +784,40 @@ export class CanvasRenderer {
         else painted = { start: y, end: y };
       }
     }
-    this.frameLine = undefined;
-    this.frameCursor = null;
-    this.lastCursor = drawn;
 
-    // Selection highlighting is now integrated into renderCellBackground/renderCellText
-    // No separate overlay pass needed - this fixes z-order issues with complex glyphs
-
-    // Link underlines are drawn during cell rendering (see renderCell)
-
-    // Render scrollbar if scrolled or scrollback exists (with opacity for fade effect)
-    if (scrollbackProvider && scrollbarOpacity > 0) {
-      this.renderScrollbar(viewportY, scrollbackLength, dims.rows, scrollbarOpacity);
+    // Only composite over freshly painted bands. Unchanged rows already
+    // contain the overlay, and drawing it again would accumulate alpha.
+    if (painted && scrollbarState !== 'hidden') {
+      const ctx = this.ctx;
+      ctx.save();
+      try {
+        if (!repaint.every(Boolean)) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.beginPath();
+          for (let y = painted.start; y <= painted.end; y++) {
+            if (repaint[y]) ctx.rect(0, this.deviceY(y), this.canvas.width, this.cell.height);
+          }
+          ctx.clip();
+          ctx.setTransform(this.devicePixelRatio, 0, 0, this.devicePixelRatio, 0, 0);
+        }
+        this.renderScrollbar(viewportY, scrollbackLength, dims.rows, scrollbarOpacity);
+      } finally {
+        ctx.restore();
+      }
     }
 
+    // Report, then acknowledge, only the view that was successfully painted.
+    // In particular, a held paint must not clear live dirtiness or publish a
+    // live IME anchor.
+    presented?.(buffer, state.line);
+    buffer.clearDirty();
+    if (requested === this.invalidated) this.invalidated = undefined;
+    this.lastScrollbarState = scrollbarState;
+    this.frameCursorCell = cursorCell ?? { x: cursor.x, y: -1 };
+    this.lastCursor = drawn;
     this.lastPreeditKey = preeditKey;
     this.lastPreeditRow = preeditRange ? preeditRange.y : -1;
-    // ALWAYS clear dirty flags after rendering, regardless of forceAll.
-    // This is critical - if we don't clear after a full redraw, the dirty
-    // state persists and the next frame might not detect new changes properly.
-    buffer.clearDirty();
     return painted;
-  }
-
-  /** Fetch a viewport row from scrollback or the visible screen. */
-  private fetchLine(
-    buffer: IRenderable,
-    y: number,
-    viewportY: number,
-    scrollbackProvider: IScrollbackProvider | undefined,
-    scrollbackLength: number
-  ): GhosttyCell[] | null {
-    viewportY = Math.max(0, Math.floor(viewportY));
-    if (viewportY > 0) {
-      // Scrolled up - need to fetch from scrollback + visible screen
-      // When scrolled up N lines, we want to show:
-      // - Scrollback lines (from the end) + visible screen lines
-
-      // Check if this row should come from scrollback or visible screen
-      if (y < viewportY && scrollbackProvider) {
-        // This row is from scrollback (upper part of viewport)
-        // Get from end of scrollback buffer
-        // Defensive quantization for callers passing a fractional viewportY
-        const scrollbackOffset = scrollbackLength - Math.floor(viewportY) + y;
-        return scrollbackProvider.getScrollbackLine(scrollbackOffset);
-      }
-      // This row is from visible screen (lower part of viewport)
-      return buffer.getLine(y - Math.floor(viewportY));
-    }
-    // At bottom - fetch from visible screen
-    return buffer.getLine(y);
   }
 
   /**
@@ -930,7 +882,19 @@ export class CanvasRenderer {
     const preeditBg = this.preeditRange?.y === y ? this.preeditRange.bg : null;
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
-      if (cell.width === 0) continue; // Skip spacer cells for wide characters
+      if (cell.width === 0) {
+        // A spacer tail is covered by its wide character. A spacer head (a wide
+        // character wrapped to the next row) has no glyph, but Ghostty still
+        // paints its selected or highlighted background (generic.zig rebuildRow).
+        const tail = x > 0 && line[x - 1].width === 2;
+        const overlay = tail ? null : this.overlayBackground(x, y);
+        if (overlay && !this.underPreedit(cell, x, y)) {
+          const left = this.deviceX(x);
+          this.ctx.fillStyle = overlay;
+          this.ctx.fillRect(left, top, this.deviceX(x + 1) - left, bottom - top);
+        }
+        continue;
+      }
       if (this.underPreedit(cell, x, y)) {
         // Upstream draws no cell here, so the terminal's default background
         // shows (OSC 11 or reverse video included).
@@ -969,7 +933,7 @@ export class CanvasRenderer {
     // Restore the previous row's overhang after clearing this band's background.
     const spill = this.downwardSprites.get(y - 1);
     if (spill) {
-      const above = this.frameLine?.(y - 1);
+      const above = this.frame?.line(y - 1);
       if (above) {
         for (const x of spill) {
           this.renderCellText(above[x], x, y - 1, this.cursorTextColor(x, y - 1), above);
@@ -984,7 +948,7 @@ export class CanvasRenderer {
 
     // PASS 3: Tall glyphs of the row below that reach up into this band.
     // Ordinary text never overflows downward; only overshooting sprites do.
-    const below = this.frameLine?.(y + 1);
+    const below = this.frame?.line(y + 1);
     if (below) {
       for (let x = 0; x < below.length; x++) {
         const cell = below[x];
@@ -1043,7 +1007,7 @@ export class CanvasRenderer {
   private renderPreedit(placement: PreeditPlacement, underline: boolean): void {
     const preedit = this.preedit;
     if (!preedit) return;
-    const cols = this.currentBuffer?.getDimensions().cols ?? 0;
+    const cols = this.frame?.dims.cols ?? 0;
     const font = `${this.fontSize}px ${this.fontFamily}`;
     const cellY = this.deviceY(placement.y) / this.devicePixelRatio;
     const faceX = faceOffsetX(this.constraintMetrics());
@@ -1086,7 +1050,7 @@ export class CanvasRenderer {
   private preeditConstraintRow(placement: PreeditPlacement, cols: number): ConstraintCell[] {
     if (placement.constraintRow) return placement.constraintRow;
     const units = this.preedit!.cells.slice(placement.cellOffset);
-    const line = this.frameLine?.(placement.y);
+    const line = this.frame?.line(placement.y);
     const row: ConstraintCell[] = Array.from(
       { length: cols },
       (_, i) => line?.[i] ?? { codepoint: 0, width: 1 }
@@ -1118,27 +1082,24 @@ export class CanvasRenderer {
 
   /** CSS font for a cell's style. */
   private cellFont(cell: GhosttyCell): string {
-    let fontStyle = '';
-    if (cell.flags & CellFlags.ITALIC) fontStyle += 'italic ';
-    if (cell.flags & CellFlags.BOLD) fontStyle += 'bold ';
-    return `${fontStyle}${this.fontSize}px ${this.fontFamily}`;
+    const style = cell.flags & (CellFlags.BOLD | CellFlags.ITALIC);
+    const cached = this.cellFonts[style];
+    if (cached) return cached;
+    const italic = style & CellFlags.ITALIC ? 'italic ' : '';
+    const bold = style & CellFlags.BOLD ? 'bold ' : '';
+    const font = `${italic}${bold}${this.fontSize}px ${this.fontFamily}`;
+    this.cellFonts[style] = font;
+    return font;
   }
 
   /** Text drawn for a cell: its full grapheme cluster, or its single codepoint. */
   private cellText(cell: GhosttyCell, x: number, y: number): string {
     if (cell.grapheme_len > 0) {
-      // Fetch the cluster from exactly the row that supplied this cell, not
-      // the unrelated active row at the same on-canvas y coordinate.
-      const cluster =
-        y < this.currentRowOffset && this.currentHistory
-          ? this.currentHistory.getScrollbackGraphemeString?.(
-              this.currentHistoryLength - this.currentRowOffset + y,
-              x
-            )
-          : this.currentBuffer?.getGraphemeString?.(y - this.currentRowOffset, x);
+      // Fetch the cluster from the view that supplied this cell.
+      const cluster = this.frame?.grapheme(y, x);
       if (cluster !== undefined) return cluster;
     }
-    // Simple cell - single codepoint. A renderable may report any number; an
+    // Simple cell - single codepoint. A view may report any number; an
     // invalid one draws U+FFFD instead of throwing out of the frame.
     const codepoint = cell.codepoint;
     if (!codepoint) return ' ';
@@ -1291,14 +1252,14 @@ export class CanvasRenderer {
     const left = this.deviceX(x);
     const width = this.deviceX(x + cell.width) - left;
 
-    // Check if this cell is selected
-    const isSelected = this.isInSelection(x, y);
+    // Selection, then the current search match, then other matches replace
+    // the cell background (generic.zig rebuildRow precedence).
+    const overlay = this.overlayBackground(x, y);
 
-    if (isSelected) {
-      // Draw selection background (solid color, not overlay)
-      this.ctx.fillStyle = this.theme.selectionBackground;
+    if (overlay) {
+      this.ctx.fillStyle = overlay;
       this.ctx.fillRect(left, top, width, bottom - top);
-      return; // Selection background replaces cell background
+      return;
     }
 
     const inverse = (cell.flags & CellFlags.INVERSE) !== 0;
@@ -1333,19 +1294,19 @@ export class CanvasRenderer {
       return false;
     }
 
-    // Check if this cell is selected
-    const isSelected = this.isInSelection(x, y);
+    // Selection or search foreground, matching the background drawn for it.
+    const overlay = this.overlayForeground(x, y);
 
     // Set text style
     const font = this.cellFont(cell);
     this.ctx.font = font;
 
-    // Set text color - use override, selection foreground, or normal color
+    // Set text color - use override, overlay foreground, or normal color
     let textColor: string;
     if (colorOverride) {
       textColor = colorOverride;
-    } else if (isSelected) {
-      textColor = this.theme.selectionForeground;
+    } else if (overlay) {
+      textColor = overlay;
     } else if (cell.flags & CellFlags.INVERSE) {
       // When inverted, foreground becomes background
       textColor = this.rgbToCSS(cell.bg_r, cell.bg_g, cell.bg_b);
@@ -1526,49 +1487,49 @@ export class CanvasRenderer {
    * `cursor-text` configuration; its defaults do not.
    */
   private frameCursorFor(
-    buffer: IRenderable,
-    cursor: ReturnType<IRenderable['getCursor']>,
+    view: NativeRenderView | HeldFrameView,
+    cell: { x: number; y: number },
+    reportedWideTail: boolean | undefined,
     style: CursorStyle
   ): FrameCursor {
-    const line = this.frameLine?.(cursor.y) ?? null;
-    const wideTail = cursor.x > 0 && (cursor.wideTail ?? line?.[cursor.x - 1]?.width === 2);
-    const x = wideTail ? cursor.x - 1 : cursor.x;
+    const line = this.frame?.line(cell.y) ?? null;
+    // A frame captured away from the bottom has no render-state wide_tail.
+    const wideTail = cell.x > 0 && (reportedWideTail ?? line?.[cell.x - 1]?.width === 2);
+    const x = wideTail ? cell.x - 1 : cell.x;
     const cols = wideTail || line?.[x]?.width === 2 ? 2 : 1;
     const input = this.themeInputs.get(this.theme) ?? {};
-    const colors = buffer.getColors?.();
-    let fill = this.theme.cursor;
-    let text = this.theme.cursorAccent;
-    if (colors) {
-      // The terminal's cursor color (an opaque theme cursor or OSC 12), then a
-      // theme cursor the terminal could not take (e.g. translucent), then the
-      // foreground. The text under a block cursor is the theme's cursorAccent
-      // (cursor-text) or the background, which upstream draws at full opacity
-      // (see defaultCursorText for one the terminal could not take).
-      const fillRgb = colors.cursor
-        ? colors.cursor
-        : input.cursor !== undefined
-          ? this.resolveColor(input.cursor).rgb
-          : colors.foreground;
-      fill = colors.cursor
-        ? cssColor(colors.cursor)
-        : (input.cursor ?? cssColor(colors.foreground));
-      text =
-        input.cursorAccent ??
-        (colors.background
-          ? cssColor(colors.background)
-          : this.defaultCursorText(this.theme.background, fillRgb));
-    }
-    return { x, y: cursor.y, cols, style, fill, text };
+    const colors = view.getColors();
+    // The terminal's cursor color (an opaque theme cursor or OSC 12), then a
+    // theme cursor the terminal could not take (e.g. translucent), then the
+    // foreground. The text under a block cursor is the theme's cursorAccent
+    // (cursor-text) or the background, which upstream draws at full opacity
+    // (see defaultCursorText for one the terminal could not take).
+    const fillRgb = colors.cursor
+      ? colors.cursor
+      : input.cursor !== undefined
+        ? this.resolveColor(input.cursor).rgb
+        : colors.foreground;
+    const fill = colors.cursor
+      ? cssColor(colors.cursor)
+      : (input.cursor ?? cssColor(colors.foreground));
+    const text =
+      input.cursorAccent ??
+      (colors.background
+        ? cssColor(colors.background)
+        : this.defaultCursorText(this.theme.background, fillRgb));
+    return { x, y: cell.y, cols, style, fill, text };
   }
 
   /**
    * The preedit's colors: the terminal's default foreground and background
    * (upstream `state.colors`, generic.zig:2900-2904 and 1676-1680 @58deb5f),
-   * which follow OSC 10/11 and reverse video, else the theme's.
+   * which follow OSC 10/11 and reverse video. A null background leaves the
+   * row's theme fill.
    */
-  private preeditColors(buffer: IRenderable): Pick<PreeditPlacement, 'fg' | 'bg'> {
-    const colors = buffer.getColors?.();
-    if (!colors) return { fg: this.theme.foreground, bg: null };
+  private preeditColors(
+    view: NativeRenderView | HeldFrameView
+  ): Pick<PreeditPlacement, 'fg' | 'bg'> {
+    const colors = view.getColors();
     return {
       fg: cssColor(colors.foreground),
       bg: colors.background ? cssColor(colors.background) : null,
@@ -1678,9 +1639,11 @@ export class CanvasRenderer {
    * here (a capture pinned earlier keeps its older theme).
    */
   public setTheme(theme: ITheme): void {
-    const presentation = this.sourceBuffer?.getPresentation?.();
-    if (presentation && presentation !== this.sourceBuffer && !this.heldThemes.has(presentation)) {
-      this.heldThemes.set(presentation, this.liveTheme);
+    const source = this.source;
+    const presentation = source?.getPresentation();
+    if (presentation && presentation !== source) {
+      const held = presentation as HeldFrameView;
+      if (!this.heldThemes.has(held)) this.heldThemes.set(held, this.liveTheme);
     }
     this.liveTheme = { ...DEFAULT_THEME, ...(theme ?? {}) };
     this.themeInputs.set(this.liveTheme, { ...theme });
@@ -1734,13 +1697,6 @@ export class CanvasRenderer {
   }
 
   /**
-   * Update cursor style
-   */
-  public setCursorStyle(style: 'block' | 'underline' | 'bar'): void {
-    this.cursorStyle = style;
-  }
-
-  /**
    * Enable/disable cursor blinking
    */
   public setCursorBlink(enabled: boolean): void {
@@ -1772,37 +1728,21 @@ export class CanvasRenderer {
     const canvasHeight = this.canvas.height / this.devicePixelRatio;
     const canvasWidth = this.canvas.width / this.devicePixelRatio;
 
-    // Scrollbar dimensions
-    const scrollbarWidth = 8;
-    const scrollbarX = canvasWidth - scrollbarWidth - 4;
-    const scrollbarPadding = 4;
-    const scrollbarTrackHeight = canvasHeight - scrollbarPadding * 2;
-
-    // Always clear the scrollbar area first (fixes ghosting when fading out)
-    ctx.clearRect(scrollbarX - 2, 0, scrollbarWidth + 6, canvasHeight);
-    ctx.fillStyle = this.theme.background;
-    ctx.fillRect(scrollbarX - 2, 0, scrollbarWidth + 6, canvasHeight);
-
-    // Don't draw scrollbar if fully transparent or no scrollback
-    if (opacity <= 0 || scrollbackLength === 0) return;
-
-    // Calculate scrollbar thumb size and position
-    const totalLines = scrollbackLength + visibleRows;
-    const thumbHeight = Math.max(20, (visibleRows / totalLines) * scrollbarTrackHeight);
-
-    // Position: 0 = at bottom, scrollbackLength = at top
-    const scrollPosition = viewportY / scrollbackLength; // 0 to 1
-    const thumbY = scrollbarPadding + (scrollbarTrackHeight - thumbHeight) * (1 - scrollPosition);
-
-    // Draw scrollbar track (subtle background) with opacity
+    const geometry = scrollbarGeometry(
+      { width: canvasWidth, height: canvasHeight },
+      {
+        total: scrollbackLength + visibleRows,
+        len: visibleRows,
+        offset: scrollbackLength - viewportY,
+      }
+    );
+    if (!geometry) return;
+    const { left, right, top, track, thumbTop, thumbHeight } = geometry;
     ctx.fillStyle = `rgba(128, 128, 128, ${0.1 * opacity})`;
-    ctx.fillRect(scrollbarX, scrollbarPadding, scrollbarWidth, scrollbarTrackHeight);
-
-    // Draw scrollbar thumb with opacity
-    const isScrolled = viewportY > 0;
-    const baseOpacity = isScrolled ? 0.5 : 0.3;
+    ctx.fillRect(left, top, right - left, track);
+    const baseOpacity = viewportY > 0 ? 0.5 : 0.3;
     ctx.fillStyle = `rgba(128, 128, 128, ${baseOpacity * opacity})`;
-    ctx.fillRect(scrollbarX, thumbY, scrollbarWidth, thumbHeight);
+    ctx.fillRect(left, thumbTop, right - left, thumbHeight);
   }
   /**
    * Cell size in CSS pixels, for layout. Pixel sizes sent to the PTY use the
@@ -1847,52 +1787,51 @@ export class CanvasRenderer {
   }
 
   /**
-   * Get canvas element (needed by SelectionManager)
+   * Get canvas element
    */
   public getCanvas(): HTMLCanvasElement {
     return this.canvas;
   }
 
-  /**
-   * Set selection manager (for rendering selection)
-   */
-  public setSelectionManager(manager: SelectionManager): void {
-    this.selectionManager = manager;
-  }
-
-  /**
-   * Check if a cell at (x, y) is within the current selection.
-   * Uses cached selection coordinates for performance.
-   */
+  /** Whether the cell at viewport (x, y) is selected in the current render pass. */
   private isInSelection(x: number, y: number): boolean {
-    const sel = this.currentSelectionCoords;
-    if (!sel) return false;
-
-    const { startCol, startRow, endCol, endRow } = sel;
-
-    // Single line selection
-    if (startRow === endRow) {
-      return y === startRow && x >= startCol && x <= endCol;
-    }
-
-    // Multi-line selection
-    if (y === startRow) {
-      // First line: from startCol to end of line
-      return x >= startCol;
-    } else if (y === endRow) {
-      // Last line: from start of line to endCol
-      return x <= endCol;
-    } else if (y > startRow && y < endRow) {
-      // Middle lines: entire line is selected
-      return true;
-    }
-
-    return false;
+    const span = this.frameSelection[y];
+    return !!span && x >= span.start && x <= span.end;
   }
 
   /**
-   * Set the currently hovered hyperlink ID for rendering underlines
+   * The search match drawn at viewport (x, y) in the current pass. Callers
+   * pass a wide character's own column, so its spacer tail is covered too.
    */
+  private searchAt(x: number, y: number): SearchHighlight | undefined {
+    const highlights = this.frameHighlights[y];
+    if (!highlights?.length) return;
+    for (let i = 0; i < highlights.length; i++) {
+      const match = highlights[i];
+      if (x >= match.start && x <= match.end) return match;
+    }
+  }
+
+  private overlayBackground(x: number, y: number): string | null {
+    if (this.isInSelection(x, y)) return this.theme.selectionBackground;
+    const match = this.searchAt(x, y);
+    if (!match) return null;
+    return (match.selected ? SEARCH_COLORS.selected : SEARCH_COLORS.match).background;
+  }
+
+  private overlayForeground(x: number, y: number): string | null {
+    if (this.isInSelection(x, y)) return this.theme.selectionForeground;
+    const match = this.searchAt(x, y);
+    if (!match) return null;
+    return (match.selected ? SEARCH_COLORS.selected : SEARCH_COLORS.match).foreground;
+  }
+
+  /** @internal Current hover used for incremental overlay invalidation. */
+  getHoveredHyperlinkId(): number {
+    return this.hoveredHyperlinkId;
+  }
+
+  /** Set the currently hovered hyperlink ID for rendering underlines. */
   public setHoveredHyperlinkId(hyperlinkId: number): void {
     this.hoveredHyperlinkId = hyperlinkId;
   }
@@ -1935,6 +1874,8 @@ export class CanvasRenderer {
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
     this.ctx.fillStyle = this.theme.background;
     this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    this.paintedSelection = [];
+    this.paintedHighlights = [];
   }
 
   /**
@@ -1943,12 +1884,13 @@ export class CanvasRenderer {
   public dispose(): void {
     this.stopCursorBlink();
     // A retained renderer must not retain or query a freed native terminal
-    // through presentation/history views after its owner is disposed.
-    this.currentBuffer = null;
-    this.sourceBuffer = undefined;
-    this.currentHistory = undefined;
-    this.frameLine = undefined;
-    this.selectionManager = undefined;
+    // through its views after its owner is disposed.
+    this.frame = undefined;
+    this.source = undefined;
+    this.frameSelection = [];
+    this.paintedSelection = [];
+    this.frameHighlights = [];
+    this.paintedHighlights = [];
     this.heldThemes = new WeakMap();
   }
 }
