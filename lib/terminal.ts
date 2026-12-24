@@ -906,6 +906,7 @@ export class Terminal implements ITerminalCore {
   /**
    * Stop parsing at a native VT boundary. Resume with data.subarray(result.consumed).
    * Requesting `ground` while already there consumes zero bytes.
+   * On VTWriteError, resume at error.result.consumed rather than replaying the prefix.
    */
   writeUntil(data: Uint8Array, boundaries: readonly VTBoundary[]): VTWriteResult {
     this.assertOpen();

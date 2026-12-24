@@ -764,7 +764,7 @@ export class GhosttyTerminal {
    * drags and autoscroll ticks bump it once each time they install a range
    * that differs (native pin and rectangle equality, compared before
    * installation) from the one in place. Equal ranges, releases, cancelled
-   * gestures and searches never bump it; neither do changes the terminal
+   * gestures and highlight-only searches never bump it; neither do changes the terminal
    * makes on its own (content the selection follows, history pruning, screen
    * switches, RIS), which observers must read from the range itself.
    * Compare values before and after a call to learn whether it changed the
@@ -782,7 +782,8 @@ export class GhosttyTerminal {
 
   /**
    * @internal Create a find session. Finding steps through matches and
-   * scrolls them into view but never changes the selection; the session that
+   * scrolls them into view. Only the legacy addon opts into selecting a match
+   * and clearing its own selection on disposal. The session that
    * found last is highlighted (`getRowHighlights`) until it finds with an
    * empty needle or is disposed. Sessions end with the terminal: afterwards
    * `find` throws and `dispose` is a no-op.

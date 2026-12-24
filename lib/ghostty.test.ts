@@ -51,6 +51,23 @@ function withTerm<T>(
   }
 }
 
+test('mouse mode probes preserve the tracking encoder across mode changes', () => {
+  withTerm(10, 2, (term) => {
+    for (const [sequence, mode] of [
+      ['', 'none'],
+      ['\x1b[?9h', 'x10'],
+      ['\x1b[?1000h', 'vt200'],
+      ['\x1b[?1002h', 'drag'],
+      ['\x1b[?1003h', 'any'],
+      ['\x1b[?1000h\x1b[?1002h\x1b[?1002l', 'none'],
+    ] as const) {
+      term.write(sequence);
+      expect(term.mouseTrackingMode()).toBe(mode);
+      expect(term.hasMouseTracking()).toBe(mode !== 'none');
+    }
+  });
+});
+
 /** Row text as shown: spacers omitted, full clusters, blanks as spaces, trailing blanks trimmed. */
 function cellsText(cells: GhosttyCell[] | null, cluster: (x: number) => string): string {
   return (cells ?? [])
