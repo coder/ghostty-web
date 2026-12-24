@@ -613,6 +613,9 @@ export class Terminal implements ITerminalCore {
           }
         },
         focusReport: () => this.surface?.reportFocus(),
+        reset: () => {
+          this.currentTitle = '';
+        },
         resetCursorBlink: () => this.renderer?.resetCursorBlink(),
       });
       const requestRender = () => this.rendererThread?.wakeup();
