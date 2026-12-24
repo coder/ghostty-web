@@ -17,14 +17,76 @@
 /** Standard DOM events by name, so typed handlers (MouseEvent, ClipboardEvent, ...) fit. */
 export type BrowserSurfaceEventMap = HTMLElementEventMap & DocumentEventMap & WindowEventMap;
 
+/** Host attributes `prepareHost` sets; each is restored to its prior value or absence. */
+const HOST_ATTRIBUTES = ['tabindex', 'role', 'aria-label', 'aria-multiline', 'contenteditable'];
+/**
+ * Inline style longhands the surface owns on the host: the `outline` it removes and the
+ * `cursor` link hover changes. Longhands, so restoring never rewrites a neighbor.
+ */
+const HOST_STYLE = ['outline-color', 'outline-style', 'outline-width', 'cursor'];
+
 export class BrowserSurface {
   private listeners: Array<[EventTarget, string, EventListenerOrEventListenerObject, boolean]> = [];
   private isDisposed = false;
   private intersection?: IntersectionObserver;
   private unwatchResolution?: () => void;
+  private restoreHost?: () => void;
+  private owner?: BrowserSurface;
+  private readonly scopes = new Set<BrowserSurface>();
 
   get disposed(): boolean {
     return this.isDisposed;
+  }
+
+  /**
+   * Make `parent` the terminal's focusable editing target until disposal: focusable
+   * (unless it already has a tabindex), an ARIA multiline textbox, contenteditable so
+   * extensions such as Vimium leave its keys alone, and without a focus outline.
+   * Call before any other host mutation: `dispose()` restores every owned attribute
+   * and inline style longhand (including a hover cursor) to its value at this call,
+   * and removes a style attribute the host did not have. Other style changes are kept.
+   * Only the first call takes effect; ignored once disposed.
+   */
+  prepareHost(parent: HTMLElement): void {
+    if (this.isDisposed || this.restoreHost) return;
+    const { style } = parent;
+    const hadStyle = parent.hasAttribute('style');
+    const attributes = HOST_ATTRIBUTES.map((name) => [name, parent.getAttribute(name)] as const);
+    const properties = HOST_STYLE.map(
+      (name) => [name, style.getPropertyValue(name), style.getPropertyPriority(name)] as const
+    );
+    this.restoreHost = () => {
+      for (const [name, value] of attributes) {
+        if (value === null) parent.removeAttribute(name);
+        else parent.setAttribute(name, value);
+      }
+      for (const [name, value, priority] of properties) {
+        if (value) style.setProperty(name, value, priority);
+        else style.removeProperty(name);
+      }
+      if (!hadStyle && !style.cssText) parent.removeAttribute('style');
+    };
+    if (!parent.hasAttribute('tabindex')) parent.setAttribute('tabindex', '0');
+    parent.setAttribute('role', 'textbox');
+    parent.setAttribute('aria-label', 'Terminal input');
+    parent.setAttribute('aria-multiline', 'true');
+    parent.setAttribute('contenteditable', 'true');
+    style.outline = 'none';
+  }
+
+  /**
+   * A listener scope for a component borrowing this surface. Disposing the scope removes
+   * only its own listeners; disposing this surface disposes the scope too.
+   */
+  scope(): BrowserSurface {
+    const scope = new BrowserSurface();
+    if (this.isDisposed) {
+      scope.dispose();
+    } else {
+      scope.owner = this;
+      this.scopes.add(scope);
+    }
+    return scope;
   }
 
   /** `addEventListener`, removed again by `dispose()`. Ignored once disposed. */
@@ -98,6 +160,13 @@ export class BrowserSurface {
     watch();
   }
 
+  /** A transfer between the terminal's editing targets is not a blur. */
+  static focusStaysInside(parent: HTMLElement, event: FocusEvent): boolean {
+    const next = event.relatedTarget;
+    const NodeType = parent.ownerDocument?.defaultView?.Node ?? Node;
+    return next instanceof NodeType && parent.contains(next);
+  }
+
   /** Toolkit focus adapter: internal DOM transfers are not Surface focus changes. */
   observeFocus(parent: HTMLElement, changed: (focused: boolean) => void): void {
     if (this.isDisposed) return;
@@ -108,8 +177,7 @@ export class BrowserSurface {
     };
     this.listen(parent, 'focusin', () => changed(parent.ownerDocument.hasFocus()));
     this.listen(parent, 'focusout', (event) => {
-      const next = event.relatedTarget;
-      if (next instanceof Node && parent.contains(next)) return;
+      if (BrowserSurface.focusStaysInside(parent, event)) return;
       changed(false);
     });
     const view = parent.ownerDocument.defaultView;
@@ -120,10 +188,16 @@ export class BrowserSurface {
     changed(containsActiveElement() && parent.ownerDocument.hasFocus());
   }
 
-  /** Remove every listener registered through `listen`. Idempotent. */
+  /**
+   * Remove every listener registered through `listen` or a scope, then restore the
+   * host prepared by `prepareHost`. Idempotent.
+   */
   dispose(): void {
     if (this.isDisposed) return;
     this.isDisposed = true;
+    this.owner?.scopes.delete(this);
+    this.owner = undefined;
+    for (const scope of [...this.scopes]) scope.dispose();
     this.intersection?.disconnect();
     this.intersection = undefined;
     this.unwatchResolution?.();
@@ -133,5 +207,8 @@ export class BrowserSurface {
     for (const [target, type, listener, capture] of listeners) {
       target.removeEventListener(type, listener, capture);
     }
+    const restoreHost = this.restoreHost;
+    this.restoreHost = undefined;
+    restoreHost?.();
   }
 }

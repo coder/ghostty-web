@@ -33,6 +33,7 @@ import type {
   ITerminalOptions,
   IUnicodeVersionProvider,
 } from './interfaces';
+import { Surface } from './legacy-surface';
 import { LinkDetector } from './link-detector';
 import { isBuiltInLink } from './providers/link-activation';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
@@ -42,7 +43,6 @@ import { cellAt } from './renderer/geometry';
 import { Preedit } from './renderer/preedit';
 import { RendererThread } from './renderer/thread';
 import { SelectionManager } from './selection-manager';
-import { Surface } from './surface';
 import { Termio } from './termio/termio';
 import type { ILink, ILinkProvider } from './types';
 import type { ProgramStatus, ProgressReport, WindowResizeRequest } from './vt/reports';
