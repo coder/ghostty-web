@@ -220,6 +220,7 @@ type BrowserInputOptions = {
   inputElement?: HTMLElement;
 
   onKey?(key: IKeyEvent): void;
+  /** Return false on keydown or keyup to leave the event to the host, as in xterm. */
   customKeyEventHandler?(event: KeyboardEvent): boolean;
   /** Raw X10 mouse bytes, one code unit per byte; false when no host takes them. */
   onBinary?(data: string): boolean;
@@ -428,8 +429,11 @@ export class BrowserInput {
     }
 
     if (this.customKeyEventHandler?.(event) === false) {
-      // Declining a printable key must not send its subsequent beforeinput.
-      if (Array.from(event.key).length === 1) this.recordKeyDownData(event.key);
+      // The browser may still deliver an editing event for a declined key.
+      if (event.key === 'Enter') this.recordKeyDownData('\r');
+      else if (event.key === 'Backspace') this.recordKeyDownData('\x7F');
+      else if (event.key === 'Delete') this.recordKeyDownData('\x1B[3~');
+      else if (Array.from(event.key).length === 1) this.recordKeyDownData(event.key);
       return;
     }
 

@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'bun:test';
 import { Ghostty } from '../ghostty';
+import { CanvasRenderer } from '../renderer';
 import { Surface } from '../surface';
 import { BrowserInput } from './input';
+import { BrowserSelection } from './selection';
 import { BrowserSurface } from './surface';
 
 const hostState = (host: HTMLElement) => ({
@@ -140,6 +142,49 @@ describe('BrowserSurface', () => {
     expect(calls).toEqual([]);
   });
 
+  test('disposing selection stops context-menu edits without removing other listeners', async () => {
+    const terminal = (await Ghostty.load()).createTerminal(20, 4);
+    const core = new Surface(terminal, {
+      disposed: () => false,
+      scrollChanged() {},
+      activity() {},
+      queueRender() {},
+      inputEnabled: () => true,
+      data() {},
+    });
+    const canvas = document.createElement('canvas');
+    const renderer = new CanvasRenderer(canvas, {});
+    const textarea = document.createElement('textarea');
+    const owner = new BrowserSurface();
+    let menus = 0;
+    owner.listen(canvas, 'contextmenu', () => menus++);
+    const selection = new BrowserSelection(
+      core,
+      renderer,
+      textarea,
+      owner,
+      () => {},
+      () => {}
+    );
+    const menu = () => canvas.dispatchEvent(new MouseEvent('contextmenu', { button: 2 }));
+    try {
+      textarea.value = 'before';
+      menu();
+      expect(textarea.value).toBe('');
+      selection.dispose();
+      textarea.value = 'after';
+      menu();
+      expect(textarea.value).toBe('after');
+      expect(menus).toBe(2);
+    } finally {
+      selection.dispose();
+      owner.dispose();
+      renderer.dispose();
+      core.dispose();
+      terminal.free();
+    }
+  });
+
   test('BrowserInput on a shared surface leaves the host and the surface to their owner', async () => {
     const ghostty = await Ghostty.load();
     const host = document.createElement('div');
@@ -161,6 +206,8 @@ describe('BrowserSurface', () => {
       ghostty,
       container: host,
       listeners: surface,
+      inputElement: host,
+      customKeyEventHandler: () => false,
       surface: core,
       mouseConfig: {
         getCellDimensions: () => ({ width: 10, height: 20 }),
@@ -169,6 +216,16 @@ describe('BrowserSurface', () => {
     });
     try {
       expect(hostState(host)).toEqual(prepared);
+      for (const [key, inputType] of [
+        ['Enter', 'insertParagraph'],
+        ['Enter', 'insertLineBreak'],
+        ['Backspace', 'deleteContentBackward'],
+        ['Delete', 'deleteContentForward'],
+      ]) {
+        host.dispatchEvent(new KeyboardEvent('keydown', { key, code: key }));
+        host.dispatchEvent(new InputEvent('beforeinput', { inputType, cancelable: true }));
+      }
+      expect(sent).toEqual([]);
       const paste = () => {
         const event = new Event('paste', { bubbles: true, cancelable: true });
         Object.defineProperty(event, 'clipboardData', {
