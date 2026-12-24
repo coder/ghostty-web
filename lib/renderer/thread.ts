@@ -41,6 +41,10 @@ export interface FrameScheduler {
 export interface RendererThreadOptions {
   /** Frame source; injectable for deterministic tests. Default: the global rAF. */
   scheduler?: FrameScheduler;
+  /** Visual deadlines after a successful draw, in the rAF timebase. */
+  deadlines?(timestamp: number): readonly number[];
+  /** Publish observations only on scheduled frames, outside the draw. */
+  afterFrame?(): void;
 }
 
 /** Global rAF, looked up per call so environments that replace it later are honored. */
@@ -50,7 +54,7 @@ const animationFrameScheduler: FrameScheduler = {
 };
 
 export class RendererThread {
-  private readonly draw: FrameCallback;
+  private full = false;
   private readonly scheduler: FrameScheduler;
   private timer?: ReturnType<typeof setTimeout>;
   private state: 'stopped' | 'running' | 'disposed' = 'stopped';
@@ -60,8 +64,10 @@ export class RendererThread {
   private armedToken: object | null = null;
   private armedHandle: number | undefined;
 
-  constructor(draw: FrameCallback, options: RendererThreadOptions = {}) {
-    this.draw = draw;
+  constructor(
+    private readonly draw: (timestamp: number, full: boolean) => void,
+    private readonly options: RendererThreadOptions = {}
+  ) {
     this.scheduler = options.scheduler ?? animationFrameScheduler;
   }
 
@@ -92,6 +98,18 @@ export class RendererThread {
   wakeup(): void {
     if (this.state !== 'running') return;
     this.arm();
+  }
+
+  /** Request full damage, including when hidden until the next start. */
+  requestRedraw(): void {
+    this.full = true;
+    this.wakeup();
+  }
+
+  /** Synchronous echo and resize paints share the scheduled execution path.
+   * A resize pauses scheduling but can still draw before restarting it. */
+  drawNow(force = false): void {
+    if (!this.disposed) this.execute(performance.now(), force, false, false);
   }
 
   /** Replace the next visual deadline (performance.now() timebase; Infinity for idle). */
@@ -161,20 +179,30 @@ export class RendererThread {
     if (this.armedToken !== token || this.state !== 'running') return;
     this.armedToken = null;
     this.armedHandle = undefined;
-    const generation = this.generation;
+    this.execute(timestamp, false, true, retry);
+  }
 
+  private execute(timestamp: number, force: boolean, scheduled: boolean, retry: boolean): void {
+    const generation = this.generation;
+    const full = force || this.full;
+    this.full = false;
     try {
-      this.draw(timestamp);
+      this.draw(timestamp, full);
+      if (generation !== this.generation) return;
+      if (this.options.deadlines) this.wakeupAt(Math.min(...this.options.deadlines(timestamp)));
     } catch (error) {
+      this.full = true;
       // A wakeup or restart during draw already owns the next frame.
       if (!retry && this.running && this.generation === generation) {
         try {
-          this.arm(true);
+          this.arm(scheduled);
         } catch {
           // Preserve the draw error even when scheduling failed too.
         }
       }
       throw error;
     }
+    // Publication errors cannot invalidate an already acknowledged frame.
+    if (scheduled) this.options.afterFrame?.();
   }
 }
