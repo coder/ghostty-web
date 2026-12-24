@@ -49,6 +49,7 @@ const expectedExports = [
   'Terminal',
   'UnderlineStyle',
   'UrlRegexProvider',
+  'VTWriteError',
   'getGhostty',
   'init',
 ].sort();
