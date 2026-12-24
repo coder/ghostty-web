@@ -33,18 +33,10 @@
  *   4px track padding, 20px minimum thumb, all in CSS pixels of the canvas box.
  */
 
-/** Scrollbar state read from the native terminal (`terminal.Scrollbar` + screen). */
-export interface ScrollbarSnapshot {
-  /** Rows in history plus the active area. */
-  total: number;
-  /** First visible row, from the top of history. */
-  offset: number;
-  /** Visible rows. */
-  len: number;
-  /** Viewport follows new output (pinned to the bottom). */
-  following: boolean;
-  screen: 'primary' | 'alternate';
-}
+import { scrollbarGeometry } from '../renderer/geometry';
+import type { NativeScrollState } from '../vt/types';
+
+export type ScrollbarSnapshot = NativeScrollState;
 
 export interface SurfaceScrollbarOptions {
   canvas: HTMLCanvasElement;
@@ -58,10 +50,6 @@ export interface SurfaceScrollbarOptions {
   clock?: () => number;
 }
 
-const WIDTH = 8;
-const RIGHT_INSET = 4;
-const TRACK_PADDING = 4;
-const MIN_THUMB = 20;
 const FADE_MS = 200;
 const HIDE_DELAY_MS = 1500;
 
@@ -76,17 +64,6 @@ interface Drag {
   lastClientY: number;
   /** Sub-row movement not yet applied, in rows (positive = toward the bottom). */
   remainder: number;
-}
-
-interface Geometry {
-  history: number;
-  /** Canvas-relative bounds and track metrics in CSS pixels. */
-  left: number;
-  right: number;
-  track: number;
-  thumbTop: number;
-  thumbHeight: number;
-  travel: number;
 }
 
 const isPointerEvent = (e: MouseEvent): e is PointerEvent => e.type.startsWith('pointer');
@@ -213,26 +190,6 @@ export class SurfaceScrollbar {
     this.listeners.push([target, type, listener as EventListener, capture]);
   }
 
-  private geometry(snapshot: ScrollbarSnapshot): Geometry | null {
-    const history = snapshot.total - snapshot.len;
-    if (!(history > 0)) return null;
-    const rect = this.canvas.getBoundingClientRect();
-    const track = rect.height - TRACK_PADDING * 2;
-    const thumbHeight = Math.max(MIN_THUMB, (snapshot.len / snapshot.total) * track);
-    const travel = track - thumbHeight;
-    const offset = clamp(snapshot.offset, 0, history);
-    const right = rect.width - RIGHT_INSET;
-    return {
-      history,
-      left: right - WIDTH,
-      right,
-      track,
-      thumbTop: TRACK_PADDING + travel * (offset / history),
-      thumbHeight,
-      travel,
-    };
-  }
-
   /** Swallow a scrollbar press so selection, focus and mouse reporting never see it. */
   private consume(e: MouseEvent): void {
     e.preventDefault(); // for pointerdown this also suppresses compatibility mouse events
@@ -268,9 +225,9 @@ export class SurfaceScrollbar {
 
     const snapshot = this.read();
     if (this.disposed || this.drag) return;
-    const geometry = this.geometry(snapshot);
-    if (!geometry) return;
     const rect = this.canvas.getBoundingClientRect();
+    const geometry = scrollbarGeometry(rect, snapshot);
+    if (!geometry) return;
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     if (x < geometry.left || x > geometry.right) return;
@@ -284,7 +241,7 @@ export class SurfaceScrollbar {
     } else if (geometry.track > 0) {
       // Track click: jump so the click position maps onto the scroll range. Rounded from
       // the bottom like the pre-migration Terminal handler, so ties land on the same row.
-      const fromBottom = 1 - (y - TRACK_PADDING) / geometry.track;
+      const fromBottom = 1 - (y - geometry.top) / geometry.track;
       const rowsFromBottom = clamp(Math.round(fromBottom * geometry.history), 0, geometry.history);
       const row = geometry.history - rowsFromBottom;
       if (row !== snapshot.offset) this.scrollToRow(row);
@@ -335,7 +292,7 @@ export class SurfaceScrollbar {
 
     const snapshot = this.read();
     if (this.drag !== drag) return;
-    const geometry = this.geometry(snapshot);
+    const geometry = scrollbarGeometry(this.canvas.getBoundingClientRect(), snapshot);
     if (!geometry || geometry.travel <= 0) {
       drag.remainder = 0;
       return;

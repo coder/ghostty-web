@@ -43,6 +43,8 @@ export interface ITerminalOptions {
 
   // Phase 1 additions
   convertEol?: boolean; // Convert \n to \r\n (default: false)
+  /** Follow the prompt when receiving user input. Defaults to true. */
+  scrollOnUserInput?: boolean;
   disableStdin?: boolean; // Disable keyboard input (default: false)
   /** Opt in to ConPTY key records when DEC mode 9001 is set. Kitty takes precedence. Default: false. */
   win32InputMode?: boolean;
@@ -78,10 +80,19 @@ export interface ITerminalOptions {
    */
   copyOnSelect?: boolean;
   /**
+   * Send Ctrl+V for image-only paste when the application shares the browser's
+   * system clipboard. Off by default. Does not transfer images to a remote PTY.
+   */
+  sendCtrlVOnImagePaste?: boolean;
+  /**
    * Focus the terminal when open() runs. Set false to leave focus where it is;
    * focus() and pointer input still focus the terminal. Default: true.
    */
   autoFocus?: boolean;
+
+  /** Expose the presented viewport as read-only text for assistive technology.
+   * Off by default. Use Terminal.focusAccessibility() to navigate and copy. */
+  screenReaderMode?: boolean;
 
   // Scrolling options
   /** @deprecated Logical scrolling now follows Ghostty immediately. Retained for source compatibility; no easing is applied. */
