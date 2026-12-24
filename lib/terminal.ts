@@ -23,7 +23,6 @@ import type { Ghostty, GhosttyCell, GhosttyTerminal, GhosttyTerminalConfig } fro
 import { getGhostty } from './index';
 import { InputHandler, type MouseTrackingConfig, shiftBypassesMouse } from './input-handler';
 import type {
-  IBufferNamespace,
   IBufferRange,
   IDisposable,
   IEvent,
@@ -60,7 +59,7 @@ export class Terminal implements ITerminalCore {
   public textarea?: HTMLTextAreaElement;
 
   // Buffer API (xterm.js compatibility)
-  public readonly buffer: IBufferNamespace;
+  public readonly buffer: BufferNamespace;
 
   // Unicode API (xterm.js compatibility)
   public readonly unicode: IUnicodeVersionProvider = {
@@ -614,6 +613,7 @@ export class Terminal implements ITerminalCore {
         focusReport: () => this.surface?.reportFocus(),
         reset: () => {
           this.currentTitle = undefined;
+          this.buffer.sync(true);
         },
         resetCursorBlink: () => this.renderer?.resetCursorBlink(),
       });
@@ -933,7 +933,13 @@ export class Terminal implements ITerminalCore {
     if (!this.isDisposed) {
       this.linkDetector?.invalidateCache();
       try {
-        this.surface!.sync();
+        this.buffer.sync();
+      } catch (error) {
+        if (!failed) firstError = error;
+        failed = true;
+      }
+      try {
+        this.surface?.sync();
       } catch (error) {
         if (!failed) {
           failed = true;
@@ -1411,6 +1417,7 @@ export class Terminal implements ITerminalCore {
     }
 
     this.isDisposed = true;
+    this.buffer.dispose();
     this.isOpen = false;
     this.snapshotOptions = undefined;
 

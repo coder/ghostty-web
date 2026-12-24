@@ -66,6 +66,10 @@ export type {
   IDisposable,
   IEvent,
   IBufferRange,
+  IBufferNamespace,
+  IBuffer,
+  IBufferLine,
+  IBufferCell,
   IKeyEvent,
   IUnicodeVersionProvider,
 } from './interfaces';
