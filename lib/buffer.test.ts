@@ -544,6 +544,26 @@ describe('BufferNamespace over the native screens', () => {
     });
   });
 
+  test('a one-shot buffer listener does not skip the next listener', async () => {
+    await native((ns, write) => {
+      const screens: string[] = [];
+      const once = ns.onBufferChange(() => once.dispose());
+      ns.onBufferChange((buffer) => screens.push(buffer.type));
+      write('\x1b[?1049h');
+      expect(screens).toEqual(['alternate']);
+    });
+  });
+
+  test('a held line reflects content lost when the alternate screen shrinks and grows', async () => {
+    await session({ cols: 12, rows: 4 }, (term) => {
+      term.write('\x1b[?1049habcdefghij');
+      const line = term.buffer.active.getLine(0)!;
+      term.resize(5, 4);
+      term.resize(12, 4);
+      expect(line.translateToString(true)).toBe('abcde');
+    });
+  });
+
   test('a line view rereads its row after a write and keeps it while inactive', async () => {
     await native((ns, write) => {
       write('old');

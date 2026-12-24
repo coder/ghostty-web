@@ -90,6 +90,7 @@ export class BufferNamespace implements IBufferNamespace, IDisposable {
   /** The screen active at the last sync(). */
   private syncedType: BufferType = 'normal';
   private writeGeneration = 0;
+  private notificationGeneration = 0;
 
   constructor(private readonly source: BufferSource) {
     this.normalBuffer = new Buffer(this, 'normal');
@@ -135,10 +136,13 @@ export class BufferNamespace implements IBufferNamespace, IDisposable {
     const type = this.activeType;
     if (type === this.syncedType && !reset) return;
     this.syncedType = type;
-    this.bufferChangeEmitter.fire(this.active);
+    // A nested screen change supersedes this notification; an ordinary write does not.
+    const generation = ++this.notificationGeneration;
+    this.bufferChangeEmitter.fire(this.active, () => generation === this.notificationGeneration);
   }
 
   dispose(): void {
+    this.notificationGeneration++;
     this.bufferChangeEmitter.dispose();
   }
 

@@ -1079,6 +1079,7 @@ export class Terminal implements ITerminalCore {
     };
     try {
       this.wasmTerm!.resize(cols, rows);
+      this.buffers.invalidate();
       this.linkDetector?.invalidateCache();
       this.cols = cols;
       this.rows = rows;
