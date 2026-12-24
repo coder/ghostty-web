@@ -537,6 +537,14 @@ export class CanvasRenderer {
     timestamp: number = performance.now(),
     presented?: (view: NativeRenderView | HeldFrameView, line: State['line']) => void
   ): { start: number; end: number } | undefined {
+    if (
+      typeof timestamp !== 'number' ||
+      (presented !== undefined && typeof presented !== 'function')
+    ) {
+      throw new TypeError(
+        'Expected render(source, forceAll, scrollbarOpacity, timestamp, presented)'
+      );
+    }
     const state = readState(source);
     this.source = source;
     this.frame = state;

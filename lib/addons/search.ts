@@ -12,7 +12,8 @@ export interface ISearchResult {
 /**
  * Literal UTF-8 search of Ghostty's active screen and its scrollback. ASCII
  * letters match case-insensitively. Each step synchronously catches up with
- * terminal changes, wraps at the ends and selects just the current match.
+ * terminal changes and wraps at the ends. All visible matches are highlighted
+ * until clear or disposal, independently of the current match's selection.
  */
 export class SearchAddon implements ITerminalAddon {
   private terminal?: Terminal | null;
