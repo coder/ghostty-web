@@ -10,6 +10,7 @@ import type { BrowserSurface } from './surface';
 export class BrowserSelection {
   private pointer?: MouseEvent;
   private autoScrollInterval?: ReturnType<typeof setInterval>;
+  private readonly listeners: BrowserSurface;
   private readonly clipboard: SelectionClipboard;
   // Pending context-menu restore (timer + one-shot listeners), cancelled on dispose()
   private contextMenuTimeout: ReturnType<typeof setTimeout> | null = null;
@@ -19,11 +20,12 @@ export class BrowserSelection {
     private readonly surface: Surface,
     private readonly renderer: CanvasRenderer,
     private readonly textarea: HTMLTextAreaElement,
-    private readonly listeners: BrowserSurface,
+    listeners: BrowserSurface,
     private readonly requestRender: () => void,
     copied: (current: () => boolean) => void
   ) {
     this.clipboard = new SelectionClipboard({ document: textarea.ownerDocument, copied });
+    this.listeners = listeners.scope();
     this.attachEventListeners();
   }
 
@@ -35,6 +37,7 @@ export class BrowserSelection {
   }
 
   dispose(): void {
+    this.listeners.dispose();
     this.clipboard.dispose();
     this.stopCapture();
     this.cancelContextMenuReset();
