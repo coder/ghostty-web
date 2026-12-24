@@ -85,7 +85,7 @@ export interface NativeSearch {
     needle: string,
     direction: 'next' | 'previous'
   ): { resultIndex: number; resultCount: number } | null;
-  /** Free the session and remove its highlights. Idempotent, also after the terminal is freed. */
+  /** Free the session and remove highlights. Returns true if it also cleared an owned selection. */
   dispose(): boolean | undefined;
 }
 

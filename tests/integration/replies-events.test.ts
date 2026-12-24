@@ -242,6 +242,8 @@ describe('bell and title events', () => {
       term.reset();
       term.write('\x1b]2;kept\x07');
       expect(log.filter((e) => e === 'title:kept')).toHaveLength(3);
+      term.write('\x1bc\x1b]2;\x07');
+      expect(log.at(-1)).toBe('title:');
     }));
 
   test('two terminals on one instance report only their own events', () => {
