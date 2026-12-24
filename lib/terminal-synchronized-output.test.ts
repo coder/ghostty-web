@@ -43,7 +43,7 @@ async function session(body: (s: Session) => void | Promise<void>): Promise<void
     };
     const paint = (force = false) => {
       painted = new Map();
-      term.renderer!.render(term.wasmTerm!, force, term.getViewportY(), term, 0);
+      term.renderer!.render(term.wasmTerm!, force, 0);
       return painted;
     };
     paint(true);
@@ -89,10 +89,10 @@ test('a held frame keeps its scrollbar history length while the public history r
       lengths.push(history);
       original(viewport, history, rows, opacity);
     };
-    term.renderer!.render(term.wasmTerm!, true, 0, term, 1);
+    term.renderer!.render(term.wasmTerm!, true, 1);
     expect(lengths).toEqual([capturedHistory]);
     term.write('\x1b[?2026l');
-    term.renderer!.render(term.wasmTerm!, true, 0, term, 1);
+    term.renderer!.render(term.wasmTerm!, true, 1);
     expect(lengths.at(-1)).toBe(term.getScrollbackLength());
   });
 });

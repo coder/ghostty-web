@@ -50,7 +50,7 @@ async function open(options: ITerminalOptions = {}) {
   const render = renderer.render.bind(renderer);
   const draws: Array<{ full: boolean; opacity: number }> = [];
   renderer.render = (...args) => {
-    draws.push({ full: !!args[1], opacity: args[4]! });
+    draws.push({ full: !!args[1], opacity: args[2]! });
     return render(...args);
   };
   const frame = (timestamp = now) => {
@@ -74,6 +74,31 @@ async function open(options: ITerminalOptions = {}) {
     deadlines: () => [...timers.values()].map((t) => t.at),
   };
 }
+
+test('ending a search repaints highlights without disturbing a newer selection', async () => {
+  const { term, frame, draws } = await open();
+  term.write('match other');
+  const search = new SearchAddon();
+  term.loadAddon(search);
+  let changes = 0;
+  term.onSelectionChange(() => changes++);
+  for (const end of [
+    () => search.clear(),
+    () => search.findNext('missing'),
+    () => search.dispose(),
+  ]) {
+    expect(search.findNext('match')).toBe(true);
+    term.select(6, 0, 5);
+    frame();
+    const before = changes;
+    draws.length = 0;
+    end();
+    frame();
+    expect(draws).toHaveLength(1);
+    expect(term.getSelection()).toBe('other');
+    expect(changes).toBe(before);
+  }
+});
 
 test('idle frames and input alone do not draw; output, selection and search wake once', async () => {
   const { term, host, draws, frame, frames, deadlines } = await open();
@@ -180,7 +205,7 @@ test('a failed immediate paint is repaired by a bounded number of frames', async
   renderer.render = (...args) => {
     if (failures > 0) {
       failures--;
-      draws.push({ full: !!args[1], opacity: args[4]! });
+      draws.push({ full: !!args[1], opacity: args[2]! });
       throw new Error('paint failed');
     }
     return paint(...args);

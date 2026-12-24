@@ -298,7 +298,7 @@ describe('runtime theme', () => {
    * Paint one frame like the render loop (incremental unless `force`, at the
    * current viewport) and return every color filled (rects and text).
    */
-  function painter(term: Terminal): (force?: boolean) => Set<string> {
+  function painter(term: Terminal): (forceOrAction?: boolean | (() => void)) => Set<string> {
     const ctx = (term.renderer as unknown as { ctx: Record<string, unknown> }).ctx;
     const seen = new Set<string>();
     for (const op of ['fillRect', 'fillText']) {
@@ -310,9 +310,10 @@ describe('runtime theme', () => {
         return original.apply(ctx, args);
       };
     }
-    return (force = false) => {
+    return (forceOrAction = false) => {
       seen.clear();
-      term.renderer!.render(term.wasmTerm!, force, term.getViewportY(), term, 0);
+      if (typeof forceOrAction === 'function') forceOrAction();
+      else term.renderer!.render(term.wasmTerm!, forceOrAction, 0);
       return new Set(seen);
     };
   }
@@ -373,8 +374,12 @@ describe('runtime theme', () => {
     term.options.theme = HOLD_B;
     term.select(0, 0, 1); // a live frame in between
     expect(themeOf(paint(), HOLD_B, [HOLD_A, HOLD_C])).toEqual({ shown: ALL_KEYS, leaked: [] });
-    term.options.theme = HOLD_C;
-    expect(themeOf(paint(), HOLD_C, [HOLD_A, HOLD_B])).toEqual({ shown: ALL_KEYS, leaked: [] });
+    // Theme assignment paints synchronously. An unchanged selection no longer
+    // forces a second paint on the next incremental frame.
+    const live = paint(() => {
+      term.options.theme = HOLD_C;
+    });
+    expect(themeOf(live, HOLD_C, [HOLD_A, HOLD_B])).toEqual({ shown: ALL_KEYS, leaked: [] });
     term.clearSelection();
     expect(themeOf(paint(), HOLD_A, [HOLD_B, HOLD_C])).toEqual({ shown: ALL_KEYS, leaked: [] });
     term.write('\x1b[?2026l');
@@ -482,9 +487,9 @@ describe('late web font load', () => {
     // above); row 0 is far from both, so only a full repaint draws it.
     term.write('font\r\n\r\n\r\nsel');
     term.select(0, 3, 3);
-    renderer.render(term.wasmTerm!, false, term.getViewportY(), term, 0);
+    renderer.render(term.wasmTerm!, false, 0);
     drawn.length = 0;
-    renderer.render(term.wasmTerm!, false, term.getViewportY(), term, 0);
+    renderer.render(term.wasmTerm!, false, 0);
     expect(drawn.join('')).not.toContain('font'); // control: clean rows are not redrawn
     drawn.length = 0;
     let changes = 0;

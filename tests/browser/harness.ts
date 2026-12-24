@@ -245,7 +245,7 @@ const api: HarnessApi = {
     // A forced view must move the authoritative viewport, not ask the renderer
     // to stitch a second history view independently of native state.
     if (viewportY !== undefined) term.viewportY = viewportY;
-    renderer(entry).render(term.wasmTerm, force, term.getViewportY(), term, 0);
+    renderer(entry).render(term.wasmTerm, force, 0);
   },
 
   capture(id): Capture {
