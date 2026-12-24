@@ -63,7 +63,7 @@ export class SearchAddon implements ITerminalAddon {
     const generation = ++this.generation;
     let result: ISearchResult | null = null;
     if (needle) {
-      this.search ??= term.wasmTerm.createSearch();
+      this.search ??= term.wasmTerm.createSearch(true);
       const before = term.viewportY;
       result = this.search.find(needle, direction);
       if (result) term.notifySearchSelection(before);
