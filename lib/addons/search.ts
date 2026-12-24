@@ -55,7 +55,9 @@ export class SearchAddon implements ITerminalAddon {
   private release(term: Terminal): void {
     const search = this.search;
     this.search = undefined;
-    if (search?.dispose()) term.notifySearchSelection(term.viewportY);
+    if (!search) return;
+    const clearedSelection = search.dispose() === true;
+    term.notifySearchSelection(term.viewportY, clearedSelection);
   }
 
   private find(needle: string, direction: 'next' | 'previous'): boolean {

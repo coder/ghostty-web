@@ -1227,9 +1227,13 @@ export class Terminal implements ITerminalCore {
     this.surface.sync();
   }
 
-  /** @internal Publish a completed native search selection. */
-  notifySearchSelection(previousOffset: number): void {
+  /** @internal Search highlights can disappear independently of the user's selection. */
+  notifySearchSelection(previousOffset: number, selectionChanged = true): void {
     if (this.isDisposed || !this.surface) return;
+    if (!selectionChanged) {
+      this.rendererThread?.wakeup();
+      return;
+    }
     this.selectionManager?.cancelGesture();
     this.syncSelectionViewport(previousOffset);
     this.selectionChangeEmitter.fire(undefined, () => !this.isDisposed);

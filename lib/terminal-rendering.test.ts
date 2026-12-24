@@ -75,6 +75,31 @@ async function open(options: ITerminalOptions = {}) {
   };
 }
 
+test('ending a search repaints highlights without disturbing a newer selection', async () => {
+  const { term, frame, draws } = await open();
+  term.write('match other');
+  const search = new SearchAddon();
+  term.loadAddon(search);
+  let changes = 0;
+  term.onSelectionChange(() => changes++);
+  for (const end of [
+    () => search.clear(),
+    () => search.findNext('missing'),
+    () => search.dispose(),
+  ]) {
+    expect(search.findNext('match')).toBe(true);
+    term.select(6, 0, 5);
+    frame();
+    const before = changes;
+    draws.length = 0;
+    end();
+    frame();
+    expect(draws).toHaveLength(1);
+    expect(term.getSelection()).toBe('other');
+    expect(changes).toBe(before);
+  }
+});
+
 test('idle frames and input alone do not draw; output, selection and search wake once', async () => {
   const { term, host, draws, frame, frames, deadlines } = await open();
   for (let i = 1; i < 60; i++) frame(i * 16);
