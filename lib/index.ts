@@ -71,7 +71,7 @@ export type {
 } from './interfaces';
 
 export type { ProgramStatus, ProgressReport, WindowResizeRequest } from './vt/reports';
-export type { VTBoundary, VTWriteResult } from './vt/stream';
+export { type VTBoundary, VTWriteError, type VTWriteResult } from './vt/stream';
 
 // Ghostty WASM components (for advanced usage)
 export {

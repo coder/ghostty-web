@@ -222,7 +222,7 @@ export class Terminal implements ITerminalCore {
   private customKeyEventHandler?: (event: KeyboardEvent) => boolean;
 
   // Phase 1: Title tracking
-  private currentTitle: string = '';
+  private currentTitle: string | undefined = '';
 
   private resizeDepth = 0;
   private resizeGeneration = 0;
@@ -614,7 +614,7 @@ export class Terminal implements ITerminalCore {
         },
         focusReport: () => this.surface?.reportFocus(),
         reset: () => {
-          this.currentTitle = '';
+          this.currentTitle = undefined;
         },
         resetCursorBlink: () => this.renderer?.resetCursorBlink(),
       });
@@ -909,6 +909,7 @@ export class Terminal implements ITerminalCore {
   /**
    * Stop parsing at a native VT boundary. Resume with data.subarray(result.consumed).
    * Requesting `ground` while already there consumes zero bytes.
+   * On VTWriteError, resume at error.result.consumed rather than replaying the prefix.
    */
   writeUntil(data: Uint8Array, boundaries: readonly VTBoundary[]): VTWriteResult {
     this.assertOpen();
@@ -1161,16 +1162,12 @@ export class Terminal implements ITerminalCore {
     this.handleMouseLeave();
     if (this.isDisposed) return;
     this.linkDetector?.invalidateCache();
-    this.currentTitle = '';
+    this.currentTitle = undefined;
 
     // Discard pre-reset effects, including those pending in a reentrant write.
     // RIS itself reports progress removal and status clearing; keep those for
     // dispatch once host and native state agree.
-    this.wasmTerm!.takeHostEvents();
-    this.termio?.clear();
-    // CAN cancels partial control strings: the ESC of RIS alone would finish
-    // a pending OSC and spuriously deliver a title, status or query reply.
-    this.wasmTerm!.write('\x18\x1bc\x1b[?2027h');
+    this.termio!.reset();
     this.lastCursorY = 0;
 
     this.renderer!.clear();
