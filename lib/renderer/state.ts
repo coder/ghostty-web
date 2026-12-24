@@ -1,26 +1,55 @@
 /**
- * Browser counterpart of renderer.State and generic.Renderer.updateFrame at
- * Ghostty 246f7028. JS run-to-completion replaces the native mutex: no await or
- * user callback is allowed between obtaining the visible view and its metadata.
- * This is a frame snapshot, not an independently mutable viewport.
- *
- * A source with `getRenderView()` (a GhosttyTerminal) is drawn from its native
- * visible view and scroll state. Any other `IRenderable` is drawn as given;
- * the renderer stitches its history from the caller's scrollback provider.
+ * renderer.State / generic.Renderer.updateFrame (Ghostty vt-1.1.0).
+ * The browser can capture a hold in the middle of a write. Borrow exactly
+ * one presentation for a synchronous paint, including dirty acknowledgement.
+ * Never retain its rows across a write or dispatch user callbacks mid-frame.
  */
-import type { IRenderable } from '../renderer';
-import type { NativeScrollState } from '../vt/types';
+import type { RenderSource } from '../renderer';
+import { activeStart, distanceFromBottom } from '../terminal/viewport';
+import type { GhosttyCell } from '../types';
+import type { HeldFrameView, NativeRenderView } from '../vt/types';
 
-export interface State {
-  readonly source: IRenderable;
-  readonly live: IRenderable;
-  readonly scroll?: NativeScrollState;
-}
+export type State = ReturnType<typeof readState>;
 
-export function readState(source: IRenderable): State {
-  if (source.getRenderView) {
-    const live = source.getRenderView();
-    return { source, live, scroll: live.getScrollState?.() };
-  }
-  return { source, live: source };
+/**
+ * Choose the view this frame draws: the frame captured when a render hold
+ * began, or the live native viewport. A held frame is shown only at the bottom
+ * of the viewport with no selection, so it is never mixed with history rows
+ * or a live selection overlay; those show the live screen during the hold.
+ */
+export function readState(source: RenderSource) {
+  const live = source.getRenderView();
+  const scroll = live.getScrollState();
+  const viewportY = distanceFromBottom(scroll);
+  const hasSelection = source.hasSelection();
+  // Advance the hold timeout even when a selection or history needs live rows.
+  const presentation = source.getPresentation();
+  const held =
+    presentation !== source && viewportY === 0 && !hasSelection
+      ? (presentation as HeldFrameView)
+      : undefined;
+  const view: NativeRenderView | HeldFrameView = held ?? live;
+  // A held frame keeps the history length it was captured with.
+  const scrollbackLength = held ? held.getScrollbackLength() : activeStart(scroll);
+  const cursor = view.getCursor();
+  const dims = view.getDimensions();
+  const lines = new Array<GhosttyCell[] | null | undefined>(dims.rows);
+  return {
+    source,
+    view,
+    held,
+    viewportY,
+    scrollbackLength,
+    cursor,
+    dims,
+    hasSelection,
+    line(y: number): GhosttyCell[] | null {
+      if (y < 0 || y >= dims.rows) return null;
+      if (lines[y] === undefined) lines[y] = view.getLine(y);
+      return lines[y] ?? null;
+    },
+    grapheme(y: number, x: number): string {
+      return view.getGraphemeString(y, x);
+    },
+  };
 }

@@ -12,14 +12,19 @@ import { type CellMetrics, deriveMetrics } from './font/metrics';
 import { LOGO, blockInk } from './font/sprite/testdata/blocks';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import type { ITheme } from './interfaces';
-import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type IRenderable } from './renderer';
+import { CanvasRenderer, DEFAULT_THEME, type FontMetrics, type RenderSource } from './renderer';
 
 import { Preedit } from './renderer/preedit';
-import type { SelectionManager } from './selection-manager';
 import { Terminal } from './terminal';
 import { measureFontAs, setWindowDpr } from './test-helpers';
-import { CellFlags, type GhosttyCell, UnderlineStyle } from './types';
-import type { RenderViewColors } from './vt/types';
+import { CellFlags, type GhosttyCell, type RenderStateCursor, UnderlineStyle } from './types';
+import type {
+  HeldFrameView,
+  NativeRenderView,
+  NativeScrollState,
+  RenderViewColors,
+  SearchHighlight,
+} from './vt/types';
 
 describe('CanvasRenderer', () => {
   describe('Default Theme', () => {
@@ -78,16 +83,14 @@ const BLANK: GhosttyCell = {
   grapheme_len: 0,
 };
 
-/** A clean screen of blank cells: no row is ever reported dirty. */
+/** A clean screen of blank cells: no row is reported dirty until one changes. */
 function cleanScreen(cols: number, rows: number, cursor = { x: 0, y: 0, visible: false }) {
-  const screen: IRenderable = {
-    getLine: () => Array.from({ length: cols }, () => BLANK),
-    getCursor: () => ({ ...cursor }),
-    getDimensions: () => ({ cols, rows }),
-    isRowDirty: () => false,
-    needsFullRedraw: () => false,
-    clearDirty() {},
-  };
+  const screen = new FakeScreen(
+    cols,
+    rows,
+    Array.from({ length: rows }, () => Array.from({ length: cols }, () => BLANK))
+  );
+  screen.cursor = { ...cursor };
   return screen;
 }
 
@@ -832,23 +835,83 @@ function makeCell(char: string, style: Style = {}): GhosttyCell {
   };
 }
 
-/** A screen with explicit dirty rows, like the WASM terminals expose. */
-class FakeScreen implements IRenderable {
+/** The terminal's cursor in viewport cells, with its DECSCUSR blink and wide tail. */
+interface FakeCursor {
+  x: number;
+  y: number;
+  visible: boolean;
+  blinking?: boolean;
+  wideTail?: boolean;
+}
+
+/**
+ * A native terminal stand-in (RenderSource) that is its own live view of a
+ * bottom viewport without history: explicit dirty rows, the terminal's colors
+ * and cursor, and no selection, search highlights or render hold.
+ */
+class FakeScreen implements RenderSource, NativeRenderView {
   readonly cells: GhosttyCell[][];
-  cursor: { x: number; y: number; visible: boolean; wideTail?: boolean } = {
-    x: 0,
-    y: 0,
-    visible: true,
+  cursor: FakeCursor = { x: 0, y: 0, visible: true };
+  /** The terminal's cursor style (DECSCUSR or its configured default). */
+  cursorStyle: 'block' | 'bar' | 'underline' = 'block';
+  /** RenderState colors: the theme foreground and no native default background or cursor. */
+  colors: RenderViewColors = {
+    foreground: { r: 0xd0, g: 0xd0, b: 0xd0 },
+    background: null,
+    cursor: null,
   };
   private readonly dirty = new Set<number>();
 
   constructor(
     readonly cols: number,
-    readonly rows: number
+    readonly rows: number,
+    cells?: GhosttyCell[][]
   ) {
-    this.cells = Array.from({ length: rows }, () =>
-      Array.from({ length: cols }, () => makeCell(' '))
-    );
+    this.cells =
+      cells ??
+      Array.from({ length: rows }, () => Array.from({ length: cols }, () => makeCell(' ')));
+  }
+
+  getRenderView(): NativeRenderView {
+    return this;
+  }
+
+  getPresentation(): this {
+    return this;
+  }
+
+  hasSelection(): boolean {
+    return false;
+  }
+
+  getRowSelection(_y: number): { start: number; end: number } | undefined {
+    return undefined;
+  }
+
+  getRowHighlights(_y: number): readonly SearchHighlight[] {
+    return [];
+  }
+
+  getScrollState(): NativeScrollState {
+    const { rows } = this;
+    return { screen: 'primary', total: rows, offset: 0, len: rows, following: true };
+  }
+
+  getScrollbackLength(): number {
+    return 0;
+  }
+
+  getColors(): RenderViewColors {
+    return this.colors;
+  }
+
+  getGraphemeString(row: number, col: number): string {
+    const codepoint = this.cells[row]?.[col]?.codepoint;
+    return codepoint ? String.fromCodePoint(codepoint) : ' ';
+  }
+
+  getHyperlinkUri(): string | null {
+    return null;
   }
 
   put(row: number, col: number, text: string, style: Style = {}): void {
@@ -870,8 +933,18 @@ class FakeScreen implements IRenderable {
     return this.cells[y] ?? null;
   }
 
-  getCursor() {
-    return { ...this.cursor };
+  getCursor(): RenderStateCursor {
+    const { x, y, visible, blinking = false, wideTail } = this.cursor;
+    return {
+      x,
+      y,
+      viewportX: x,
+      viewportY: y,
+      visible,
+      blinking,
+      style: this.cursorStyle,
+      wideTail,
+    };
   }
 
   getDimensions() {
@@ -899,10 +972,12 @@ function setup(
   theme: ITheme = THEME
 ) {
   const { canvas, model } = modelCanvas();
-  const renderer = new CanvasRenderer(canvas, { devicePixelRatio: dpr, theme, cursorStyle });
+  const renderer = new CanvasRenderer(canvas, { devicePixelRatio: dpr, theme });
   (renderer as unknown as { cell: CellMetrics }).cell = deviceCell(dpr);
   renderer.resize(cols, rows);
-  return { renderer, model, screen: new FakeScreen(cols, rows) };
+  const screen = new FakeScreen(cols, rows);
+  screen.cursorStyle = cursorStyle;
+  return { renderer, model, screen };
 }
 
 /**
@@ -1328,12 +1403,11 @@ describe('text decorations', () => {
         selectionBackground: '#336699',
         selectionForeground: '#ffcc00',
       });
-      renderer.setSelectionManager({
+      const selected: Pick<RenderSource, 'hasSelection' | 'getRowSelection'> = {
         hasSelection: () => true,
-        getSelectionCoords: () => ({ startCol: 2, startRow: 0, endCol: 3, endRow: 0 }),
-        getDirtySelectionRows: () => new Set<number>(),
-        clearDirtySelectionRows: () => {},
-      } as unknown as SelectionManager);
+        getRowSelection: (y) => (y === 0 ? { start: 2, end: 3 } : undefined),
+      };
+      Object.assign(screen, selected);
       const decorated = CellFlags.OVERLINE | CellFlags.STRIKETHROUGH;
       const underline = UnderlineStyle.SINGLE;
       screen.put(0, 0, ' ', { fg: RED, underline, underlineColor: hex(BLUE), flags: decorated });
@@ -1357,6 +1431,55 @@ describe('text decorations', () => {
       expect([at(2, u), at(3, u), at(3, m.overlinePosition)]).toEqual([BLUE, selection, selection]);
       // Invisible cells draw no decorations.
       expect(mask(model, 4, 0, 1, RED).join('')).toMatch(/^\.+$/);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('search highlights paint under the selection, current match first, and repaint exactly', () => {
+    const { renderer, model, screen } = setup(1, 8, 2);
+    try {
+      screen.cursor.visible = false;
+      screen.putWide(0, 6, '宽');
+      let selection: { start: number; end: number } | undefined = { start: 5, end: 5 };
+      let highlights: SearchHighlight[][] = [
+        [
+          { start: 2, end: 3, selected: true },
+          { start: 2, end: 5, selected: false },
+          { start: 6, end: 6, selected: false },
+        ],
+      ];
+      const overlay: Pick<RenderSource, 'hasSelection' | 'getRowSelection' | 'getRowHighlights'> = {
+        hasSelection: () => selection !== undefined,
+        getRowSelection: (y) => (y === 0 ? selection : undefined),
+        getRowHighlights: (y) => highlights[y] ?? [],
+      };
+      Object.assign(screen, overlay);
+      renderer.render(screen, true);
+      const bg = (col: number, row = 0) =>
+        model.colorAt(edge(col, METRICS.width, 1) + 1, row * METRICS.height + 1);
+      const SELECTED: RGB = [0xf2, 0xa5, 0x7e];
+      const MATCH: RGB = [0xff, 0xe0, 0x82];
+      const SELECTION: RGB = [0xd4, 0xd4, 0xd4];
+      // A wide character's match covers its spacer tail.
+      expect([0, 1, 2, 3, 4, 5, 6, 7].map((col) => bg(col))).toEqual([
+        BACKGROUND,
+        BACKGROUND,
+        SELECTED,
+        SELECTED,
+        MATCH,
+        SELECTION,
+        MATCH,
+        MATCH,
+      ]);
+      // Overlay-only changes repaint every row that shows a difference.
+      highlights = [[], [{ start: 0, end: 1, selected: true }]];
+      expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+      expect([bg(2), bg(0, 1), bg(5)]).toEqual([BACKGROUND, SELECTED, SELECTION]);
+      selection = undefined;
+      highlights = [];
+      expect(incrementalVsFull(renderer, model, screen)).toEqual([]);
+      expect([bg(0, 1), bg(5)]).toEqual([BACKGROUND, BACKGROUND]);
     } finally {
       renderer.dispose();
     }
@@ -1560,21 +1683,23 @@ describe('cursor', () => {
   test('cursor blink follows the frame clock, not an independent timer', () => {
     const { renderer, model, screen } = setup(1, 2, 2);
     renderer.setCursorBlink(true);
+    screen.cursor.blinking = true;
     const start = (renderer as unknown as { cursorBlinkSince: number }).cursorBlinkSince;
     const shown = () => JSON.stringify(model.colorAt(4, 6)) === JSON.stringify(CURSOR);
     try {
-      expect(renderer.render(screen, true, 0, undefined, 0, start)).toEqual({ start: 0, end: 1 });
+      expect(renderer.render(screen, true, 0, start)).toEqual({ start: 0, end: 1 });
       expect(shown()).toBe(true);
-      expect(renderer.render(screen, false, 0, undefined, 0, start + 529)).toBeUndefined();
-      expect(renderer.render(screen, false, 0, undefined, 0, start + 531)).toEqual({
+      expect(renderer.render(screen, false, 0, start + 529)).toBeUndefined();
+      expect(renderer.render(screen, false, 0, start + 531)).toEqual({
         start: 0,
         end: 0,
       });
       expect(shown()).toBe(false);
-      renderer.render(screen, false, 0, undefined, 0, start + 1061);
+      renderer.render(screen, false, 0, start + 1061);
       expect(shown()).toBe(true);
-      renderer.setCursorBlink(false);
-      renderer.render(screen, false, 0, undefined, 0, start + 1600);
+      // A steady cursor (DECSCUSR) stops the blink.
+      screen.cursor.blinking = false;
+      renderer.render(screen, false, 0, start + 1600);
       expect([shown(), renderer.nextCursorBlink]).toEqual([true, Number.POSITIVE_INFINITY]);
     } finally {
       renderer.dispose();
@@ -1584,6 +1709,7 @@ describe('cursor', () => {
   test('unfocused it is a steady hollow block; focus restarts the blink; preedit hides it', () => {
     const { renderer, model, screen } = setup(1, 2, 2);
     renderer.setCursorBlink(true);
+    screen.cursor.blinking = true;
     const start = (renderer as unknown as { cursorBlinkSince: number }).cursorBlinkSince;
     const look = () => [model.colorAt(0, 0), model.colorAt(4, 6)];
     const block = [CURSOR, CURSOR];
@@ -1591,24 +1717,24 @@ describe('cursor', () => {
     const none = [BACKGROUND, BACKGROUND];
     try {
       renderer.setFocus(false);
-      renderer.render(screen, true, 0, undefined, 0, start + 531);
+      renderer.render(screen, true, 0, start + 531);
       expect([look(), renderer.nextCursorBlink]).toEqual([hollow, Number.POSITIVE_INFINITY]);
       // Hidden by DECTCEM, the unfocused cursor is not drawn either.
       screen.cursor.visible = false;
-      renderer.render(screen, false, 0, undefined, 0, start + 540);
+      renderer.render(screen, false, 0, start + 540);
       expect(look()).toEqual(none);
       screen.cursor.visible = true;
       renderer.setFocus(true, start + 600);
-      renderer.render(screen, false, 0, undefined, 0, start + 600);
+      renderer.render(screen, false, 0, start + 600);
       expect([look(), renderer.nextCursorBlink]).toEqual([block, start + 1130]);
       renderer.setPreedit(Preedit.fromClusters(' ', [{ text: ' ', width: 1 }]));
-      renderer.render(screen, false, 0, undefined, 0, start + 610);
+      renderer.render(screen, false, 0, start + 610);
       expect(look()).toEqual(none);
       renderer.setPreedit(null);
-      renderer.render(screen, false, 0, undefined, 0, start + 1200);
+      renderer.render(screen, false, 0, start + 1200);
       expect(look()).toEqual(none); // blink phase off
       renderer.resetCursorBlink(start + 1210);
-      renderer.render(screen, false, 0, undefined, 0, start + 1210);
+      renderer.render(screen, false, 0, start + 1210);
       expect(look()).toEqual(block);
     } finally {
       renderer.dispose();
@@ -1692,7 +1818,7 @@ describe('cursor', () => {
       const { renderer, model, screen } = setup(1, 2, 1, 'block', theme);
       try {
         screen.put(0, 0, 'x');
-        Object.assign(screen, { getColors: () => terminal });
+        screen.colors = terminal;
         renderer.render(screen, true);
         return [model.colorAt(0, 0), model.colorAt(...ink(0, 0))];
       } finally {
@@ -1750,7 +1876,7 @@ describe('IME preedit', () => {
       const { renderer, model, screen } = setup(1, 3, 2);
       try {
         // A native screen after OSC 10/11: every cell paints the default background.
-        Object.assign(screen, { getColors: () => colors(background) });
+        screen.colors = colors(background);
         for (const row of [0, 1]) screen.put(row, 0, '   ', background ? { bg: background } : {});
         screen.cursor = { x: 0, y: 1, visible: true };
         renderer.render(screen, true);
@@ -1803,19 +1929,20 @@ describe('bad cells', () => {
     return { renderer, drawn, depth };
   }
 
-  function screenOf(rows: GhosttyCell[][], extra: Partial<IRenderable> = {}): IRenderable {
-    return {
-      ...cleanScreen(rows[0].length, rows.length),
-      getLine: (y: number) => rows[y],
-      ...extra,
-    };
+  function screenOf(
+    rows: GhosttyCell[][],
+    extra: Partial<Pick<NativeRenderView, 'getGraphemeString'>> = {}
+  ): FakeScreen {
+    const screen = new FakeScreen(rows[0].length, rows.length, rows);
+    screen.cursor.visible = false;
+    return Object.assign(screen, extra);
   }
 
   test('an out-of-range codepoint draws U+FFFD instead of aborting the frame', () => {
     const { renderer, drawn, depth } = recordingRenderer();
     try {
       const screen = screenOf([[cell(0x41), cell(0x110000), cell(-1), cell(0x42)], [cell(0x43)]]);
-      expect(() => renderer.render(screen, true, 0, undefined, 0)).not.toThrow();
+      expect(() => renderer.render(screen, true)).not.toThrow();
       // Row 0 completes after the bad cells, and row 1 still paints (its text is
       // also drawn into row 0's band in the overflow pass).
       expect(drawn.slice(0, 4)).toEqual(['A', '\ufffd', '\ufffd', 'B']);
@@ -1836,12 +1963,12 @@ describe('bad cells', () => {
           return 'A';
         },
       });
-      expect(() => renderer.render(screen, true, 0, undefined, 0)).toThrow('bad cluster');
+      expect(() => renderer.render(screen, true)).toThrow('bad cluster');
       // Row 0's clip and transform would otherwise confine every later frame to its band.
       expect(depth.value).toBe(0);
       fail = false;
       drawn.length = 0;
-      renderer.render(screen, true, 0, undefined, 0);
+      renderer.render(screen, true);
       expect(new Set(drawn)).toEqual(new Set(['A', 'B']));
     } finally {
       renderer.dispose();
@@ -1931,15 +2058,16 @@ describe('symbol and icon constraints', () => {
   function render(
     renderer: CanvasRenderer,
     rows: GhosttyCell[][],
-    extra: Partial<IRenderable> = {}
+    {
+      cursor,
+      ...extra
+    }: Partial<Pick<NativeRenderView, 'getGraphemeString'>> & {
+      cursor?: FakeCursor;
+    } = {}
   ) {
-    renderer.render(
-      { ...cleanScreen(rows[0].length, rows.length), getLine: (y) => rows[y], ...extra },
-      true,
-      0,
-      undefined,
-      0
-    );
+    const screen = Object.assign(new FakeScreen(rows[0].length, rows.length, rows), extra);
+    screen.cursor = cursor ?? { x: 0, y: 0, visible: false };
+    renderer.render(screen, true);
   }
 
   // 18 px wide: overflows one 10 px cell, fits two.
@@ -2020,7 +2148,7 @@ describe('symbol and icon constraints', () => {
     try {
       const row = [cell(ARROW), BLANK, BLANK];
       renderer.setPreedit(Preedit.fromClusters('a', [{ text: 'a', width: 1 }]));
-      render(renderer, [row], { getCursor: () => ({ x: 1, y: 0, visible: true }) });
+      render(renderer, [row], { cursor: { x: 1, y: 0, visible: true } });
       renderer.setPreedit(null);
       render(renderer, [row]);
       expect(drawn.map((box) => box.x1)).toEqual([10, 18]);
@@ -2043,7 +2171,7 @@ describe('symbol and icon constraints', () => {
             { text: heart, width: 1 as const },
           ];
           renderer.setPreedit(Preedit.fromClusters(`\u{1F600}${heart}`, units));
-          render(renderer, [blanks(5)], { getCursor: () => ({ x: 0, y: 0, visible: true }) });
+          render(renderer, [blanks(5)], { cursor: { x: 0, y: 0, visible: true } });
         } else {
           const row = [
             { ...cell('\u{1F600}'), width: 2 },
@@ -2169,12 +2297,10 @@ describe('sprites', () => {
         { ...BLANK, codepoint: 0xe0b0, grapheme_len: 1 },
         { ...BLANK, codepoint: 0x41 },
       ];
-      const screen: IRenderable = {
-        ...cleanScreen(3, 1, { x: 0, y: 0, visible: true }),
-        getLine: () => row,
-        getGraphemeString: (_row, col) => (col === 1 ? '\ue0b0\ufe0f' : 'A'),
-      };
-      renderer.render(screen, true, 0, undefined, 0);
+      const screen = Object.assign(new FakeScreen(3, 1, [row]), {
+        getGraphemeString: (_row: number, col: number) => (col === 1 ? '\ue0b0\ufe0f' : 'A'),
+      });
+      renderer.render(screen, true);
       // The block is painted first, so the sprite draws only once, in the accent.
       expect(fills).toEqual([THEME.cursorAccent]);
       expect(text).toEqual(['\ue0b0\ufe0f', 'A']);
@@ -2206,7 +2332,7 @@ describe('selection repaint', () => {
       };
       const frame = () => {
         rows.length = 0;
-        term.renderer!.render(term.wasmTerm!, false, 0, term, 0);
+        term.renderer!.render(term.wasmTerm!, false);
         return [...rows].sort((a, b) => a - b);
       };
       frame();
@@ -2225,8 +2351,8 @@ describe('selection repaint', () => {
       term.select(2, 4, 3);
       // Row 1 still shows the old highlight unless it is repainted too.
       expect(frame()).toEqual([0, 1, 3, 4]);
-      // Control: an unchanged selection repaints only its own rows, nothing stale.
-      expect(frame()).toEqual([3, 4]);
+      // Control: an unchanged selection repaints nothing.
+      expect(frame()).toEqual([]);
       term.selectLines(0, 1);
       expect(frame()).toEqual([0, 1, 3, 4]);
     }));
@@ -2256,34 +2382,136 @@ describe('selection repaint', () => {
 });
 
 describe('history rows', () => {
-  test('history rows and shifted screen rows paint their own graphemes, also at a fractional viewportY', async () => {
-    const term = new Terminal({ ghostty: await Ghostty.load(), cols: 20, rows: 6 });
-    const container = document.createElement('div');
-    document.body.appendChild(container);
+  test('a scrolled native viewport paints history rows and shifted screen rows with their own graphemes', async () => {
+    const ghostty = await Ghostty.load();
+    const term = ghostty.createTerminal(20, 6);
+    const renderer = new CanvasRenderer(document.createElement('canvas'), { cursorBlink: false });
     try {
-      term.open(container);
       term.write('e\u0301\r\nn\u0303\r\n2\r\n3\r\n4\r\n5\r\n6');
-      expect(term.getScrollbackLength()).toBe(1);
       // Happy DOM returns a fresh mock on getContext(); spy on the renderer's
       // retained context, which is where painting actually happens.
-      const ctx = (term.renderer as unknown as { ctx: CanvasRenderingContext2D }).ctx;
+      const ctx = (renderer as unknown as { ctx: CanvasRenderingContext2D }).ctx;
       const painted: [string, number][] = [];
       ctx.fillText = (text, _x, y) => {
         painted.push([text, y]);
       };
-      const metrics = term.renderer!.getMetrics();
-      for (const offset of [1, 1.25]) {
-        painted.length = 0;
-        term.viewportY = offset;
-        term.renderer!.render(term.wasmTerm!, true, term.viewportY, term, 0);
-        expect(painted).toContainEqual(['e\u0301', metrics.baseline]);
-        expect(painted).toContainEqual(['n\u0303', metrics.height + metrics.baseline]);
-        expect(painted).not.toContainEqual(['n\u0303', metrics.baseline]);
-        expect(painted).toContainEqual(['2', 2 * metrics.height + metrics.baseline]);
-      }
+      const metrics = renderer.getMetrics();
+      renderer.render(term, true);
+      // Control: following output, the history row is not shown.
+      expect(painted).not.toContainEqual(['e\u0301', metrics.baseline]);
+      painted.length = 0;
+      term.scrollViewport({ kind: 'delta', rows: -1 });
+      expect(term.getScrollState()).toMatchObject({ offset: 0, following: false });
+      // Native dirty state covers the move: no forced frame is needed.
+      renderer.render(term, false);
+      expect(painted).toContainEqual(['e\u0301', metrics.baseline]);
+      expect(painted).toContainEqual(['n\u0303', metrics.height + metrics.baseline]);
+      expect(painted).not.toContainEqual(['n\u0303', metrics.baseline]);
+      expect(painted).toContainEqual(['2', 2 * metrics.height + metrics.baseline]);
     } finally {
-      term.dispose();
-      container.remove();
+      renderer.dispose();
+      term.free();
+    }
+  });
+});
+
+describe('presented views', () => {
+  test('every successful pass reports the drawn view, live or held, before acknowledging it', async () => {
+    const ghostty = await Ghostty.load();
+    const term = ghostty.createTerminal(10, 3);
+    const renderer = new CanvasRenderer(document.createElement('canvas'), { cursorBlink: false });
+    const seen: { view: NativeRenderView | HeldFrameView; text: string; dirty: boolean }[] = [];
+    const frame = (force = false) =>
+      renderer.render(term, force, 0, performance.now(), (view) => {
+        const text = String.fromCodePoint(view.getLine(0)![0].codepoint || 32);
+        seen.push({ view, text, dirty: view.isRowDirty(0) });
+      });
+    try {
+      term.enableRenderHold();
+      term.write('\x1b[?25la');
+      const live = term.getRenderView();
+      expect(frame()).toBeDefined();
+      // A pass that repaints nothing still presents, now acknowledged.
+      expect(frame()).toBeUndefined();
+      expect(seen.splice(0)).toEqual([
+        { view: live, text: 'a', dirty: true },
+        { view: live, text: 'a', dirty: false },
+      ]);
+      expect(seen.length).toBe(0);
+
+      // During a hold the captured frame is presented, not the live rows.
+      term.write('\x1b[?2026h\x1b[1;1Hb');
+      frame();
+      const [held] = seen.splice(0);
+      expect([held.view !== live, held.text]).toEqual([true, 'a']);
+      expect(live.isRowDirty(0)).toBe(true); // The held paint left live dirtiness.
+      term.write('\x1b[?2026l');
+      frame();
+      expect(seen.splice(0)).toEqual([{ view: live, text: 'b', dirty: true }]);
+
+      // A failed draw presents nothing and acknowledges nothing.
+      term.write('\x1b[1;1Hc');
+      const internal = renderer as unknown as { renderLine(): void };
+      const renderLine = internal.renderLine;
+      internal.renderLine = () => {
+        throw new Error('draw failed');
+      };
+      expect(() => frame(true)).toThrow('draw failed');
+      internal.renderLine = renderLine;
+      expect([seen.length, live.isRowDirty(0)]).toEqual([0, true]);
+    } finally {
+      renderer.dispose();
+      term.free();
+    }
+  });
+});
+
+describe('search overlay repaint', () => {
+  test('find, step, holds and dispose repaint only rows whose highlights changed', async () => {
+    const ghostty = await Ghostty.load();
+    const term = ghostty.createTerminal(10, 4);
+    const renderer = new CanvasRenderer(document.createElement('canvas'), { cursorBlink: false });
+    const internal = renderer as unknown as {
+      renderLine(line: GhosttyCell[], y: number, cols: number): void;
+    };
+    const draw = internal.renderLine.bind(renderer);
+    const painted: number[] = [];
+    internal.renderLine = (line, y, cols) => {
+      painted.push(y);
+      draw(line, y, cols);
+    };
+    const frame = () => {
+      painted.length = 0;
+      renderer.render(term, false);
+      return [...painted];
+    };
+    try {
+      term.enableRenderHold();
+      term.write('\x1b[?25lword\r\n\r\nword');
+      frame();
+      const search = term.createSearch();
+      search.find('word', 'next'); // the newest, row 2
+      // Rows 0 and 2 changed; row 1 shows row 2's upward overflow.
+      expect(frame()).toEqual([0, 1, 2]);
+      expect(frame()).toEqual([]);
+      search.find('word', 'next'); // the current match moves to row 0
+      expect(frame()).toEqual([0, 1, 2]);
+      expect(term.hasSelection()).toBe(false);
+
+      // A held frame presents its captured overlay, not the live match on row 3.
+      term.write('\x1b[?2026h\x1b[4;1Hword');
+      expect(term.getRowHighlights(3)).toEqual([{ start: 0, end: 3, selected: false }]);
+      expect(frame()).toEqual([]);
+      term.write('\x1b[?2026l');
+      // The live rows the hold changed, with the bands above them.
+      expect(frame()).toEqual([1, 2, 3]);
+
+      search.dispose();
+      expect(frame()).toEqual([0, 1, 2, 3]);
+      expect(frame()).toEqual([]);
+    } finally {
+      renderer.dispose();
+      term.free();
     }
   });
 });
@@ -2310,7 +2538,7 @@ describe('scrollbar overlay repaint', () => {
     };
     const frame = (opacity: number) => {
       painted.length = 0;
-      renderer.render(term, false, 0, term, opacity);
+      renderer.render(term, false, opacity);
       return [...painted];
     };
     try {
