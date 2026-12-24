@@ -4,6 +4,7 @@
  * commands, and the renderer views. The public facades in lib/ghostty.ts
  * re-export the ones that appear in their method signatures.
  */
+import type { Scrollbar } from '../terminal/viewport';
 import type { GhosttyCell, Mods, RGB, RenderStateCursor } from '../types';
 import type { TerminalReport } from './reports';
 
@@ -75,6 +76,18 @@ export interface ScreenSelection {
 }
 
 /**
+ * Inclusive columns of one search match on one viewport row. `selected` marks
+ * the current match; it is listed first and wins over other matches, as in
+ * Ghostty's renderer (generic.zig rebuildRow). A highlight is never the
+ * terminal's selection, which paints over both.
+ */
+export interface SearchHighlight {
+  readonly start: number;
+  readonly end: number;
+  readonly selected: boolean;
+}
+
+/**
  * The active screen's native viewport position: upstream
  * `PageList.Scrollbar` (src/terminal/PageList.zig:3811-3879 @246f7028, read
  * through GHOSTTY_TERMINAL_DATA_SCROLLBAR) plus which screen it belongs to and
@@ -84,11 +97,8 @@ export interface ScreenSelection {
  * Upstream has no change notification; poll once per frame or write batch and
  * diff (include/ghostty/vt/terminal.h:2489-2505).
  */
-export type NativeScrollState = {
+export type NativeScrollState = Scrollbar & {
   screen: 'primary' | 'alternate';
-  total: number;
-  offset: number;
-  len: number;
   following: boolean;
 };
 
@@ -110,8 +120,8 @@ export type NativeScrollCommand =
 /**
  * Live renderer view of the visible native viewport: the rows of upstream's
  * RenderState (src/terminal/render.zig:511-609 @246f7028)
- * for wherever the active screen's viewport currently is, in the renderer's
- * read shape (`IRenderable` in lib/renderer.ts). One stable object per
+ * for wherever the active screen's viewport currently is, as the renderer
+ * draws it (`RenderSource.getRenderView` in lib/renderer.ts). One stable object per
  * terminal; every read reflects the terminal now (refreshed lazily), and
  * `getScrollState()` describes the same rows. Holds are not applied here:
  * select a held frame with the facade's `getPresentation()` first.
@@ -138,7 +148,7 @@ export interface NativeRenderView {
   getHyperlinkUri(row: number, col: number): string | null;
   isRowDirty(y: number): boolean;
   needsFullRedraw(): boolean;
-  /** Called by the renderer after painting this view (marks the render state clean). */
+  /** Acknowledged by the renderer after painting and presenting this view (marks the render state clean). */
   clearDirty(): void;
 }
 
@@ -157,8 +167,9 @@ export interface RenderViewColors {
 }
 
 /**
- * A frame captured at the start of a render hold. It has the renderer's read
- * shape (`IRenderable` in lib/renderer.ts) but is fixed: cells, grapheme
+ * A frame captured at the start of a render hold, drawn by the renderer in
+ * place of the live view (`RenderSource.getPresentation` in lib/renderer.ts).
+ * It is fixed: cells, grapheme
  * clusters, colors and cursor are those of the moment the hold began. Live getters, the public buffer and replies are unaffected by it.
  * Dirty tracking is relative to what the renderer painted last, live or held.
  */
@@ -173,8 +184,14 @@ export interface HeldFrameView {
   getColors(): RenderViewColors;
   /** The captured grapheme cluster at (row, col) (' ' when empty). */
   getGraphemeString(row: number, col: number): string;
+  /**
+   * Search highlights of captured row `y` (empty when none). Captured only
+   * when the frame equals the last painted live frame; otherwise the frame
+   * has none, never live geometry.
+   */
+  getRowHighlights(y: number): readonly SearchHighlight[];
   isRowDirty(y: number): boolean;
   needsFullRedraw(): boolean;
-  /** Called by the renderer after painting this frame. */
+  /** Acknowledged by the renderer after painting and presenting this frame. */
   clearDirty(): void;
 }

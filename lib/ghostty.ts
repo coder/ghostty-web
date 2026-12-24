@@ -9,7 +9,6 @@
  * mismatched WASM throws.
  */
 
-import type { IRenderable } from './renderer';
 import {
   CellFlags,
   type Cursor,
@@ -30,8 +29,14 @@ import {
   type NativeSearch,
   type NativeTerminal,
 } from './vt/bridge';
-import { type VTBoundary, type VTWriteResult, boundaryMask } from './vt/stream';
+import {
+  type VTBoundary,
+  type VTEffectStream,
+  type VTWriteResult,
+  boundaryMask,
+} from './vt/stream';
 import type {
+  HeldFrameView,
   NativeHostEvent,
   NativeMouseEvent,
   NativeRenderView,
@@ -41,6 +46,7 @@ import type {
   RawExports,
   ScreenPoint,
   ScreenSelection,
+  SearchHighlight,
 } from './vt/types';
 import type { PreeditCluster } from './vt/unicode';
 
@@ -60,8 +66,10 @@ export type {
   NativeRenderView,
   NativeScrollCommand,
   NativeScrollState,
+  NativeSearch,
   ScreenPoint,
   ScreenSelection,
+  SearchHighlight,
 };
 
 /** One bridge instance per exports object, so facades built from the same module share it. */
@@ -333,12 +341,10 @@ export class KeyEncoder {
  */
 export class GhosttyTerminal {
   private readonly impl: NativeTerminal;
-  private _cols: number;
-  private _rows: number;
   private freed = false;
   private pendingHighSurrogate = '';
   /** Use-after-free-checked wrapper of the bridge's render view (created on first use). */
-  private renderView: (IRenderable & NativeRenderView) | null = null;
+  private renderView: NativeRenderView | null = null;
   /** Active render hold seen last (0: none) and when it was first seen (see `getPresentation`). */
   private holdId = 0;
   private holdSince = 0;
@@ -358,22 +364,17 @@ export class GhosttyTerminal {
     }
     if (typeof colsOrSnapshot === 'number') {
       this.impl = instance.createTerminal(colsOrSnapshot, rows, config);
-      this._cols = colsOrSnapshot;
-      this._rows = rows;
     } else {
       this.impl = instance.restoreTerminal(colsOrSnapshot.snapshot, colsOrSnapshot.config);
-      const dimensions = this.impl.getRenderView().getDimensions();
-      this._cols = dimensions.cols;
-      this._rows = dimensions.rows;
     }
     terminalImpls.set(this, this.impl);
   }
 
   get cols(): number {
-    return this._cols;
+    return this.impl.columns;
   }
   get rows(): number {
-    return this._rows;
+    return this.impl.rowCount;
   }
 
   // ==========================================================================
@@ -422,9 +423,12 @@ export class GhosttyTerminal {
       bytes = data;
     }
     if (bytes.length === 0) return;
-    this.impl.write(bytes);
-    // A hold that began in this write starts its timeout now.
-    this.noteRenderHold();
+    try {
+      this.impl.write(bytes);
+    } finally {
+      // Even a failed callback can leave a committed synchronized-output hold.
+      this.noteRenderHold();
+    }
   }
 
   /** Feed bytes up to and including the first requested native parser boundary. */
@@ -432,13 +436,22 @@ export class GhosttyTerminal {
     this.assertLive();
     const mask = boundaryMask(this.impl.owner.abi, boundaries);
     if (this.pendingHighSurrogate && data.length) {
+      // Probe Ghostty before committing a switch of encoding. A zero-byte
+      // ground stop must not finalize the preceding UTF-16 input.
+      data = this.impl.stableInput(data);
+      if (boundaries.includes('ground')) {
+        const probe = this.impl.write(new Uint8Array(0), mask);
+        if (probe.reached.length) return probe;
+      }
       // This belongs to the preceding string, not to this call's consumed count.
       this.pendingHighSurrogate = '';
       this.impl.write(Uint8Array.of(0xef, 0xbf, 0xbd));
     }
-    const result = this.impl.write(data, mask);
-    this.noteRenderHold();
-    return result;
+    try {
+      return this.impl.write(data, mask);
+    } finally {
+      this.noteRenderHold();
+    }
   }
 
   // ==========================================================================
@@ -468,13 +481,27 @@ export class GhosttyTerminal {
   }
 
   /**
+   * xterm.js `Terminal.clear()` on the active screen: the cursor row becomes
+   * row 0 with its cells and styles, the other rows are blank in the default
+   * style, history is erased, the cursor keeps its column and the viewport
+   * follows the active area. A no-op with the cursor on row 0 and no history.
+   * Pending wrap is cleared. Right after a write that ended inside a sequence
+   * or UTF-8 character, or in origin mode with a top or left margin, only
+   * the primary screen's history is erased. See `NativeTerminal.clearViewport`.
+   */
+  clearViewport(): boolean {
+    this.assertLive();
+    return this.impl.clearViewport();
+  }
+
+  /**
    * @internal The stable live renderer view of the visible native viewport
    * (rows, viewport-relative cursor, graphemes, hyperlinks, dirty tracking and
    * the matching `getScrollState()`). Holds are not applied: choose
    * `getPresentation()` first when following without a selection. Every method
    * throws once the terminal is freed.
    */
-  getRenderView(): IRenderable & NativeRenderView {
+  getRenderView(): NativeRenderView {
     this.assertLive();
     if (!this.renderView) {
       const view = this.impl.getRenderView();
@@ -503,10 +530,8 @@ export class GhosttyTerminal {
 
   resize(cols: number, rows: number): void {
     this.assertLive();
-    if (cols === this._cols && rows === this._rows) return;
+    if (cols === this.cols && rows === this.rows) return;
     this.impl.resize(cols, rows);
-    this._cols = cols;
-    this._rows = rows;
   }
 
   /** Release the terminal. Idempotent; every other method throws afterwards. */
@@ -613,7 +638,9 @@ export class GhosttyTerminal {
   }
 
   /**
-   * @internal Queue bells, titles, progress and resize requests for `takeHostEvents()`.
+   * @internal Queue bells, titles, progress, resize requests and full resets
+   * with replies in `effects()`. Afterwards `readResponse()` and
+   * `hasResponse()` throw: the effect stream's consumer owns replies.
    * Program status is opt-in because enabling it changes query responses.
    */
   enableHostEvents(): void {
@@ -634,10 +661,18 @@ export class GhosttyTerminal {
   }
 
   /**
-   * @internal Remove and return all pending replies and host effects in
-   * the order the parser produced them. Reply chunks are what `readResponse()`
-   * would return, split where an event occurred. Nothing here calls back into
-   * host code; the caller dispatches.
+   * @internal The terminal's ordered effect stream (owned reply bytes, host
+   * events and RESET, in parser order). Nothing in it calls host code; its
+   * single consumer (Termio) drains and dispatches after parsing.
+   */
+  effects(): VTEffectStream {
+    this.assertLive();
+    return this.impl.effects;
+  }
+
+  /**
+   * @internal Compatibility drain of `effects()` as host events for callers
+   * without Termio, one reply per native write. RESET is skipped.
    */
   takeHostEvents(): NativeHostEvent[] {
     this.assertLive();
@@ -680,14 +715,14 @@ export class GhosttyTerminal {
   }
 
   /**
-   * @internal Renderer hook (`IRenderable.getPresentation`): what to draw now.
+   * @internal Renderer hook: what to draw now.
    * This terminal itself, or during a render hold the frame captured when it
    * began. A hold presented for RENDER_HOLD_TIMEOUT_MS since the write that
    * began it is released here, at draw time. The browser schedules that frame.
    * Re-enabling 2026 during a hold does not start a new hold
    * (no callback), so it never extends the deadline.
    */
-  getPresentation(): IRenderable {
+  getPresentation(): this | HeldFrameView {
     this.assertLive();
     if (this.noteRenderHold() === 0) return this;
     if (this.clock() - this.holdSince >= RENDER_HOLD_TIMEOUT_MS) {
@@ -723,10 +758,38 @@ export class GhosttyTerminal {
     this.impl.resetSelectionGesture();
   }
 
-  /** @internal Create an independent find session for SearchAddon. */
-  createSearch(): NativeSearch {
+  /**
+   * @internal Monotonic count of explicit selection changes:
+   * `setSelectionRange`, `clearSelection` and `selectionGesture` presses,
+   * drags and autoscroll ticks bump it once each time they install a range
+   * that differs (native pin and rectangle equality, compared before
+   * installation) from the one in place. Equal ranges, releases, cancelled
+   * gestures and searches never bump it; neither do changes the terminal
+   * makes on its own (content the selection follows, history pruning, screen
+   * switches, RIS), which observers must read from the range itself.
+   * Compare values before and after a call to learn whether it changed the
+   * selection. Readable after `free()`.
+   */
+  get selectionRevision(): number {
+    return this.impl.selectionRevision;
+  }
+
+  /** @internal Whether the active screen has a selection now (renderer and input gates). */
+  hasSelection(): boolean {
     this.assertLive();
-    return this.impl.createSearch();
+    return this.impl.hasSelection();
+  }
+
+  /**
+   * @internal Create a find session. Finding steps through matches and
+   * scrolls them into view but never changes the selection; the session that
+   * found last is highlighted (`getRowHighlights`) until it finds with an
+   * empty needle or is disposed. Sessions end with the terminal: afterwards
+   * `find` throws and `dispose` is a no-op.
+   */
+  createSearch(select = false): NativeSearch {
+    this.assertLive();
+    return this.impl.createSearch(select);
   }
 
   /**
@@ -818,6 +881,34 @@ export class GhosttyTerminal {
     return this.impl.isRowDirty(y);
   }
 
+  /**
+   * @internal Inclusive selected columns of render-state (visible viewport)
+   * row `y`, from the native render state: a selection starting on a wide
+   * character's spacer tail starts at the character, and a normal selection
+   * ending on a spacer head also covers the wrapped character on the next row.
+   * Undefined when the row has no selected cell or `y` is not a viewport row.
+   * All rows are answered from one render-state update. A selection-only
+   * change since the last update triggers one that keeps the decoded rows and
+   * dirty state (only spans change). This reads live state, not a held frame.
+   */
+  getRowSelection(y: number): { start: number; end: number } | undefined {
+    this.assertLive();
+    return this.impl.getRowSelection(y);
+  }
+
+  /**
+   * @internal Search highlights of render-state (visible viewport) row `y`
+   * from the displayed find session: the current match first, then every
+   * match on the viewport, each as inclusive columns clipped to the row.
+   * Empty without a session, a match on the row, or for a non-row `y`. Live
+   * state, not a held frame (whose view has its own). The first read after
+   * the visible rows changed feeds the session once; never during a write.
+   */
+  getRowHighlights(y: number): readonly SearchHighlight[] {
+    this.assertLive();
+    return this.impl.getRowHighlights(y);
+  }
+
   /** Mark render state as clean (call after rendering) */
   markClean(): void {
     this.assertLive();
@@ -840,14 +931,14 @@ export class GhosttyTerminal {
   /** One active-screen row as deep copies (safe to retain), or null if out of range. */
   getLine(y: number): GhosttyCell[] | null {
     this.assertLive();
-    if (y < 0 || y >= this._rows) return null;
+    if (y < 0 || y >= this.rows) return null;
     // The active row itself, whatever the viewport shows. Non-integer rows
     // keep the historical slice behavior below.
     if (Number.isInteger(y)) return this.impl.getLine(y);
     this.update();
     const viewport = this.getViewport();
-    const start = y * this._cols;
-    return viewport.slice(start, start + this._cols).map((cell) => ({ ...cell }));
+    const start = y * this.cols;
+    return viewport.slice(start, start + this.cols).map((cell) => ({ ...cell }));
   }
 
   /** For compatibility with old API */
@@ -884,6 +975,12 @@ export class GhosttyTerminal {
     return this.getMode(1004, false);
   }
 
+  /** @internal Active native reporting protocol, independent of stale mode bits. */
+  mouseTrackingMode() {
+    this.assertLive();
+    return this.impl.mouseTrackingMode();
+  }
+
   hasMouseTracking(): boolean {
     this.assertLive();
     return this.impl.hasMouseTracking();
@@ -901,7 +998,7 @@ export class GhosttyTerminal {
 
   /** Get dimensions - for compatibility */
   getDimensions(): { cols: number; rows: number } {
-    return { cols: this._cols, rows: this._rows };
+    return { cols: this.cols, rows: this.rows };
   }
 
   /** Get number of scrollback lines (history, not including active screen) */
@@ -958,6 +1055,7 @@ export class GhosttyTerminal {
   /**
    * Check if there are pending responses from the terminal.
    * Responses are generated by escape sequences like DSR (Device Status Report).
+   * Low-level polling only: throws after `enableHostEvents()`.
    */
   hasResponse(): boolean {
     this.assertLive();
@@ -966,7 +1064,8 @@ export class GhosttyTerminal {
 
   /**
    * Read pending responses (in order, at most 256 bytes per call), or null if
-   * none are pending. Loop until null to drain.
+   * none are pending. Loop until null to drain. Low-level polling only:
+   * throws after `enableHostEvents()`.
    */
   readResponse(): string | null {
     this.assertLive();

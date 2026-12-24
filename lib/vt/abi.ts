@@ -100,9 +100,11 @@ const REQUIRED_EXPORTS = {
   ghostty_selection_gesture_event_set: 3,
   ghostty_selection_gesture_event: 4,
   ghostty_terminal_select_line: 3,
+  ghostty_terminal_selection_equal: 4,
   ghostty_search_new: 3,
   ghostty_search_free: 1,
   ghostty_search_set: 3,
+  ghostty_search_feed: 1,
   ghostty_search_run: 1,
   ghostty_search_select_next: 1,
   ghostty_search_select_prev: 1,
@@ -138,6 +140,8 @@ interface TypeInfo {
   fields?: Record<string, FieldInfo>;
   values?: Record<string, number>;
   bits?: Record<string, BitInfo>;
+  /** Data/option enums: the value type each key reads or writes. */
+  keys?: Record<string, { direction?: string; type?: string }>;
 }
 export interface TypeManifest {
   schema: number;
@@ -228,6 +232,15 @@ class Resolver {
     if (info && info.fields?.size?.offset !== 0) this.errors.push(`${type} is not a sized struct`);
   }
 
+  /** A data enum key must read or write the expected manifest type. */
+  keyType(type: string, key: string, expected: string): void {
+    const info = this.type(type);
+    const actual = info?.keys?.[key]?.type;
+    if (info && actual !== expected) {
+      this.errors.push(`${type}.${key} is ${actual ?? 'untyped'}, expected ${expected}`);
+    }
+  }
+
   /** Absolute bit field of a packed struct, optionally through a tagged-union arm. */
   bit(type: string, path: string[], width: number): BitField {
     let base = 0;
@@ -294,9 +307,14 @@ function resolveLayout(r: Resolver) {
     'GhosttyTerminalWriteStop',
     'GhosttyClipboardWriteReply',
     'GhosttyTerminalSelectLineOptions',
+    'GhosttyRenderStateRowSelection',
   ]) {
     r.sized(t);
   }
+  r.keyType('GhosttyRenderStateRowData', 'SELECTION', 'GhosttyRenderStateRowSelection');
+  r.keyType('GhosttyTerminalData', 'CURSOR_SGR_STYLE', 'GhosttyStyle');
+  r.keyType('GhosttySearchData', 'SELECTED_MATCH', 'GhosttySelection');
+  r.keyType('GhosttySearchData', 'VIEWPORT_MATCHES', 'GhosttySelectionBuffer');
   const boundaries = r.enums('GhosttyTerminalBoundary', [
     'GROUND',
     'APC_START',
@@ -349,6 +367,7 @@ function resolveLayout(r: Resolver) {
       'PROGRESS_REPORT',
       'RESIZE_WINDOW',
       'RENDER_HOLD',
+      'RESET',
       'MODE',
       'SIZE',
       'COLOR_FOREGROUND',
@@ -381,7 +400,10 @@ function resolveLayout(r: Resolver) {
       'MOUSE_TRACKING',
       'MOUSE_SHIFT_CAPTURE',
       'SCROLLBACK_ROWS',
+      'SCROLLBACK_MAX_BYTES',
       'SCROLLBACK_MAX_LINES',
+      'CURSOR_SGR_STYLE',
+      'VT_GROUND',
       'SCROLLBAR',
       'VIEWPORT_ACTIVE',
       'MODE',
@@ -485,7 +507,16 @@ function resolveLayout(r: Resolver) {
       'CURSOR',
     ] as const),
     dirty: r.enums('GhosttyRenderStateDirty', ['FALSE', 'PARTIAL', 'FULL'] as const),
-    rowData: r.enums('GhosttyRenderStateRowData', ['DIRTY', 'CELLS', 'CELLS_RAW'] as const),
+    rowData: r.enums('GhosttyRenderStateRowData', [
+      'DIRTY',
+      'CELLS',
+      'CELLS_RAW',
+      'SELECTION',
+    ] as const),
+    rowSelection: {
+      size: r.size('GhosttyRenderStateRowSelection'),
+      ...r.struct('GhosttyRenderStateRowSelection', { start_x: 2, end_x: 2 }),
+    },
     cellsData: r.enums('GhosttyRenderStateRowCellsData', [
       'STYLE',
       'GRAPHEMES_LEN',
@@ -496,6 +527,10 @@ function resolveLayout(r: Resolver) {
     selection: {
       size: r.size('GhosttySelection'),
       ...r.struct('GhosttySelection', { start: gridRefSize, end: gridRefSize, rectangle: 1 }),
+    },
+    selectionBuffer: {
+      size: r.size('GhosttySelectionBuffer'),
+      ...r.struct('GhosttySelectionBuffer', { ptr: 4, cap: 4, len: 4 }),
     },
     selectLine: {
       size: r.size('GhosttyTerminalSelectLineOptions'),
@@ -541,6 +576,7 @@ function resolveLayout(r: Resolver) {
       'TOTAL_MATCHES',
       'SELECTED_INDEX',
       'SELECTED_MATCH',
+      'VIEWPORT_MATCHES',
     ] as const),
     formatter: r.enums('GhosttyFormatterOption', ['UNWRAP', 'SELECTION'] as const),
     cursorStyle: r.enums('GhosttyCursorStyle', [

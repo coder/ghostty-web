@@ -20,6 +20,7 @@ import {
   type NativeScrollCommand,
 } from './ghostty';
 import { Key, KeyAction, Mods, UnderlineStyle } from './types';
+import { VTWriteError } from './vt/stream';
 import type { NativeMouseEvent } from './vt/types';
 
 const NATIVE_WASM =
@@ -178,6 +179,14 @@ test('a malformed or mismatched WASM fails loudly', () => {
       'GhosttyMousePosition.y is 8 bytes, expected 4',
     ],
     [
+      'data key type',
+      () =>
+        patchedManifest((m) => {
+          m.types.GhosttyRenderStateRowData.keys.SELECTION.type = 'GhosttyRenderStateRowCells';
+        }),
+      'GhosttyRenderStateRowData.SELECTION is GhosttyRenderStateRowCells, expected GhosttyRenderStateRowSelection',
+    ],
+    [
       'missing type',
       () =>
         patchedManifest((m) => {
@@ -223,6 +232,33 @@ test('load errors abbreviate a huge path or URL but keep its start and end', asy
   }
 });
 
+test('writes own aliased WASM input before staging can grow memory', () => {
+  for (const mode of ['write', 'until', 'surrogate']) {
+    withTerm(20, 3, (t) => {
+      const { abi } = impl(t);
+      const size = 65536 + 8;
+      const ptr = abi.alloc(size);
+      try {
+        const bytes = abi.bytes().subarray(ptr, ptr + size);
+        bytes.fill(13);
+        bytes.set(new TextEncoder().encode('X\x1b]2;A\x07Z'), 65536);
+        if (mode === 'surrogate') t.write('\ud83d');
+        // Force the first staging allocation to detach the source view.
+        const alloc = abi.alloc.bind(abi);
+        abi.alloc = (n: number) => {
+          abi.memory.grow(1);
+          return alloc(n);
+        };
+        if (mode === 'write') t.write(bytes);
+        else expect(t.writeUntil(bytes, ['osc-end']).consumed).toBe(size - 1);
+        expect(text(t, 0)).toBe(mode === 'write' ? 'XZ' : 'X');
+      } finally {
+        abi.free(ptr, size);
+      }
+    });
+  }
+});
+
 describe('UTF-16 string writes', () => {
   const firstRow = (t: GhosttyTerminal) =>
     (t.getLine(0) ?? [])
@@ -254,6 +290,21 @@ describe('UTF-16 string writes', () => {
       t.resize(22, 4);
       t.write('\ude00Z');
       expect(firstRow(t)).toBe('A\u{1f600}Z');
+    }));
+
+  test('a zero-consumption ground probe leaves a pending string pair intact', () =>
+    withTerm(20, 3, (t) => {
+      t.write('A\ud83d');
+      expect(t.writeUntil(Uint8Array.of(90), ['ground', 'osc-end'])).toEqual({
+        consumed: 0,
+        reached: ['ground'],
+      });
+      expect(firstRow(t)).toBe('A');
+      t.write('\ude00');
+      expect(firstRow(t)).toBe('A😀');
+      t.write('\ud83d');
+      expect(t.writeUntil(Uint8Array.of(90), ['osc-end'])).toEqual({ consumed: 1, reached: [] });
+      expect(firstRow(t)).toBe('A😀\ufffdZ');
     }));
 
   test('unpaired surrogates become U+FFFD, as with TextEncoder', () =>
@@ -476,6 +527,81 @@ describe('lifetime and memory', () => {
     } finally {
       t.free();
       control.free();
+    }
+  });
+
+  test('one malformed native grapheme does not abort reading later cells (#189)', () => {
+    const real = nativeInstance();
+    const memory = real.exports.memory as WebAssembly.Memory;
+    const read = real.exports.ghostty_grid_ref_graphemes as (...args: number[]) => number;
+    const exports = {
+      ...real.exports,
+      ghostty_grid_ref_graphemes(ref: number, buf: number, cap: number, len: number) {
+        const result = read(ref, buf, cap, len);
+        const view = new DataView(memory.buffer);
+        if (result === 0 && view.getUint32(len, true) === 2) {
+          view.setUint32(buf + 4, 0x110000, true);
+        }
+        return result;
+      },
+    };
+    const t = new Ghostty({ exports } as WebAssembly.Instance).createTerminal(12, 2);
+    try {
+      t.write('a\u0301B\r\nnext\r\n');
+      expect(t.getScrollbackGraphemeString(0, 0)).toBe('a\ufffd');
+      expect(t.getScrollbackGraphemeString(0, 1)).toBe('B');
+    } finally {
+      t.free();
+    }
+  });
+
+  test('render-state cells and clusters with non-scalar values read as U+FFFD (#189)', () => {
+    const instance = patchedExports((ex) => {
+      const memory = ex.memory as WebAssembly.Memory;
+      const types = readManifest(ex).types;
+      const rowData = types.GhosttyRenderStateRowData.values;
+      const cellsData = types.GhosttyRenderStateRowCellsData.values;
+      const content = types.GhosttyCell.bits.content;
+      const lsb = content.lsb + content.arms.CODEPOINT.bits.codepoint.lsb;
+      expect(lsb + 21).toBeLessThanOrEqual(32); // in the low word
+      const rowGet = ex.ghostty_render_state_row_get as (...args: number[]) => number;
+      const cellsGet = ex.ghostty_render_state_row_cells_get as (...args: number[]) => number;
+      const ok = types.GhosttyResult.values.SUCCESS;
+      // The second cell of each row view gets codepoint 0x110000.
+      ex.ghostty_render_state_row_get = (it: number, data: number, out: number) => {
+        const result = rowGet(it, data, out);
+        if (result === ok && data === rowData.CELLS_RAW) {
+          const view = new DataView(memory.buffer);
+          const at = view.getUint32(out + types.GhosttyCellsView.fields.ptr.offset, true) + 8;
+          const mask = 0x1fffff * 2 ** lsb;
+          view.setUint32(at, (view.getUint32(at, true) & ~mask) | (0x110000 * 2 ** lsb), true);
+        }
+        return result;
+      };
+      // Every cluster's second codepoint becomes a lone surrogate.
+      ex.ghostty_render_state_row_cells_get = (cells: number, data: number, out: number) => {
+        const result = cellsGet(cells, data, out);
+        if (result === ok && data === cellsData.GRAPHEMES_BUF) {
+          const view = new DataView(memory.buffer);
+          const B = types.GhosttyCodepointBuffer.fields;
+          if (view.getUint32(out + B.len.offset, true) >= 2) {
+            view.setUint32(view.getUint32(out + B.ptr.offset, true) + 4, 0xd800, true);
+          }
+        }
+        return result;
+      };
+    });
+    const t = new Ghostty(instance).createTerminal(12, 2);
+    try {
+      t.write('xye\u0301');
+      const row = t.getLine(0)!;
+      expect([row[0].codepoint, row[1].codepoint, t.getGraphemeString(0, 2)]).toEqual([
+        0x78,
+        0xfffd,
+        'e\ufffd',
+      ]);
+    } finally {
+      t.free();
     }
   });
 
@@ -974,6 +1100,387 @@ describe('dirty tracking', () => {
   });
 });
 
+/**
+ * Native render-state row selection (`getRowSelection`).
+ * - Native: ghostty vt-1.1.0 (58deb5fb9) `RenderState.update` row selection,
+ *   terminal/render.zig:1301-1396 and its tests at :3674, :3710, :3747, :3782;
+ *   C binding terminal/c/render.zig:1067-1072 (ROW_DATA_SELECTION), test :1727.
+ *   Unchanged in upstream main 3b9972e41 (render.zig, c/render.zig, render.h,
+ *   Selection.zig).
+ * - Shared behavior: inclusive per-row spans of the active screen's selection
+ *   for the visible viewport rows, wide-cell adjustments, clearing.
+ * - Browser exception: none. The painter draws these spans; `painterSpans`
+ *   mirrors the linear JS range it used before, to show where they differ.
+ *   Held frames have no spans.
+ * - Adapter: spans of all rows are read once per update; a selection change
+ *   alone triggers that update only when spans are read, and keeps the
+ *   decoded rows and dirty state (native redraws every row for it).
+ */
+describe('native row selection', () => {
+  type Span = { start: number; end: number } | undefined;
+  const spans = (t: GhosttyTerminal): Span[] => range(t.rows).map((y) => t.getRowSelection(y));
+  /** The current painter's per-row span: linear SCREEN range clipped to the viewport. */
+  const painterSpans = (t: GhosttyTerminal): Span[] => {
+    const sel = t.getSelectionRange();
+    if (!sel) return range(t.rows).map(() => undefined);
+    let [a, b] = [sel.start, sel.end];
+    if (a.y > b.y || (a.y === b.y && a.x > b.x)) [a, b] = [b, a];
+    const top = t.getScrollState().offset;
+    return range(t.rows).map((y): Span => {
+      const row = top + y;
+      if (row < a.y || row > b.y) return undefined;
+      return { start: row === a.y ? a.x : 0, end: row === b.y ? b.x : t.cols - 1 };
+    });
+  };
+
+  test('narrow, multi-line and blank rows match the painter in either direction', () => {
+    withTerm(10, 4, (t) => {
+      t.write('abc\r\n\r\nxyz');
+      const expected = [
+        { start: 1, end: 9 },
+        { start: 0, end: 9 },
+        { start: 0, end: 2 },
+        undefined,
+      ];
+      t.setSelectionRange({ x: 1, y: 0 }, { x: 2, y: 2 });
+      expect(spans(t)).toEqual(expected);
+      expect(painterSpans(t)).toEqual(expected);
+      t.setSelectionRange({ x: 2, y: 2 }, { x: 1, y: 0 });
+      expect(spans(t)).toEqual(expected);
+      t.setSelectionRange({ x: 3, y: 3 }, { x: 3, y: 3 });
+      expect(spans(t)).toEqual([undefined, undefined, undefined, { start: 3, end: 3 }]);
+      for (const y of [-1, 4, 1.5, Number.NaN]) expect(t.getRowSelection(y)).toBeUndefined();
+    });
+  });
+
+  test('a soft-wrapped logical line selects across its rows', () => {
+    withTerm(10, 4, (t) => {
+      t.write('x'.repeat(14));
+      const line = t.getLogicalLine(0, 0)!;
+      expect(line).toEqual({ start: { x: 0, y: 0 }, end: { x: 3, y: 1 } });
+      t.setSelectionRange(line.start, line.end);
+      expect(spans(t)).toEqual([{ start: 0, end: 9 }, { start: 0, end: 3 }, undefined, undefined]);
+      expect(painterSpans(t)).toEqual(spans(t));
+    });
+  });
+
+  test('wide characters: a spacer-tail start moves to the character, a head end does not grow', () => {
+    withTerm(10, 3, (t) => {
+      t.write('a宽b'); // wide head at x=1, spacer tail at x=2
+      // Upstream "selection starting on wide char spacer tail" (render.zig:3747).
+      t.setSelectionRange({ x: 3, y: 0 }, { x: 2, y: 0 });
+      expect(t.getRowSelection(0)).toEqual({ start: 1, end: 3 });
+      expect(painterSpans(t)[0]).toEqual({ start: 2, end: 3 });
+      // Ending on the head leaves its spacer tail out of the span.
+      t.setSelectionRange({ x: 0, y: 0 }, { x: 1, y: 0 });
+      expect(t.getRowSelection(0)).toEqual({ start: 0, end: 1 });
+    });
+  });
+
+  test('ending on a spacer head covers the wrapped character until the head is removed', () => {
+    // Upstream "selection ending on wide char spacer head" (render.zig:3782).
+    withTerm(10, 3, (t) => {
+      t.write('abcdefghi宽\x1b[1;10H');
+      t.setSelectionRange({ x: 7, y: 0 }, { x: 9, y: 0 });
+      expect(spans(t)).toEqual([{ start: 7, end: 9 }, { start: 0, end: 0 }, undefined]);
+      expect(painterSpans(t)[1]).toBeUndefined();
+      t.markClean();
+      t.write('Z'); // replaces the spacer head
+      expect(spans(t)).toEqual([{ start: 7, end: 9 }, undefined, undefined]);
+      expect(range(3).map((y) => t.isRowDirty(y))).toEqual([true, true, false]);
+    });
+  });
+
+  test('a selection change is read without a write and repaints no rows itself', () => {
+    withTerm(10, 4, (t) => {
+      t.write('abc');
+      t.update();
+      t.markClean();
+      t.setSelectionRange({ x: 0, y: 0 }, { x: 1, y: 0 });
+      // Other render-state reads do not pick up a selection-only change.
+      expect(t.update()).toBe(DirtyState.NONE);
+      expect(t.getRowSelection(0)).toEqual({ start: 0, end: 1 });
+      // Native redraws every row for it; no cell changed, so the bridge keeps NONE.
+      expect(t.update()).toBe(DirtyState.NONE);
+      expect(text(t, 0)).toBe('abc');
+      // Until markClean() the native FULL state stays: a write repaints all rows.
+      t.write('d');
+      expect(t.update()).toBe(DirtyState.FULL);
+      t.markClean();
+      t.clearSelection();
+      expect(spans(t)).toEqual([undefined, undefined, undefined, undefined]);
+      expect(t.update()).toBe(DirtyState.NONE);
+      t.markClean();
+      t.write('e');
+      expect(t.update()).toBe(DirtyState.PARTIAL);
+    });
+  });
+
+  test('spans follow tracked content, clear on screen switch and RIS', () => {
+    withTerm(
+      10,
+      4,
+      (t) => {
+        t.write('a\r\nb\r\nc\r\nd');
+        t.setSelectionRange({ x: 0, y: 2 }, { x: 0, y: 3 });
+        t.write('\r\ne');
+        expect(spans(t)).toEqual([
+          undefined,
+          { start: 0, end: 9 },
+          { start: 0, end: 0 },
+          undefined,
+        ]);
+        t.write('\x1b[?1049h');
+        expect(spans(t)).toEqual([undefined, undefined, undefined, undefined]);
+        t.write('\x1b[?1049l');
+        t.setSelectionRange({ x: 0, y: 1 }, { x: 0, y: 1 });
+        t.write('\x1bc');
+        expect([t.getSelectionRange(), ...spans(t)]).toEqual([
+          null,
+          ...range(4).map(() => undefined),
+        ]);
+      },
+      { scrollbackLimit: 100 }
+    );
+  });
+
+  test('spans are for the visible rows of a scrolled viewport', () => {
+    withTerm(
+      10,
+      4,
+      (t) => {
+        t.write(lines(0, 20));
+        t.setSelectionRange({ x: 2, y: 2 }, { x: 3, y: 3 });
+        expect(spans(t)).toEqual([undefined, undefined, undefined, undefined]);
+        t.scrollViewport({ kind: 'row', row: 1 });
+        const expected = [undefined, { start: 2, end: 9 }, { start: 0, end: 3 }, undefined];
+        expect(spans(t)).toEqual(expected);
+        expect(painterSpans(t)).toEqual(expected);
+      },
+      { scrollbackLimit: 100 }
+    );
+  });
+});
+
+/**
+ * Native selection equality before installation (`selectionRevision`).
+ * - Native: vt-1.1.0 Surface.zig:2472-2538 setSelection (`prev.eql(sel)`),
+ *   include/ghostty/vt/selection.h:1025-1052 ghostty_terminal_selection_equal.
+ * - Shared behavior: an explicit change installs only a range that differs
+ *   by pins and rectangle state, compared on fresh refs.
+ * - Adapter: the revision counts those installations; native clears and
+ *   content movement are observed from the range, not counted.
+ */
+describe('selection equality', () => {
+  const CELL = { cellWidth: 10, cellHeight: 20 };
+  const at = (x: number, y: number) => ({ x: x * 10 + 5, y: y * 20 + 10, ...CELL });
+
+  test('manual set and clear bump the revision only for a different range', () => {
+    withTerm(10, 3, (t) => {
+      t.write('  word  \r\n宽');
+      const revision = () => t.selectionRevision;
+      expect(revision()).toBe(0);
+      t.clearSelection();
+      expect(revision()).toBe(0);
+      t.setSelectionRange({ x: 2, y: 0 }, { x: 5, y: 0 });
+      t.setSelectionRange({ x: 2, y: 0 }, { x: 5, y: 0 });
+      expect(revision()).toBe(1);
+      // The anchor is part of the range: reversing it is a change.
+      t.setSelectionRange({ x: 5, y: 0 }, { x: 2, y: 0 });
+      expect(revision()).toBe(2);
+      // Blank cells and a wide character's spacer tail are distinct pins.
+      t.setSelectionRange({ x: 0, y: 0 }, { x: 9, y: 0 });
+      t.setSelectionRange({ x: 0, y: 0 }, { x: 9, y: 0 });
+      t.setSelectionRange({ x: 0, y: 1 }, { x: 1, y: 1 });
+      t.setSelectionRange({ x: 0, y: 1 }, { x: 0, y: 1 });
+      expect(revision()).toBe(5);
+      t.clearSelection();
+      t.clearSelection();
+      expect([revision(), t.hasSelection()]).toEqual([6, false]);
+    });
+  });
+
+  test('equality follows content: a moved range compares with its new points', () => {
+    withTerm(
+      10,
+      3,
+      (t) => {
+        t.write('a\r\nb\r\nc');
+        t.setSelectionRange({ x: 0, y: 1 }, { x: 0, y: 2 });
+        t.write('\r\nd\r\ne'); // two rows into history
+        expect(t.getSelectionRange()).toEqual({ start: { x: 0, y: 1 }, end: { x: 0, y: 2 } });
+        const before = t.selectionRevision;
+        t.setSelectionRange({ x: 0, y: 1 }, { x: 0, y: 2 });
+        expect(t.selectionRevision).toBe(before);
+        // Reflow moves the tracked pins; the same content is still equal.
+        t.resize(5, 3);
+        const moved = t.getSelectionRange()!;
+        t.setSelectionRange(moved.start, moved.end);
+        expect(t.selectionRevision).toBe(before);
+        // A native clear is not an explicit change, and clearing nothing is none.
+        t.write('\x1b[?1049h');
+        expect(t.hasSelection()).toBe(false);
+        t.clearSelection();
+        expect(t.selectionRevision).toBe(before);
+      },
+      { scrollbackLimit: 100 }
+    );
+  });
+
+  test('gestures bump only on presses, drags and ticks that change the range', () => {
+    withTerm(10, 3, (t) => {
+      t.write('one two three');
+      let time = 0;
+      const gesture = (type: 'PRESS' | 'DRAG' | 'RELEASE', x: number, y = 0) => {
+        const before = t.selectionRevision;
+        time += 1000;
+        t.selectionGesture({ type, ...at(x, y), timeMs: time });
+        return t.selectionRevision - before;
+      };
+      expect(gesture('PRESS', 0)).toBe(0); // nothing selected yet
+      expect(gesture('DRAG', 3)).toBe(1);
+      expect(gesture('DRAG', 3)).toBe(0); // same cell, same range
+      expect(gesture('DRAG', 5)).toBe(1);
+      expect(gesture('RELEASE', 5)).toBe(0);
+      expect(t.getSelectionText()).toBe('one t'); // native drag threshold
+      expect(gesture('PRESS', 8)).toBe(1); // a new press clears the range
+      expect(t.hasSelection()).toBe(false);
+      expect(gesture('RELEASE', 8)).toBe(0);
+    });
+  });
+});
+
+/**
+ * Native find sessions and their render overlay (`createSearch`,
+ * `getRowHighlights`).
+ * - Native: vt-1.1.0 include/ghostty/vt/search.h:90-199, terminal/c/search.zig
+ *   (VIEWPORT_MATCHES, SELECTED_MATCH), Surface.zig:1513-1559 (selected and
+ *   viewport matches go to the renderer, never to the selection),
+ *   renderer/generic.zig:1581-1625 (selected match first).
+ * - Adapter: one bounded feed when the visible rows changed, then SCREEN
+ *   points clipped to viewport rows.
+ */
+describe('search highlights', () => {
+  const highlights = (t: GhosttyTerminal) => range(t.rows).map((y) => t.getRowHighlights(y));
+  const match = (start: number, end: number, selected = false) => ({ start, end, selected });
+
+  test('finding highlights every visible match and leaves the selection alone', () => {
+    withTerm(10, 3, (t) => {
+      t.write('one word\r\nany word');
+      t.setSelectionRange({ x: 0, y: 0 }, { x: 2, y: 0 });
+      const revision = t.selectionRevision;
+      const search = t.createSearch();
+      expect(highlights(t)).toEqual([[], [], []]);
+      expect(search.find('WORD', 'next')).toEqual({ resultIndex: 0, resultCount: 2 });
+      expect(highlights(t)).toEqual([[match(4, 7)], [match(4, 7, true), match(4, 7)], []]);
+      expect(search.find('word', 'next')).toEqual({ resultIndex: 1, resultCount: 2 });
+      expect(highlights(t)[0]).toEqual([match(4, 7, true), match(4, 7)]);
+      expect([t.getSelectionText(), t.selectionRevision]).toEqual(['one', revision]);
+      // Clearing and disposing remove only the overlay.
+      expect(search.find('', 'next')).toBeNull();
+      expect(highlights(t)).toEqual([[], [], []]);
+      search.find('word', 'previous');
+      search.dispose();
+      search.dispose();
+      expect(highlights(t)).toEqual([[], [], []]);
+      expect([t.getSelectionText(), t.selectionRevision]).toEqual(['one', revision]);
+      expect(() => search.find('word', 'next')).toThrow('search disposed');
+      for (const y of [-1, 3, 0.5]) expect(t.getRowHighlights(y)).toEqual([]);
+    });
+  });
+
+  test('matches across soft wraps and wide characters are split per row', () => {
+    withTerm(6, 3, (t) => {
+      t.write('abc你好😀x');
+      const search = t.createSearch();
+      search.find('你好😀', 'next');
+      expect(highlights(t)).toEqual([
+        [match(3, 5, true), match(3, 5)],
+        [match(0, 2, true), match(0, 2)],
+        [],
+      ]);
+      search.dispose();
+    });
+  });
+
+  test('the overlay follows output, scrolling, reflow and screen switches', () => {
+    withTerm(
+      10,
+      3,
+      (t) => {
+        t.write('hit\r\nmiss');
+        const search = t.createSearch();
+        search.find('hit', 'next');
+        expect(highlights(t)[0]).toEqual([match(0, 2, true), match(0, 2)]);
+        t.write('\r\nhit\r\nmore'); // the first hit scrolls into history
+        expect(highlights(t)).toEqual([[], [match(0, 2)], []]);
+        t.scrollViewport({ kind: 'top' });
+        expect(highlights(t)[0]).toEqual([match(0, 2, true), match(0, 2)]);
+        // Reflow wraps the first 'hit' across two rows; native search drops
+        // its selected match when the dimensions change (search/screen.zig).
+        t.resize(2, 3);
+        expect(highlights(t)).toEqual([[match(0, 1)], [match(0, 0)], []]);
+        t.scrollViewport({ kind: 'bottom' });
+        t.resize(10, 3);
+        t.write('\x1b[?1049h\x1b[Hhit hit');
+        expect(highlights(t)).toEqual([[match(0, 2), match(4, 6)], [], []]);
+        t.write('\x1b[?1049l');
+        expect(highlights(t)[1]).toEqual([match(0, 2)]);
+        t.write('\x1bc');
+        expect(highlights(t)).toEqual([[], [], []]);
+        search.dispose();
+      },
+      { scrollbackLimit: 100 }
+    );
+  });
+
+  test('the last session to find is displayed until it ends', () => {
+    withTerm(16, 2, (t) => {
+      t.write('one two three');
+      const first = t.createSearch();
+      const second = t.createSearch();
+      first.find('two', 'next');
+      second.find('three', 'next');
+      expect(highlights(t)[0]).toEqual([match(8, 12, true), match(8, 12)]);
+      first.dispose(); // not displayed: the overlay stays
+      expect(highlights(t)[0]).toEqual([match(8, 12, true), match(8, 12)]);
+      second.find('missing', 'next');
+      expect(highlights(t)[0]).toEqual([]);
+      second.dispose();
+    });
+  });
+
+  test('sessions end with the terminal', () => {
+    const t = fresh().createTerminal(10, 2);
+    t.write('word');
+    const search = t.createSearch();
+    search.find('word', 'next');
+    t.free();
+    expect(() => search.find('word', 'next')).toThrow();
+    search.dispose();
+  });
+
+  test('history pruning keeps the overlay consistent with retained rows', () => {
+    withTerm(
+      10,
+      2,
+      (t) => {
+        t.write('hit\r\n');
+        const search = t.createSearch();
+        search.find('hit', 'next');
+        for (let i = 0; i < 8; i++) t.write('row\r\n'.repeat(2500));
+        expect(t.getScrollbackLength()).toBeLessThan(20000); // the first rows were pruned
+        expect(highlights(t)).toEqual([[], []]);
+        t.scrollViewport({ kind: 'top' });
+        expect(highlights(t).flat()).toEqual([]);
+        expect(search.find('hit', 'next')).toBeNull();
+        search.dispose();
+      },
+      { scrollbackLimit: 100 }
+    );
+  });
+});
+
 describe("upstream's unmarked spacer-head clear", () => {
   const cell = (cells: GhosttyCell[], x: number) => ({
     width: cells[x].width,
@@ -1137,6 +1644,102 @@ describe('scrolled viewport', () => {
   });
 });
 
+describe('clearViewport (xterm.js clear)', () => {
+  const blank = (t: GhosttyTerminal, y: number) =>
+    t.getLine(y)!.every((c) => c.codepoint === 0 && c.bg_default === true);
+
+  test('keeps the native cursor row as row 0 and clears the rest and history in the default style', () => {
+    withTerm(12, 4, (t) => {
+      t.write(lines(0, 20));
+      t.write(
+        `\x1b[1;4:3;38;2;1;2;3;58;5;9;48;5;200m$\x1b[0m ${link('https://h.example', 'ln')} e\u0301中\r\n`
+      );
+      // The pen keeps a background, which native erases would otherwise fill with.
+      t.write('below\x1b[31;48;2;9;8;7mZ\x1b[3;3H');
+      const pen = t.getLine(3)![5];
+      const row = {
+        cells: t.getLine(2),
+        cluster: t.getGrapheme(2, 5),
+        uri: t.getHyperlinkUri(2, 2),
+      };
+      t.scrollViewport({ kind: 'top' });
+
+      t.clearViewport();
+
+      expect({
+        cells: t.getLine(0),
+        cluster: t.getGrapheme(0, 5),
+        uri: t.getHyperlinkUri(0, 2),
+      }).toEqual(row);
+      expect(row.cluster).toEqual([0x65, 0x301]);
+      expect(range(3).map((y) => blank(t, y + 1))).toEqual([true, true, true]);
+      expect(t.getCursor()).toMatchObject({ x: 2, y: 0 });
+      expect(t.getScrollbackLength()).toBe(0);
+      expect(t.getScrollState()).toMatchObject({ following: true, total: 4 });
+      expect(drain(t)).toEqual([]);
+      t.write('X');
+      expect(t.getLine(0)![2]).toEqual({ ...pen, codepoint: 0x58 });
+    });
+  });
+
+  test('restores margins and the saved cursor, and keeps margin reports from the pty', () => {
+    withTerm(12, 4, (t) => {
+      t.write(`${lines(0, 6)}\x1b[2;3r\x1b[?69h\x1b[3;9s\x1b[2;2H\x1b7\x1b[4;6Hrow`);
+      t.clearViewport();
+      expect([text(t, 0), t.getCursor().x, t.getCursor().y]).toEqual(['     row', 8, 0]);
+      expect(drain(t)).toEqual([]);
+      t.write('\x1bP$qr\x1b\\\x1bP$qs\x1b\\\x1b8');
+      expect(drain(t).join('')).toBe('\x1bP1$r2;3r\x1b\\\x1bP1$r3;9s\x1b\\');
+      expect(t.getCursor()).toMatchObject({ x: 1, y: 1 });
+    });
+  });
+
+  test('does nothing on row 0 without history, like xterm.js, but clears below with history', () => {
+    withTerm(12, 4, (t) => {
+      t.write('top\r\nnext\x1b[H');
+      t.clearViewport();
+      expect([text(t, 0), text(t, 1)]).toEqual(['top', 'next']);
+      t.write(`\x1b[4H${lines(0, 6)}\x1b[H\x1b[Khead`);
+      t.clearViewport();
+      expect(text(t, 0)).toBe('head');
+      expect(range(3).map((y) => blank(t, y + 1))).toEqual([true, true, true]);
+      expect(t.getScrollbackLength()).toBe(0);
+    });
+  });
+
+  test('clears only the alternate screen there', () => {
+    withTerm(12, 4, (t) => {
+      t.write(`${lines(0, 6)}\x1b[?1049hA\r\nB\r\nC`);
+      t.clearViewport();
+      expect([text(t, 0), blank(t, 1), t.getCursor().y]).toEqual(['C', true, 0]);
+      t.write('\x1b[?1049l');
+      expect(t.getScrollbackLength()).toBe(3);
+    });
+  });
+
+  test('limitations: pending wrap is cleared; off ground or unaddressable only erases history', () => {
+    withTerm(12, 4, (t) => {
+      t.write(`${lines(0, 6)}abcdefghijkl`);
+      t.clearViewport();
+      t.write('Z');
+      expect([text(t, 0), blank(t, 1)]).toEqual(['abcdefghijkZ', true]);
+    });
+    for (const setup of ['tail\x1b[3', '\x1b[2;4r\x1b[?6h\x1b[2;2H']) {
+      withTerm(12, 4, (t) => {
+        t.write(lines(0, 40) + setup);
+        const rows = range(4).map((y) => t.getLine(y));
+        const cursor = t.getCursor();
+        t.clearViewport();
+        expect(range(4).map((y) => t.getLine(y))).toEqual(rows);
+        expect([t.getCursor(), t.getScrollbackLength()]).toEqual([cursor, 0]);
+        // The unfinished sequence completes, and the history budget is back.
+        t.write('1mX\x1b[r\x1b[?6l\x1b[4H\r\n\n\n\n');
+        expect(t.getScrollbackLength()).toBe(4);
+      });
+    }
+  });
+});
+
 describe('logical lines', () => {
   test('span soft wraps in SCREEN coordinates, trim blanks and stop at hard newlines', () => {
     withTerm(
@@ -1222,6 +1825,19 @@ describe('replies and host callbacks', () => {
     });
   });
 
+  test('standalone polling cannot steal replies from the host effect stream', () => {
+    withTerm(10, 2, (t) => {
+      t.write('\x1b[5n\x07'.repeat(800));
+      expect(t.readResponse()).toBe('\x1b[0n'.repeat(64));
+      expect(drain(t)).toEqual([...Array(11).fill('\x1b[0n'.repeat(64)), '\x1b[0n'.repeat(32)]);
+      t.write('\x1b[5n');
+      t.enableHostEvents();
+      expect(() => t.readResponse()).toThrow('readResponse() is unavailable');
+      expect(() => t.hasResponse()).toThrow('readResponse() is unavailable');
+      expect(t.takeHostEvents()).toEqual([{ type: 'reply', data: '\x1b[0n' }]);
+    });
+  });
+
   test('long replies are chunked without splitting UTF-8', () => {
     withTerm(10, 2, (t) => {
       const native = impl(t);
@@ -1257,10 +1873,117 @@ describe('replies and host callbacks', () => {
       fail.title = true;
       expect(() => t.write('\x07\x1b]2;x\x07after')).toThrow('terminal_get TITLE failed');
       expect(text(t, 0)).toBe('after'); // parsing completed
+      const input = new TextEncoder().encode('\x1b]2;x\x07tail');
+      let failure: unknown;
+      try {
+        t.writeUntil(input, ['osc-end']);
+      } catch (error) {
+        failure = error;
+      }
+      if (!(failure instanceof VTWriteError)) throw new Error('missing native parser progress');
+      expect(failure.result.consumed).toBe(input.length - 4);
+      expect(String(failure.cause)).toContain('terminal_get TITLE failed');
       fail.title = false;
       expect(t.takeHostEvents()).toEqual([{ type: 'bell' }]);
       t.write('\x1b]2;ok\x07');
       expect(t.takeHostEvents()).toEqual([{ type: 'title', title: 'ok' }]);
+    } finally {
+      t.free();
+    }
+  });
+
+  type Fn5 = (a: number, b: number, c: number, d: number, e: number) => number;
+
+  test('a native write failure does not leave its callback error to a later call', () => {
+    const fail = { title: false, write: false };
+    const g = new Ghostty(
+      patchedExports((ex) => {
+        const types = readManifest(ex).types;
+        const get = ex.ghostty_terminal_get as (t: number, d: number, o: number) => number;
+        const until = ex.ghostty_terminal_vt_write_until as Fn5;
+        ex.ghostty_terminal_get = (t: number, d: number, o: number) =>
+          fail.title && d === types.GhosttyTerminalData.values.TITLE
+            ? types.GhosttyResult.values.INVALID_VALUE
+            : get(t, d, o);
+        ex.ghostty_terminal_vt_write_until = (
+          t: number,
+          p: number,
+          n: number,
+          b: number,
+          o: number
+        ) => {
+          const result = until(t, p, n, b, o);
+          return fail.write ? types.GhosttyResult.values.INVALID_VALUE : result;
+        };
+      })
+    );
+    const failing = g.createTerminal(10, 2);
+    const other = g.createTerminal(10, 2);
+    try {
+      failing.enableHostEvents();
+      fail.title = fail.write = true;
+      // The title callback fails first; the native failure after it wins.
+      expect(() =>
+        failing.writeUntil(new TextEncoder().encode('\x1b]2;x\x07'), ['osc-end'])
+      ).toThrow('terminal_vt_write_until failed');
+      fail.title = fail.write = false;
+      other.write('ok');
+      expect(text(other, 0)).toBe('ok');
+      failing.write('\x1b]2;fine\x07');
+      expect(failing.takeHostEvents()).toEqual([{ type: 'title', title: 'fine' }]);
+    } finally {
+      failing.free();
+      other.free();
+    }
+  });
+
+  test('a callback error inside a host resize is thrown after the size is committed', () => {
+    const fail = { title: false, resize: false };
+    let table: WebAssembly.Table | undefined;
+    let titleCallback = 0;
+    const g = new Ghostty(
+      patchedExports((ex) => {
+        const types = readManifest(ex).types;
+        const get = ex.ghostty_terminal_get as (t: number, d: number, o: number) => number;
+        const resize = ex.ghostty_terminal_resize as Fn5;
+        table = ex.__indirect_function_table as WebAssembly.Table;
+        ex.ghostty_terminal_get = (t: number, d: number, o: number) =>
+          fail.title && d === types.GhosttyTerminalData.values.TITLE
+            ? types.GhosttyResult.values.INVALID_VALUE
+            : get(t, d, o);
+        ex.ghostty_terminal_resize = (
+          handle: number,
+          c: number,
+          r: number,
+          w: number,
+          h: number
+        ) => {
+          const result = resize(handle, c, r, w, h);
+          // A callback fails during the committed native resize, through its real trampoline.
+          if (fail.resize) (table!.get(titleCallback) as (h: number, u: number) => void)(handle, 0);
+          return result;
+        };
+      })
+    );
+    const t = g.createTerminal(10, 2);
+    try {
+      t.enableHostEvents();
+      t.setCellPixelSize(8, 16);
+      titleCallback = impl(t).instance.titleChangedCallback();
+      fail.title = fail.resize = true;
+      expect(() => t.resize(20, 4)).toThrow('terminal_get TITLE failed');
+      fail.title = fail.resize = false;
+      expect(t.getDimensions()).toEqual({ cols: 20, rows: 4 });
+      expect(t.getLine(3)).toHaveLength(20);
+      // A later write keeps the committed size instead of restoring the old one.
+      t.write('x');
+      t.write('\x1b[18t');
+      expect(t.takeHostEvents()).toEqual([{ type: 'reply', data: '\x1b[8;4;20t' }]);
+      fail.title = fail.resize = true;
+      expect(() => t.setCellPixelSize(9, 18)).toThrow('terminal_get TITLE failed');
+      fail.title = fail.resize = false;
+      t.write('y');
+      expect(t.takeHostEvents()).toEqual([]);
     } finally {
       t.free();
     }
@@ -1470,6 +2193,35 @@ describe('render hold (synchronized output)', () => {
       expect(t.needsFullRedraw()).toBe(true);
       t.clearDirty();
       expect(t.needsFullRedraw()).toBe(false);
+    });
+  });
+
+  test('a held frame keeps search highlights only when captured unchanged since the last paint', () => {
+    held((t) => {
+      const highlights = (v: View) => range(3).map((y) => v.getRowHighlights!(y));
+      t.write('hit\r\nmiss');
+      const search = t.createSearch();
+      search.find('hit', 'next');
+      const shown = highlights(t);
+      expect(shown[0]).toContainEqual({ start: 0, end: 2, selected: true });
+      t.clearDirty(); // a live paint of these highlights
+      t.write('\x1b[?2026h\x1b[Hhit\r\nhit');
+      const p = t.getPresentation();
+      expect(p).not.toBe(t);
+      expect(highlights(p)).toEqual(shown);
+      // Live rows changed: the live overlay follows them, the frame does not.
+      expect(highlights(t)[1]).toContainEqual({ start: 0, end: 2, selected: false });
+      expect(highlights(p)).toEqual(shown);
+      t.write('\x1b[?2026l');
+
+      // Output before the hold starts: the frame differs from the last paint,
+      // and highlights cannot be fed inside a write, so it has none.
+      highlights(t);
+      t.clearDirty();
+      t.write('\x1b[3;1Hhit\x1b[?2026h\x1b[Hzzz');
+      expect(highlights(t.getPresentation())).toEqual([[], [], []]);
+      expect(highlights(t)[2]).toContainEqual({ start: 0, end: 2, selected: false });
+      search.dispose();
     });
   });
 
