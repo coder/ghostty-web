@@ -211,7 +211,7 @@ export interface IBuffer {
   readonly cursorX: number;
   /** Cursor row (0-indexed), relative to baseY. */
   readonly cursorY: number;
-  /** Absolute row at the top of the viewport, suitable for scrollToLine(). */
+  /** Absolute row at the top of the viewport. */
   readonly viewportY: number;
   /** Absolute row where the active grid begins, after retained history. */
   readonly baseY: number;

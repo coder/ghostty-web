@@ -317,6 +317,7 @@ export class Terminal implements ITerminalCore {
         break;
 
       case 'scrollback':
+        this.buffer.invalidate();
         this.linkDetector?.invalidateCache();
         this.rendererThread?.wakeup();
         this.surface?.sync();
@@ -394,6 +395,7 @@ export class Terminal implements ITerminalCore {
   private handleThemeChange(): void {
     if (!this.renderer || !this.wasmTerm) return;
     this.wasmTerm.setColors(this.buildWasmConfig());
+    this.buffer.invalidate();
     this.renderer.setTheme(this.options.theme ?? {});
     this.render();
   }
@@ -583,6 +585,7 @@ export class Terminal implements ITerminalCore {
       // Synchronized output (2026): the renderer presents the frame each hold
       // began with (see GhosttyTerminal.getPresentation); buffer reads stay live.
       this.wasmTerm.enableRenderHold();
+      this.buffer.initialize();
 
       this.termio = new Termio(this.wasmTerm, {
         disposed: () => this.isDisposed || !this.isOpen,
