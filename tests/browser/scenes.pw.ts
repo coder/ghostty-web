@@ -73,7 +73,12 @@ for (const scene of SCENES) {
     expect(raw.dpr, 'baseline-dpr').toStrictEqual(1);
     if (scene.lines) {
       const lines = await Promise.all(scene.lines.map((_, row) => term.bufferLineText(row)));
-      expect(lines, 'scene-text').toStrictEqual(scene.lines);
+      // The reviewed visual fixtures store right-trimmed text. The public
+      // buffer preserves printed spaces (tested separately in xterm-buffer).
+      expect(
+        lines.map((line) => line?.trimEnd()),
+        'scene-text'
+      ).toStrictEqual(scene.lines);
     }
     if (scene.action?.kind === 'history') {
       expect(viewportLines(image, grid), 'visible-history-rows').toStrictEqual(

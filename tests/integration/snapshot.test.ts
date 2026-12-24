@@ -25,6 +25,8 @@ describe('native terminal snapshots', () => {
     term.onBell(() => events.push('bell'));
     term.onTitleChange((title) => events.push(`title:${title}`));
     try {
+      const screens: string[] = [];
+      term.buffer.onBufferChange((buffer) => screens.push(buffer.type));
       term.open(document.createElement('div'));
       snapshot.fill(0); // the restored terminal no longer borrows the input
       expect([term.cols, term.rows, term.options.cols, term.options.rows]).toEqual([96, 3, 96, 3]);
@@ -39,6 +41,7 @@ describe('native terminal snapshots', () => {
       expect(bufferLines(term)[1]).toBe('  alt!');
       term.write('\x1b[?1049l');
       expect(term.buffer.active.type).toBe('normal');
+      expect(screens).toEqual(['normal']);
       expect(bufferLines(term)).toEqual(history);
       term.write('!');
       expect(bufferLines(term).at(-1)).toBe('main!');

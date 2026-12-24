@@ -95,6 +95,17 @@ export class BufferNamespace implements IBufferNamespace, IDisposable {
     this.alternateBuffer = new Buffer(this, 'alternate');
   }
 
+  /** @internal Establish the restored screen without emitting a change. */
+  initialize(): void {
+    this.syncedType = this.activeType;
+    this.invalidate();
+  }
+
+  /** @internal Refresh line views after changes that cannot switch screens. */
+  invalidate(): void {
+    this.writeGeneration++;
+  }
+
   get active(): IBuffer {
     return this.activeType === 'alternate' ? this.alternateBuffer : this.normalBuffer;
   }
@@ -119,7 +130,7 @@ export class BufferNamespace implements IBufferNamespace, IDisposable {
    * always after a reset, as xterm.js does.
    */
   sync(reset = false): void {
-    this.writeGeneration++;
+    this.invalidate();
     const type = this.activeType;
     if (type === this.syncedType && !reset) return;
     this.syncedType = type;
