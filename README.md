@@ -81,10 +81,11 @@ Provide a keyboard-accessible **Read terminal output** button that calls `term.f
 
 ### xterm.js compatibility
 
-The browser contract tests in `tests/browser/xterm*.pw.ts` run the same public API scenarios against this library and xterm.js 5.5.0. This is not a drop-in replacement for every xterm.js extension.
+The compatibility target is xterm.js 5.5.0. This is not a drop-in replacement for every xterm.js extension.
 
 - `input(data)` sends data to the PTY, not the screen. `input(data, false)` also sends data but does not follow output or clear selection. Use `write()` for PTY output.
-- Return `true` from custom key and wheel handlers to continue terminal handling, `false` to skip it. Remove any inversion used with earlier ghostty-web versions. `onKey` reports the encoded key, not the DOM key name.
+- Return `true` from custom key and wheel handlers to continue terminal handling, `false` to skip it. Remove any inversion used with earlier ghostty-web versions. Key handlers also receive releases. `onKey` reports the encoded key, not the DOM key name.
+- Ctrl+Shift+C copies an active selection. `scrollPages()` keeps one row of overlap. Buffer lines follow their row index when history is pruned, so copy the text to retain it.
 - `select()` and `selectLines()` use absolute, zero-based buffer rows. `getSelectionPosition()` returns an exclusive end column, including for offscreen selections. `onScroll` reports `buffer.active.viewportY`. The separate `term.viewportY` extension still measures distance from the bottom.
 - Custom link providers receive one-based buffer lines and use one-based inclusive ranges. Dispose the registration to remove a provider. Explicit OSC 8 links retain priority and the built-in URI policy.
 - Wait for write callbacks or `onWriteParsed` before relying on parsed output. Completion does not require painting. Native writes without callbacks or pending completion work can still run synchronously. Open the terminal before writing or resizing. Finish queued writes before using synchronous extensions such as `snapshot()` and `writeUntil()`.

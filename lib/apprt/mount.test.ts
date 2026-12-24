@@ -275,6 +275,29 @@ describe('BrowserMount', () => {
     expect(painted).toBe(1);
   });
 
+  test('disposal after a failed open releases every retained provider once', async () => {
+    const mount = new BrowserMount(await Ghostty.load(), { autoFocus: true });
+    const disposed: number[] = [];
+    for (const id of [1, 2]) {
+      mount.registerLinkProvider({
+        provideLinks: (_, done) => done([]),
+        dispose() {
+          disposed.push(id);
+          if (id === 1) throw new Error('dispose failed');
+        },
+      });
+    }
+    const host = fixture().el;
+    host.focus = () => {
+      throw new Error('focus refused');
+    };
+    expect(() => mount.open(host)).toThrow('focus refused');
+    expect(disposed).toEqual([]);
+    expect(() => mount.dispose()).toThrow('dispose failed');
+    mount.dispose();
+    expect(disposed).toEqual([1, 2]);
+  });
+
   test('a failed open restores the host and a retry restores the snapshot', async () => {
     const ghostty = await Ghostty.load();
     const source = mountOn(ghostty, fixture().el);

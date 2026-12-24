@@ -329,22 +329,25 @@ describe('Terminal', () => {
       term.dispose();
     });
 
-    test('dispose() calls addon dispose', async () => {
-      const term = await createIsolatedTerminal();
-      term.open(container!);
-
-      let disposeCalled = false;
-      const mockAddon = {
-        activate: (terminal: any) => {},
-        dispose: () => {
-          disposeCalled = true;
+    test('a reused addon is disposed once per activation', async () => {
+      let disposals = 0;
+      const addon = {
+        activate() {},
+        dispose() {
+          disposals++;
         },
       };
-
-      term.loadAddon(mockAddon);
-      term.dispose();
-
-      expect(disposeCalled).toBe(true);
+      for (let i = 1; i <= 2; i++) {
+        const term = await createIsolatedTerminal();
+        term.open(container!);
+        term.loadAddon(addon);
+        if (i === 1) {
+          addon.dispose();
+          addon.dispose();
+        }
+        term.dispose();
+        expect(disposals).toBe(i);
+      }
     });
   });
 

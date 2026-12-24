@@ -1402,9 +1402,11 @@ export class BrowserMount {
     this.scrollbar = undefined;
     this.browserSurface = undefined;
 
+    const inactive: ILinkProvider[] = [];
     for (const entry of this.providers) {
       // A failed open releases its registration, not the provider needed for retry.
       if (!this.isDisposed) entry.active?.dispose();
+      else if (!entry.active) inactive.push(entry.provider);
       entry.active = undefined;
     }
     if (this.isDisposed) {
@@ -1414,7 +1416,16 @@ export class BrowserMount {
     const links = this.linkDetector;
     this.linkDetector = undefined;
     try {
+      const errors: unknown[] = [];
+      for (const provider of inactive) {
+        try {
+          provider.dispose?.();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
       links?.dispose();
+      if (errors.length) throw errors[0];
     } finally {
       this.wasmTerm?.free();
       this.wasmTerm = undefined;

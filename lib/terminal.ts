@@ -24,10 +24,14 @@ function clampInt(value: number, min: number, max: number): number {
   return Number.isFinite(value) ? Math.max(min, Math.min(Math.floor(value), max)) : min;
 }
 
+// Explicit disposal must be idempotent, but the next activation needs the
+// original method rather than the previous terminal's unregister wrapper.
+const addonDisposers = new WeakMap<ITerminalAddon, () => void>();
+
 /** Public terminal API backed by one embedded browser surface. */
 export class Terminal implements ITerminalCore {
   private readonly mount: BrowserMount;
-  private readonly addons = new Set<ITerminalAddon>();
+  private readonly addons = new Map<ITerminalAddon, () => void>();
   private readonly writes: { data: string | Uint8Array; callback?: () => void }[] = [];
   private writeIndex = 0;
   private writeTimer?: ReturnType<typeof setTimeout>;
@@ -410,16 +414,21 @@ export class Terminal implements ITerminalCore {
   loadAddon(addon: ITerminalAddon): void {
     if (this.mount.disposed) throw new Error('Terminal has been disposed');
     if (this.addons.has(addon)) return;
-    const dispose = addon.dispose.bind(addon);
+    const dispose = addonDisposers.get(addon) ?? addon.dispose.bind(addon);
+    addonDisposers.set(addon, dispose);
     addon.activate(this);
     if (this.mount.disposed) {
       dispose();
       return;
     }
-    this.addons.add(addon);
-    addon.dispose = () => {
-      if (this.addons.delete(addon)) dispose();
+    const release = () => {
+      if (this.addons.get(addon) !== release) return;
+      this.addons.delete(addon);
+      if (addon.dispose === release) addon.dispose = () => {};
+      dispose();
     };
+    this.addons.set(addon, release);
+    addon.dispose = release;
   }
   /** @internal Search sessions belong to one open surface. */
   get searchHost(): { createSearch(): NativeSearch } | undefined {
@@ -611,9 +620,9 @@ export class Terminal implements ITerminalCore {
       this.writes.length = 0;
       if (this.writeTimer !== undefined) clearTimeout(this.writeTimer);
       this.writeTimer = undefined;
-      for (const addon of [...this.addons].reverse()) {
+      for (const release of [...this.addons.values()].reverse()) {
         try {
-          addon.dispose();
+          release();
         } catch (error) {
           errors.push(error);
         }
