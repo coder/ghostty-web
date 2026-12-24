@@ -186,8 +186,9 @@ export class BrowserAccessibility {
     if (focused) {
       if (following) output.setSelectionRange(this.caret, this.caret);
       else if (textChanged) {
-        const map = (offset: number) => mapOffset(offset, prev, next, change);
-        output.setSelectionRange(map(start), map(end), direction);
+        const from = mapOffset(start, prev, next, change);
+        const to = start === end ? from : mapOffset(end, prev, next, change, true);
+        output.setSelectionRange(from, Math.max(from, to), direction);
       }
     }
     if (change && !next.text.trim()) this.announcer.replaceChildren();
@@ -285,6 +286,7 @@ export class BrowserAccessibility {
     const newline = text.indexOf('\n');
     if (
       this.submitted &&
+      start === prev.caret &&
       newline > 0 &&
       performance.now() <= this.echoDeadline &&
       Array.from(text.slice(0, newline)).length === this.pendingEcho
@@ -338,7 +340,8 @@ function mapOffset(
   offset: number,
   prev: ViewportText | null,
   next: ViewportText,
-  change: TextChange | null
+  change: TextChange | null,
+  selectionEnd = false
 ): number {
   if (!prev || !change) return Math.min(offset, next.text.length);
   let mapped = offset;
@@ -351,7 +354,7 @@ function mapOffset(
   if (change.insert) {
     const start = utf16Offset(next.text, change.insert[0]);
     const end = utf16Offset(next.text, change.insert[1]);
-    if (mapped >= start) mapped += end - start;
+    if (mapped > start || (!selectionEnd && mapped === start)) mapped += end - start;
   }
   return Math.min(mapped, next.text.length);
 }

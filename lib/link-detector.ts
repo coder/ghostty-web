@@ -153,7 +153,10 @@ export class LinkDetector {
     for (const [index, reply] of scan.replies.entries()) {
       const error = await reply;
       if (this.rowScans.get(row) !== scan) return undefined;
-      if (error !== undefined) throw error;
+      if (error !== undefined) {
+        this.rowScans.delete(row);
+        throw error;
+      }
       const link = this.cachedLinkAt(col, row, index);
       if (link) return link;
     }

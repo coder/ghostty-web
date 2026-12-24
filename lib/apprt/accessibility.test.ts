@@ -130,6 +130,19 @@ describe('BrowserAccessibility', () => {
     expect(f.announcements()).toEqual([]);
   });
 
+  test('only suppresses a submitted echo starting at the prompt', () => {
+    for (const echo of [false, true]) {
+      const f = setup(20, 4);
+      f.t.write('$ ');
+      f.present();
+      f.a11y.noteInput('secret');
+      f.a11y.noteInput('\r');
+      f.t.write(`${echo ? 'secret' : ''}\r\nresult\r\n$ `);
+      f.present();
+      expect(f.announcements()).toEqual(['result\n$ ']);
+    }
+  });
+
   test('a held frame is presented instead of the live terminal behind it', () => {
     const f = setup(10, 2);
     f.t.enableRenderHold();
@@ -186,6 +199,10 @@ describe('BrowserAccessibility', () => {
       'backward',
     ]);
     expect(output.value.slice(output.selectionStart, output.selectionEnd)).toBe('two');
+    output.setSelectionRange(8, 12);
+    f.t.write('\r\nagain');
+    f.present();
+    expect(output.value.slice(output.selectionStart, output.selectionEnd)).toBe('more');
   });
 
   test('Escape returns focus to input; keys and clipboard events stay inside', () => {

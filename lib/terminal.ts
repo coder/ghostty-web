@@ -96,6 +96,7 @@ export class Terminal implements ITerminalCore {
   // Link detection system
   private linkDetector?: LinkDetector;
   private currentHoveredLink?: ILink;
+  private hoverRetain?: IDisposable;
   private hoverFrame?: {
     clientX: number;
     clientY: number;
@@ -1820,15 +1821,13 @@ export class Terminal implements ITerminalCore {
     this.scrollbar = undefined;
     this.browserSurface = undefined;
 
-    // Dispose link detector
-    if (this.linkDetector) {
-      this.linkDetector.dispose();
-      this.linkDetector = undefined;
-    }
-
-    // Free WASM terminal
-    if (this.wasmTerm) {
-      this.wasmTerm.free();
+    const links = this.linkDetector;
+    this.linkDetector = undefined;
+    this.currentHoveredLink = this.hoverRetain = undefined;
+    try {
+      links?.dispose();
+    } finally {
+      this.wasmTerm?.free();
       this.wasmTerm = undefined;
     }
 
@@ -1955,8 +1954,14 @@ export class Terminal implements ITerminalCore {
         // enter/leave callback pair for the same link after unrelated output.
         if (!previous || !link || !this.linkDetector?.sameHover(previous, link)) {
           // A custom hover callback can reset the terminal or move the pointer.
+          const previousRetain = this.hoverRetain;
+          this.hoverRetain = link && this.linkDetector?.retainLink(link);
           this.currentHoveredLink = link;
-          previous?.hover?.(false);
+          try {
+            previous?.hover?.(false);
+          } finally {
+            previousRetain?.dispose();
+          }
           if (generation !== this.hoverGeneration || this.isDisposed) return;
           link?.hover?.(true);
           if (generation !== this.hoverGeneration || this.isDisposed) return;
@@ -2030,7 +2035,13 @@ export class Terminal implements ITerminalCore {
           this.canvas.style.cursor = 'text';
         }
       }
-      previous.hover?.(false);
+      const retain = this.hoverRetain;
+      this.hoverRetain = undefined;
+      try {
+        previous.hover?.(false);
+      } finally {
+        retain?.dispose();
+      }
     }
   };
 
