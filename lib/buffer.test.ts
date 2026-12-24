@@ -559,6 +559,25 @@ describe('BufferNamespace over the native screens', () => {
 });
 
 describe('Buffer offsets', () => {
+  test('a held row reflects pruning and reset before scroll listeners run', async () => {
+    await session({ cols: 20, rows: 4, scrollback: 1000 }, (term) => {
+      term.write('one\r\ntwo\r\nthree\r\nfour\r\nfive');
+      const line = term.buffer.active.getLine(0)!;
+      expect(line.translateToString(true)).toBe('one');
+      term.scrollToTop();
+      term.options.scrollback = 0;
+      expect(line.translateToString(true)).toBe('two');
+      term.options.scrollback = 1000;
+      term.write('\r\nsix');
+      term.scrollToTop();
+      expect(line.translateToString(true)).toBe('two');
+      const seen: string[] = [];
+      term.onScroll(() => seen.push(line.translateToString(true)));
+      term.reset();
+      expect(seen).toEqual(['']);
+    });
+  });
+
   test('baseY and viewportY track history, scrolling, the alternate screen and reset', async () => {
     await session({ cols: 20, rows: 4, scrollback: 1000 }, (term) => {
       term.write(Array.from({ length: 30 }, (_, i) => `line ${i}\r\n`).join('') + 'PROMPT$ ');
