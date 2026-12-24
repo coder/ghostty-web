@@ -7,7 +7,9 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { Terminal as XtermTerminal } from '@xterm/headless';
-import type { ITerminalOptions } from './interfaces';
+import { BufferNamespace } from './buffer';
+import { Ghostty, type GhosttyTerminal } from './ghostty';
+import type { IBuffer, ITerminalOptions } from './interfaces';
 import type { Terminal } from './terminal';
 import { createIsolatedTerminal } from './test-helpers';
 import { UnderlineStyle } from './types';
@@ -97,13 +99,15 @@ describe('Buffer API', () => {
       expect(buffer.length).toBeGreaterThanOrEqual(24);
     });
 
-    test('should return null cell', () => {
+    test('should return a fresh empty null cell, as xterm.js CellData', () => {
       const buffer = term.buffer.active;
       const nullCell = buffer.getNullCell();
 
       expect(nullCell.getCode()).toBe(0);
       expect(nullCell.getChars()).toBe('');
-      expect(nullCell.getWidth()).toBe(1);
+      expect(nullCell.getWidth()).toBe(0);
+      expect(nullCell.isAttributeDefault()).toBe(true);
+      expect(buffer.getNullCell()).not.toBe(nullCell);
     });
   });
 
@@ -234,6 +238,16 @@ describe('Buffer API', () => {
       ]);
     });
 
+    test('the blank last column before a wrapped wide character has width 0 (xterm.js: 1)', () => {
+      term.write(`${'a'.repeat(79)}界`);
+      const cell = term.buffer.active.getLine(0)!.getCell(79)!;
+      expect([cell.getChars(), cell.getWidth(), term.buffer.active.getLine(1)!.isWrapped]).toEqual([
+        '',
+        0,
+        true,
+      ]);
+    });
+
     test('should detect strikethrough text', () => {
       term.write('\x1b[9mStrike\x1b[0m');
       const buffer = term.buffer.active;
@@ -279,24 +293,26 @@ describe('Buffer API', () => {
       expect(cell!.isFaint()).toBe(1);
     });
 
-    test('should return RGB foreground color', () => {
-      term.write('\x1b[31mRed\x1b[0m'); // ANSI red
-      const buffer = term.buffer.active;
-      const line = buffer.getLine(0);
-      const cell = line!.getCell(0);
-
-      const color = cell!.getFgColor();
-      expect(color).toBeGreaterThan(0);
-    });
-
-    test('should return RGB background color', () => {
-      term.write('\x1b[41mRed BG\x1b[0m'); // ANSI red background
-      const buffer = term.buffer.active;
-      const line = buffer.getLine(0);
-      const cell = line!.getCell(0);
-
-      const color = cell!.getBgColor();
-      expect(color).toBeGreaterThan(0);
+    test('palette colors report the natively resolved RGB color (no palette modes)', () => {
+      term.write('\x1b[31;41mR\x1b[38;5;100;48;5;200mP\x1b[0mD');
+      const line = term.buffer.active.getLine(0)!;
+      expect(
+        [0, 1, 2].map((x) => {
+          const cell = line.getCell(x)!;
+          return [
+            cell.getFgColorMode(),
+            cell.getBgColorMode(),
+            cell.isFgPalette() || cell.isBgPalette(),
+            cell.isFgRGB() && cell.isBgRGB(),
+            cell.getFgColor() > 0 && cell.getBgColor() > 0,
+          ];
+        })
+      ).toEqual([
+        [0x3000000, 0x3000000, false, true, true],
+        [0x3000000, 0x3000000, false, true, true],
+        [0, 0, false, false, false],
+      ]);
+      expect([line.getCell(2)!.getFgColor(), line.getCell(2)!.getBgColor()]).toEqual([-1, -1]);
     });
 
     test('empty cell should return empty string', () => {
@@ -397,13 +413,9 @@ describe('Buffer API', () => {
       expect(line!.translateToString(true)).toBe(fullLine);
     });
 
-    test('should handle cursor at end of line', () => {
+    test('a pending wrap keeps cursorX on the last column (xterm.js reports cols)', () => {
       term.write('X'.repeat(80));
-      const buffer = term.buffer.active;
-
-      // Cursor stays at last column (79) until next character causes wrap
-      // This is standard terminal behavior
-      expect(buffer.cursorX).toBe(79);
+      expect(term.buffer.active.cursorX).toBe(79);
     });
 
     test('should handle multiple style attributes', () => {
@@ -420,7 +432,7 @@ describe('Buffer API', () => {
 });
 
 describe('Buffer text', () => {
-  test('column extraction matches xterm while retaining the established trimRight policy', async () => {
+  test('column extraction and trimRight match xterm', async () => {
     for (const text of ['a\x1b[3Cb  ', 'e\u0301界x', 'a\u00a0\u3000', '\x1b[42m\x1b[2K']) {
       await session({ cols: 16, rows: 3 }, async (term) => {
         const oracle = new XtermTerminal({ cols: 16, rows: 3, allowProposedApi: true });
@@ -437,11 +449,8 @@ describe('Buffer text', () => {
               [3, 9],
               [6, 16],
             ]) {
-              // The column oracle is xterm; ghostty-web's established trimRight
-              // also trims explicit whitespace, as pinned by the scene contracts.
-              const columns = expected.translateToString(false, start, end);
               expect(actual.translateToString(trim, start, end)).toBe(
-                trim ? columns.trimEnd() : columns
+                expected.translateToString(trim, start, end)
               );
             }
           }
@@ -452,30 +461,99 @@ describe('Buffer text', () => {
     }
   });
 
-  test('getChars and translation retain full active-row graphemes after later writes', async () => {
+  test('cells keep their full grapheme after later writes', async () => {
     await session({ cols: 16, rows: 3 }, (term) => {
       term.write('e\u0301界');
-      const oldLine = term.buffer.active.getLine(0)!;
-      const oldCell = oldLine.getCell(0)!;
-      expect(oldCell.getChars()).toBe('e\u0301');
+      const oldCell = term.buffer.active.getLine(0)!.getCell(0)!;
+      expect([oldCell.getChars(), oldCell.getCode()]).toEqual(['e\u0301', 0x301]);
       term.write('\r\x1b[2Knew');
       expect(oldCell.getChars()).toBe('e\u0301');
-      expect(oldLine.translateToString(true)).toBe('e\u0301界');
       expect(term.buffer.active.getLine(0)!.translateToString(true)).toBe('new');
     });
   });
 
-  test('history rows capture their own graphemes rather than the active screen', async () => {
+  test('history rows read their own graphemes rather than the active screen', async () => {
     await session({ cols: 16, rows: 3 }, (term) => {
       term.write('e\u0301界\r\nsecond\r\nthird\r\nACTIVE');
       expect(term.getScrollbackLength()).toBe(1);
       const history = term.buffer.normal.getLine(0)!;
       expect(history.getCell(0)!.getChars()).toBe('e\u0301');
       expect(history.translateToString(true)).toBe('e\u0301界');
-      term.write('\r\nmore');
-      term.resize(10, 3);
-      expect(history.getCell(0)!.getChars()).toBe('e\u0301');
-      expect(history.translateToString(true)).toBe('e\u0301界');
+    });
+  });
+});
+
+/** BufferNamespace over a bare native terminal; `write` is a write boundary. */
+async function native(body: (ns: BufferNamespace, write: (data: string) => void) => void) {
+  const wasmTerm: GhosttyTerminal = (await Ghostty.load()).createTerminal(12, 4);
+  const ns = new BufferNamespace({ wasmTerm });
+  try {
+    body(ns, (data) => {
+      wasmTerm.write(data);
+      ns.sync(data.includes('\x1bc'));
+    });
+  } finally {
+    ns.dispose();
+    wasmTerm.free();
+  }
+}
+
+const coordinates = (buffer: IBuffer) => ({
+  length: buffer.length,
+  cursor: [buffer.cursorX, buffer.cursorY],
+  baseY: buffer.baseY,
+  viewportY: buffer.viewportY,
+  line0: buffer.getLine(0)?.translateToString(true),
+});
+
+describe('BufferNamespace over the native screens', () => {
+  test('only the active buffer is readable; the inactive one reads as empty', async () => {
+    const empty = { length: 0, cursor: [0, 0], baseY: 0, viewportY: 0, line0: undefined };
+    await native((ns, write) => {
+      write('hi\r\nthere');
+      expect(coordinates(ns.alternate)).toEqual(empty);
+      write('\x1b[?1049h\x1b[HALT');
+      // xterm.js keeps the normal buffer readable here; the native API cannot.
+      expect(coordinates(ns.normal)).toEqual(empty);
+      expect(coordinates(ns.alternate)).toMatchObject({ length: 4, line0: 'ALT' });
+      write('\x1b[?1049l');
+      expect(coordinates(ns.normal)).toEqual({ ...empty, length: 4, cursor: [5, 1], line0: 'hi' });
+      expect(coordinates(ns.alternate)).toEqual(empty);
+    });
+  });
+
+  test('sync fires onBufferChange for net screen changes and every reset', async () => {
+    await native((ns, write) => {
+      const events: string[] = [];
+      const subscription = ns.onBufferChange((buffer) => {
+        expect(buffer).toBe(ns.active);
+        events.push(buffer.type);
+      });
+      write('\x1b[?1049h');
+      write('\x1b[?1049lnormal\x1b[?1049h'); // net: still alternate
+      write('\x1b[?1049l');
+      write('\x1bc'); // reset while normal still fires
+      expect(events).toEqual(['alternate', 'normal', 'normal']);
+      subscription.dispose();
+      write('\x1b[?1049h');
+      expect(events).toHaveLength(3);
+      ns.dispose();
+      ns.onBufferChange(() => events.push('after dispose'));
+      write('\x1b[?1049l');
+      expect(events).toHaveLength(3);
+    });
+  });
+
+  test('a line view rereads its row after a write and keeps it while inactive', async () => {
+    await native((ns, write) => {
+      write('old');
+      const line = ns.active.getLine(0)!;
+      write('\rnew');
+      expect(line.translateToString(true)).toBe('new');
+      write('\x1b[?1049hALT');
+      expect([line.translateToString(true), line.length]).toEqual(['new', 12]);
+      write('\x1b[?1049l\rback');
+      expect(line.translateToString(true)).toBe('back');
     });
   });
 });
@@ -486,8 +564,9 @@ describe('Buffer offsets', () => {
       term.write(Array.from({ length: 30 }, (_, i) => `line ${i}\r\n`).join('') + 'PROMPT$ ');
       const buffer = term.buffer.active;
       expect(buffer.baseY).toBe(27);
+      // trimRight drops only empty cells; the written space stays, as in xterm.js.
       expect(buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true)).toBe(
-        'PROMPT$'
+        'PROMPT$ '
       );
       term.scrollLines(-5);
       expect(buffer.viewportY).toBe(22);
