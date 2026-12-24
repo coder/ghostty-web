@@ -3,7 +3,7 @@
  * resize/reflow and scrollback retention, observed through the public API.
  */
 import { describe, expect, test } from 'bun:test';
-import type { Terminal } from '../../lib/index';
+import { type Terminal, VTWriteError } from '../../lib/index';
 import { bufferLines, splitAt, utf8, wasmTerm, withTerminal } from './support/terminal';
 
 const E = '\x1b';
@@ -197,6 +197,58 @@ describe('writeUntil', () => {
       term.write(bytes.subarray(start.consumed + end.consumed));
       expect(data).toEqual([`${E}[0n`]);
       expect(bufferLines(term)[0]).toBe('éZ');
+    }));
+
+  test('a throwing effect preserves the exact stop and the remaining FIFO for resume', () =>
+    withTerminal({}, ({ term, data, titles }) => {
+      const cause = new Error('bell listener');
+      term.onBell(() => {
+        throw cause;
+      });
+      const prefix = utf8(`é\x07${E}[5n${E}]2;once\x07`);
+      const input = new Uint8Array([...prefix, ...utf8('Z')]);
+      let failure: unknown;
+      try {
+        term.writeUntil(input, ['osc-end']);
+      } catch (error) {
+        failure = error;
+      }
+      if (!(failure instanceof VTWriteError)) throw new Error('missing parser progress');
+      expect(failure.cause).toBe(cause);
+      expect(failure.result).toEqual({
+        consumed: prefix.length,
+        reached: ['osc-end'],
+        kind: 'osc',
+        end: 'bel',
+        byte: 7,
+      });
+      expect([data, titles]).toEqual([[], []]);
+      term.write(input.subarray(failure.result.consumed));
+      expect([data, titles, bufferLines(term)[0]]).toEqual([[`${E}[0n`], ['once'], 'éZ']);
+    }));
+
+  test('a scroll observer failure reports the consumed prefix, not a nested write', () =>
+    withTerminal({ rows: 2 }, ({ term }) => {
+      term.write('line\r\n'.repeat(6));
+      term.scrollToTop();
+      const cause = new Error('scroll listener');
+      const sub = term.onScroll(() => {
+        sub.dispose();
+        term.writeUntil(utf8('n'), ['osc-end']);
+        throw cause;
+      });
+      const input = utf8(`\r\n${E}]2;ok\x07tail`);
+      let failure: unknown;
+      try {
+        term.writeUntil(input, ['osc-end']);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toMatchObject({
+        name: 'VTWriteError',
+        cause,
+        result: { consumed: input.length - 4 },
+      });
     }));
 
   test('ground can consume zero bytes or finish a partial UTF-8 sequence', () =>

@@ -46,7 +46,7 @@ import { Surface } from './surface';
 import { Termio } from './termio/termio';
 import type { ILink, ILinkProvider } from './types';
 import type { ProgramStatus, ProgressReport, WindowResizeRequest } from './vt/reports';
-import type { VTBoundary, VTWriteResult } from './vt/stream';
+import { type VTBoundary, VTWriteError, type VTWriteResult } from './vt/stream';
 
 // ============================================================================
 // Terminal Class
@@ -950,7 +950,7 @@ export class Terminal implements ITerminalCore {
     // listener threw after parsing. Wake before registering write callbacks.
     const changed = data.length !== 0 && stop?.consumed !== 0;
     if (failed || (changed && !this.awaitingEcho)) this.rendererThread?.wakeup();
-    if (failed) throw firstError;
+    if (failed) throw stop ? new VTWriteError(stop, firstError) : firstError;
     if (this.isDisposed) return stop;
 
     // Call callback if provided
@@ -965,7 +965,11 @@ export class Terminal implements ITerminalCore {
 
     if (changed && this.awaitingEcho) {
       this.awaitingEcho = false;
-      this.render();
+      try {
+        this.render();
+      } catch (error) {
+        throw stop ? new VTWriteError(stop, error) : error;
+      }
       // The echo is already painted. Preserve deferred onCursorMove delivery
       // without a redundant frame on every typed character.
       if (this.visible && this.wasmTerm && this.wasmTerm.getCursor().y !== this.lastCursorY) {
