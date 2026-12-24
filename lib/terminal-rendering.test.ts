@@ -76,6 +76,67 @@ async function open(options: ITerminalOptions = {}) {
   };
 }
 
+test('a throwing listener cannot strand a committed write or its nested queue', async () => {
+  const { term, frame } = await open();
+  const log: string[] = [];
+  const line = () => term.buffer.active.getLine(0)!.translateToString(true);
+  term.onWriteParsed(() => log.push(`parsed:${line()}`));
+  term.onBell(() => {
+    term.write('c', () => log.push(line()));
+    throw new Error('listener failed');
+  });
+  term.write('a\x07', () => {
+    log.push(line());
+    throw new Error('callback failed');
+  });
+  term.write('b', () => log.push(line()));
+  expect(frame).toThrow('listener failed');
+  expect(log).toEqual(['a', 'parsed:a']);
+  frame();
+  expect(log).toEqual(['a', 'parsed:a', 'ab', 'abc', 'parsed:abc']);
+});
+
+test('a rejected write is not acknowledged and the next write still drains', async () => {
+  const { term, frame } = await open();
+  const vt = term.wasmTerm!;
+  const write = vt.write;
+  vt.write = () => {
+    vt.write = write;
+    throw new Error('parser unavailable');
+  };
+  const log: string[] = [];
+  term.onWriteParsed(() => log.push('parsed'));
+  term.write('lost', () => log.push('lost'));
+  term.write('next', () => log.push(term.buffer.active.getLine(0)!.translateToString(true)));
+  expect(frame).toThrow('parser unavailable');
+  expect(log).toEqual([]);
+  frame();
+  expect(log).toEqual(['next', 'parsed']);
+});
+
+test('a failed synchronous echo paint preserves the exact parser stop', async () => {
+  const { term, renderer } = await open();
+  const error = new Error('paint failed');
+  const render = renderer.render;
+  renderer.render = () => {
+    renderer.render = render;
+    throw error;
+  };
+  term.input('x', true);
+  const bytes = new TextEncoder().encode('x\x1b]2;title\x07tail');
+  let failure: unknown;
+  try {
+    term.writeUntil(bytes, ['osc-end']);
+  } catch (cause) {
+    failure = cause;
+  }
+  expect(failure).toMatchObject({
+    name: 'VTWriteError',
+    cause: error,
+    result: { consumed: bytes.length - 4 },
+  });
+});
+
 test('idle frames and input alone do not draw; output, selection and search wake once', async () => {
   const { term, host, draws, frame, frames, deadlines } = await open();
   for (let i = 1; i < 60; i++) frame(i * 16);

@@ -268,6 +268,8 @@ export class Terminal implements ITerminalCore {
   /**
    * Capture the complete native VT state (including history and unfinished
    * input) as owned bytes. The upstream format is version-specific.
+   * Restore seeds title notifications from the saved title. An empty title
+   * after reset is indistinguishable from an explicitly set empty title.
    */
   snapshot(): Uint8Array {
     return this.mount.snapshot();
@@ -301,9 +303,9 @@ export class Terminal implements ITerminalCore {
     if (this.writeTimer === undefined) this.writeTimer = setTimeout(() => this.drainWrites(), 0);
   }
 
-  private parse(data: string | Uint8Array): void {
+  private parse(data: string | Uint8Array, progress?: { committed: boolean }): void {
     if (this.options.convertEol && typeof data === 'string') data = data.replace(/\n/g, '\r\n');
-    this.mount.write(data);
+    this.mount.write(data, progress);
   }
 
   private drainWrites(): void {
@@ -314,14 +316,18 @@ export class Terminal implements ITerminalCore {
     try {
       while (this.writeIndex < this.writes.length && !this.mount.disposed) {
         const { data, callback } = this.writes[this.writeIndex];
+        const progress = { committed: false };
         try {
-          this.parse(data);
-        } finally {
-          this.writeIndex++;
+          this.parse(data, progress);
+        } catch (error) {
+          errors.push(error);
         }
-        parsed = true;
-        if (!this.mount.disposed) callback?.();
-        if (performance.now() >= deadline) break;
+        this.writeIndex++;
+        if (progress.committed) {
+          parsed = true;
+          if (!this.mount.disposed) callback?.();
+        }
+        if (errors.length || performance.now() >= deadline) break;
       }
     } catch (error) {
       errors.push(error);

@@ -75,7 +75,8 @@ export class Termio {
    */
   processOutput(
     data: string | Uint8Array,
-    boundaries?: readonly VTBoundary[]
+    boundaries?: readonly VTBoundary[],
+    progress?: { committed: boolean }
   ): VTWriteResult | undefined {
     const hasInput = data.length !== 0;
     const focusWasEnabled = this.terminal.hasFocusEvents();
@@ -85,6 +86,8 @@ export class Termio {
     try {
       if (boundaries && typeof data !== 'string') stop = this.terminal.writeUntil(data, boundaries);
       else this.terminal.write(data);
+      // A host effect can throw after the parser accepted the entire queued write.
+      if (progress) progress.committed = true;
     } catch (error) {
       failed = true;
       if (error instanceof VTWriteError) {
