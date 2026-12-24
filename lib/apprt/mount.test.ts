@@ -251,6 +251,30 @@ describe('BrowserMount', () => {
     expectRestored(f);
   });
 
+  test('the reader and content notification wait for the same held frame', async () => {
+    const f = fixture();
+    let painted = 0;
+    const mount = new BrowserMount(
+      await Ghostty.load(),
+      { cols: 20, rows: 4, screenReaderMode: true },
+      { contentPainted: () => painted++ }
+    );
+    cleanup.push(() => mount.dispose());
+    mount.open(f.el);
+    mount.focusAccessibility();
+    const reader = document.activeElement as HTMLTextAreaElement;
+    mount.write('\x1b[?2026hvisible');
+    frame();
+    await Promise.resolve();
+    expect(reader.value.trim()).toBe('');
+    expect(painted).toBe(0);
+    mount.write('\x1b[?2026l');
+    frame();
+    await Promise.resolve();
+    expect(reader.value.trim()).toBe('visible');
+    expect(painted).toBe(1);
+  });
+
   test('a failed open restores the host and a retry restores the snapshot', async () => {
     const ghostty = await Ghostty.load();
     const source = mountOn(ghostty, fixture().el);
@@ -278,7 +302,15 @@ describe('BrowserMount', () => {
       { data: (d) => data.push(d) }
     );
     cleanup.push(() => mount.dispose());
+    let disposed = 0;
+    mount.registerLinkProvider({
+      provideLinks: (_, done) => done([]),
+      dispose: () => disposed++,
+    });
+    mount.updateConfig('cursorStyle', 'bar');
+    mount.updateConfig('cursorBlink', true);
     expect(() => mount.open(f.el)).toThrow('focus refused');
+    expect(disposed).toBe(0);
     expectRestored(f);
     expect(mount.wasmTerm).toBeUndefined();
 
@@ -289,5 +321,8 @@ describe('BrowserMount', () => {
 
     press({ key: 'q', code: 'KeyQ' });
     expect(data).toEqual(['q']);
+    expect(mount.wasmTerm!.getRenderView().getCursor().style).toBe('bar');
+    mount.dispose();
+    expect(disposed).toBe(1);
   });
 });

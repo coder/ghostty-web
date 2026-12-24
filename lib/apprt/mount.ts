@@ -182,7 +182,12 @@ export class BrowserMount {
   updateConfig<K extends keyof SurfaceConfig>(key: K, value: SurfaceConfig[K]): void {
     if (
       this.snapshotOptions &&
-      (key === 'scrollback' || key === 'cols' || key === 'rows' || key === 'theme')
+      (key === 'scrollback' ||
+        key === 'cols' ||
+        key === 'rows' ||
+        key === 'theme' ||
+        key === 'cursorStyle' ||
+        key === 'cursorBlink')
     ) {
       Object.assign(this.snapshotOptions, { [key]: value });
     }
@@ -1397,7 +1402,11 @@ export class BrowserMount {
     this.scrollbar = undefined;
     this.browserSurface = undefined;
 
-    for (const entry of this.providers) entry.active = undefined;
+    for (const entry of this.providers) {
+      // A failed open releases its registration, not the provider needed for retry.
+      if (!this.isDisposed) entry.active?.dispose();
+      entry.active = undefined;
+    }
     if (this.isDisposed) {
       this.providers.clear();
       this.buffer.dispose();
