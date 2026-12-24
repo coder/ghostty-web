@@ -231,14 +231,19 @@ describe('bell and title events', () => {
       term.write(new TextEncoder().encode('\x1b]2;€uro\x07').subarray(6));
       term.write('\x1b]2;\x07');
       expect(log).toEqual(['title:split', 'title:€uro', 'title:']);
-      // In-band RIS clears the terminal's title silently; the reported title stays the baseline.
+      // In-band RIS clears the title without a title event; its ordered RESET
+      // effect clears the host baseline, so the same title is reported again.
       term.write('\x1b]2;kept\x07\x1bc\x1b]2;kept\x07');
-      expect(log).toEqual(['title:split', 'title:€uro', 'title:', 'title:kept']);
+      expect(log).toEqual(['title:split', 'title:€uro', 'title:', 'title:kept', 'title:kept']);
+      // DECSTR keeps the title: no reset, so an unchanged title stays quiet.
+      term.write('\x1b[!p\x1b]2;kept\x07');
+      expect(log.filter((e) => e === 'title:kept')).toHaveLength(2);
       // reset() clears the host title, so the same title is reported again.
       term.reset();
       term.write('\x1b]2;kept\x07');
-      expect(log.at(-1)).toBe('title:kept');
-      expect(log.filter((e) => e === 'title:kept')).toHaveLength(2);
+      expect(log.filter((e) => e === 'title:kept')).toHaveLength(3);
+      term.write('\x1bc\x1b]2;\x07');
+      expect(log.at(-1)).toBe('title:');
     }));
 
   test('two terminals on one instance report only their own events', () => {

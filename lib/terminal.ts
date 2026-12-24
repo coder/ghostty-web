@@ -46,7 +46,7 @@ import { Surface } from './surface';
 import { Termio } from './termio/termio';
 import type { ILink, ILinkProvider } from './types';
 import type { ProgramStatus, ProgressReport, WindowResizeRequest } from './vt/reports';
-import type { VTBoundary, VTWriteResult } from './vt/stream';
+import { type VTBoundary, VTWriteError, type VTWriteResult } from './vt/stream';
 
 // ============================================================================
 // Terminal Class
@@ -222,7 +222,7 @@ export class Terminal implements ITerminalCore {
   private customKeyEventHandler?: (event: KeyboardEvent) => boolean;
 
   // Phase 1: Title tracking
-  private currentTitle: string = '';
+  private currentTitle: string | undefined = '';
 
   private resizeDepth = 0;
   private resizeGeneration = 0;
@@ -613,6 +613,9 @@ export class Terminal implements ITerminalCore {
           }
         },
         focusReport: () => this.surface?.reportFocus(),
+        reset: () => {
+          this.currentTitle = undefined;
+        },
         resetCursorBlink: () => this.renderer?.resetCursorBlink(),
       });
       const requestRender = () => this.rendererThread?.wakeup();
@@ -947,7 +950,7 @@ export class Terminal implements ITerminalCore {
     // listener threw after parsing. Wake before registering write callbacks.
     const changed = data.length !== 0 && stop?.consumed !== 0;
     if (failed || (changed && !this.awaitingEcho)) this.rendererThread?.wakeup();
-    if (failed) throw firstError;
+    if (failed) throw stop ? new VTWriteError(stop, firstError) : firstError;
     if (this.isDisposed) return stop;
 
     // Call callback if provided
@@ -962,7 +965,11 @@ export class Terminal implements ITerminalCore {
 
     if (changed && this.awaitingEcho) {
       this.awaitingEcho = false;
-      this.render();
+      try {
+        this.render();
+      } catch (error) {
+        throw stop ? new VTWriteError(stop, error) : error;
+      }
       // The echo is already painted. Preserve deferred onCursorMove delivery
       // without a redundant frame on every typed character.
       if (this.visible && this.wasmTerm && this.wasmTerm.getCursor().y !== this.lastCursorY) {
@@ -1159,16 +1166,12 @@ export class Terminal implements ITerminalCore {
     this.handleMouseLeave();
     if (this.isDisposed) return;
     this.linkDetector?.invalidateCache();
-    this.currentTitle = '';
+    this.currentTitle = undefined;
 
     // Discard pre-reset effects, including those pending in a reentrant write.
     // RIS itself reports progress removal and status clearing; keep those for
     // dispatch once host and native state agree.
-    this.wasmTerm!.takeHostEvents();
-    this.termio?.clear();
-    // CAN cancels partial control strings: the ESC of RIS alone would finish
-    // a pending OSC and spuriously deliver a title, status or query reply.
-    this.wasmTerm!.write('\x18\x1bc\x1b[?2027h');
+    this.termio!.reset();
     this.lastCursorY = 0;
 
     this.renderer!.clear();
