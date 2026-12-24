@@ -30,13 +30,19 @@ export function activateBuiltInLink(
   else window.open(url, '_blank', 'noopener,noreferrer');
 }
 
-const builtInActivations = new WeakSet<ILink['activate']>();
+/**
+ * A link from a built-in provider. It has no hover callback or decorations,
+ * so the same object also satisfies the public xterm.js link shape.
+ */
+export type BuiltInLink = Pick<ILink, 'text' | 'range' | 'activate'>;
+
+const builtInActivations = new WeakSet<object>();
 
 /**
  * Track the handler so a provider can copy a link to customize hover behavior
  * without losing the built-in plain-click gesture checks.
  */
-export function builtInLink(link: ILink): ILink {
+export function builtInLink<T extends BuiltInLink>(link: T): T {
   builtInActivations.add(link.activate);
   return link;
 }
@@ -44,6 +50,6 @@ export function builtInLink(link: ILink): ILink {
 /**
  * Whether the link still uses a built-in activation handler.
  */
-export function isBuiltInLink(link: ILink): boolean {
-  return builtInActivations.has(link.activate);
+export function isBuiltInLink(link: { readonly activate: unknown }): boolean {
+  return typeof link.activate === 'function' && builtInActivations.has(link.activate);
 }
