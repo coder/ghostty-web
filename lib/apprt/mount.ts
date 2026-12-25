@@ -887,13 +887,16 @@ export class BrowserMount {
         },
         apply: (size) => {
           this.buffer.invalidate();
-          this.linkDetector?.invalidateCache();
           this.options.cols = size.cols;
           this.options.rows = size.rows;
           this.renderer!.resize(size.cols, size.rows);
           return this.measureCell();
         },
-        publish: (size, current) => this.actions.resize?.(size, current),
+        publish: (size, current) => {
+          // Eviction can resize or dispose the mount. Commit geometry first.
+          this.linkDetector?.invalidateCache();
+          if (current()) this.actions.resize?.(size, current);
+        },
         resume: () => this.termio?.resume(),
         redraw: () => this.render(true),
         restart: () => this.startRenderLoop(),

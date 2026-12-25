@@ -232,6 +232,39 @@ describe('BrowserMount', () => {
     expectRestored(fb);
   });
 
+  test.each(['resize', 'dispose'])('link eviction during resize can reenter %s', async (action) => {
+    const { mount, el, resizes } = mountOn(await Ghostty.load(), fixture().el);
+    mount.registerLinkProvider({
+      provideLinks(y, done) {
+        done([
+          {
+            text: 'link',
+            range: { start: { x: 0, y }, end: { x: 3, y } },
+            activate() {},
+            dispose() {
+              if (action === 'resize') mount.resize(32, 6);
+              else mount.dispose();
+            },
+          },
+        ]);
+      },
+    });
+    mount.write('link');
+    frame();
+    el.dispatchEvent(new MouseEvent('mousemove', { clientX: 1, clientY: 1 }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(el.style.cursor).toBe('pointer');
+    el.dispatchEvent(new MouseEvent('mouseleave'));
+    mount.resize(24, 5);
+    if (action === 'resize') {
+      expect([mount.cols, mount.rows]).toEqual([32, 6]);
+      expect(resizes).toEqual([{ cols: 32, rows: 6 }]);
+    } else {
+      expect(mount.disposed).toBe(true);
+      expect(resizes).toEqual([]);
+    }
+  });
+
   test('a throwing link provider cannot strand the native terminal or other providers', async () => {
     const f = fixture();
     const a = mountOn(await Ghostty.load(), f.el);
