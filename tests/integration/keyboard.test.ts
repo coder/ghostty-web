@@ -394,6 +394,59 @@ describe('keyboard: browser and host ownership', () => {
     }
   });
 
+  test('a host-declined key neither sends its browser editing command nor blocks later input', () =>
+    withTerminal({}, ({ term, container, data }) => {
+      const textarea = container.querySelector('textarea')!;
+      const input = (inputType: string, text: string | null = null) => {
+        const event = new InputEvent('beforeinput', {
+          bubbles: true,
+          cancelable: true,
+          inputType,
+          data: text,
+        });
+        textarea.dispatchEvent(event);
+        return event;
+      };
+      term.attachCustomKeyEventHandler((event) => !event.ctrlKey);
+      // AltGr+Q produces layout text even when reported as Ctrl+Alt.
+      key(container, { key: '@', code: 'KeyQ', ctrlKey: true, altKey: true }, 'keydown', [
+        'AltGraph',
+      ]);
+      input('insertText', '@');
+      expect(data).toEqual([]);
+      const platform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+      try {
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+        for (const [code, inputType] of [
+          ['KeyH', 'deleteContentBackward'],
+          ['KeyD', 'deleteContentForward'],
+          ['KeyM', 'insertLineBreak'],
+          ['KeyO', 'insertParagraph'],
+        ]) {
+          key(container, { key: code.slice(3).toLowerCase(), code, ctrlKey: true });
+          input(inputType);
+        }
+        expect(data).toEqual([]);
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Linux' });
+        key(container, { key: 'h', code: 'KeyH', ctrlKey: true });
+        input('deleteContentBackward');
+      } finally {
+        if (platform) Object.defineProperty(navigator, 'platform', platform);
+        else Reflect.deleteProperty(navigator, 'platform');
+      }
+      // A declined control chord types no text, so soft-keyboard text without
+      // its own keydown is still sent.
+      key(container, { key: 'a', code: 'KeyA', ctrlKey: true });
+      expect(input('insertText', 'a').defaultPrevented).toBe(true);
+      // Paste and composition after a declined key are the user's input.
+      key(container, { key: 'v', code: 'KeyV', ctrlKey: true });
+      input('insertFromPaste', 'v');
+      key(container, { key: 'h', code: 'KeyH', ctrlKey: true });
+      composition(textarea, 'compositionstart', '');
+      composition(textarea, 'compositionend', 'h');
+      expect(data).toEqual(['\x7F', 'a', 'v', 'h']);
+    }));
+
   test('Ctrl+Shift+C only consumes a performable copy, never Ctrl+C or its release', async () => {
     const copied: Promise<string>[] = [];
     const write = spyOn(navigator.clipboard, 'write').mockImplementation(async (items) => {

@@ -1562,17 +1562,18 @@ export class BrowserMount {
         // enter/leave callback pair for the same link after unrelated output.
         if (!previous || !link || !this.linkDetector?.sameHover(previous, link)) {
           // A custom hover callback can reset the terminal or move the pointer.
-          const previousRetain = this.hoverRetain;
-          this.hoverRetain = link && this.linkDetector?.retainLink(link);
-          this.currentHoveredLink = link;
+          // Retain the new link through the previous leave, but make it current
+          // only once entered, so a reentrant leave never leaves it unentered.
+          const retain = link && this.linkDetector?.retainLink(link);
           const event = e instanceof MouseEvent ? e : undefined;
-          try {
-            previous?.hover?.(false, event);
-          } finally {
-            previousRetain?.dispose();
+          this.leaveLink(event);
+          if (generation !== this.hoverGeneration || this.isDisposed) {
+            retain?.dispose();
+            return;
           }
-          if (generation !== this.hoverGeneration || this.isDisposed) return;
-          link?.hover?.(true, event);
+          this.hoverRetain = retain;
+          this.currentHoveredLink = link;
+          if (link) this.notifyHover(link, true, event);
           if (generation !== this.hoverGeneration || this.isDisposed) return;
 
           // Update cursor style on both container and canvas
@@ -1627,6 +1628,18 @@ export class BrowserMount {
       this.renderer.setHoveredLinkRange(null);
     }
 
+    this.leaveLink(event);
+  };
+
+  private notifyHover(link: ILink, active: boolean, event?: MouseEvent): void {
+    try {
+      link.hover?.(active, event);
+    } catch (error) {
+      console.warn('Link hover error:', error);
+    }
+  }
+
+  private leaveLink(event?: MouseEvent): void {
     if (this.currentHoveredLink) {
       this.rendererThread?.wakeup();
       // Clear first: a custom hover callback can reenter render or reset.
@@ -1643,12 +1656,12 @@ export class BrowserMount {
       const retain = this.hoverRetain;
       this.hoverRetain = undefined;
       try {
-        previous.hover?.(false, event);
+        this.notifyHover(previous, false, event);
       } finally {
         retain?.dispose();
       }
     }
-  };
+  }
 
   /**
    * Handle mouse click for link activation

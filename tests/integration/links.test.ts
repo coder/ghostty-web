@@ -24,6 +24,8 @@ type Links = {
   click: (x: number, y: number, ctrlKey?: boolean) => Promise<void>;
   /** Move the pointer over the 0-based viewport cell; returns the canvas cursor. */
   hover: (x: number, y: number) => Promise<string>;
+  /** Move the pointer out of the terminal. */
+  leave: () => void;
 };
 
 function withLinks(
@@ -66,7 +68,8 @@ function withLinks(
       await new Promise<void>((resolve) => setTimeout(resolve, 20));
       return canvas.style.cursor;
     };
-    await body({ term, activated, underlined, click, hover, dispatch });
+    const leave = () => container.dispatchEvent(new MouseEvent('mouseleave'));
+    await body({ term, activated, underlined, click, hover, dispatch, leave });
   });
 }
 
@@ -537,6 +540,111 @@ describe('links: link disposal', () => {
     retain.dispose();
     expect(log).toEqual(['1#1', '2#1', '3#1']);
   });
+
+  /** A public provider with one link, `<name>`, on four columns of the first row from `x`. */
+  function hovered(
+    log: string[],
+    name: string,
+    on: Partial<Record<string, () => void>> = {},
+    x = 0
+  ) {
+    return {
+      provideLinks(y: number, done: (links: XtermLink[] | undefined) => void) {
+        done(
+          y === 1
+            ? [
+                {
+                  text: name,
+                  range: { start: { x: x + 1, y: 1 }, end: { x: x + 4, y: 1 } },
+                  activate() {},
+                  hover: () => {
+                    log.push(`hover ${name}`);
+                    on.hover?.();
+                  },
+                  leave: () => {
+                    log.push(`leave ${name}`);
+                    on.leave?.();
+                  },
+                  dispose: () => {
+                    log.push(`dispose ${name}`);
+                    on.dispose?.();
+                  },
+                },
+              ]
+            : undefined
+        );
+      },
+    };
+  }
+
+  test('a hovered link evicted by output is disposed only after mouseleave runs its leave callback', () =>
+    withLinks({ cols: 20, rows: 4 }, async ({ term, hover, leave }) => {
+      const log: string[] = [];
+      term.registerLinkProvider(hovered(log, 'a'));
+      term.write('text');
+      expect(await hover(1, 0)).toBe('pointer');
+      term.write('\r\n');
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      expect(log).toEqual(['hover a']);
+      leave();
+      expect(log).toEqual(['hover a', 'leave a', 'dispose a']);
+      expect(term.element!.querySelector('canvas')!.style.cursor).toBe('text');
+    }));
+
+  test('a throwing leave callback is reported and the hover still moves on and out', () =>
+    withLinks({ cols: 20, rows: 4 }, async ({ term, hover, leave }) => {
+      const log: string[] = [];
+      const reported: unknown[] = [];
+      const { warn } = console;
+      console.warn = (...args: unknown[]) => reported.push(args.at(-1));
+      try {
+        const throwing = (name: string) => () => {
+          throw new Error(`leave ${name}`);
+        };
+        term.write('text text');
+        term.registerLinkProvider(hovered(log, 'a', { leave: throwing('a') }));
+        term.registerLinkProvider(hovered(log, 'b', { leave: throwing('b') }, 5));
+        expect(await hover(1, 0)).toBe('pointer');
+        expect(await hover(6, 0)).toBe('pointer');
+        expect(log).toEqual(['hover a', 'leave a', 'hover b']);
+        leave();
+        expect(log).toEqual(['hover a', 'leave a', 'hover b', 'leave b']);
+        expect(term.element!.querySelector('canvas')!.style.cursor).toBe('text');
+        // Left despite the throw: hovering again enters it again.
+        expect(await hover(6, 0)).toBe('pointer');
+        expect(log.at(-1)).toBe('hover b');
+        expect(reported.map((e) => (e as Error).message)).toEqual(['leave a', 'leave b']);
+      } finally {
+        console.warn = warn;
+      }
+    }));
+
+  test('a leave callback that reenters mouseleave never leaves a link that was not entered', () =>
+    withLinks({ cols: 20, rows: 4 }, async ({ term, hover, leave }) => {
+      const log: string[] = [];
+      term.write('text text');
+      let first = true;
+      term.registerLinkProvider(
+        hovered(log, 'a', {
+          leave: () => {
+            if (first) leave();
+            first = false;
+          },
+        })
+      );
+      term.registerLinkProvider(hovered(log, 'b', {}, 5));
+      expect(await hover(1, 0)).toBe('pointer');
+      // Moving to `b` leaves `a`, whose callback moves the pointer out.
+      expect(await hover(6, 0)).toBe('text');
+      expect(await hover(1, 0)).toBe('pointer');
+      leave();
+      expect(log.filter((entry) => !entry.startsWith('dispose'))).toEqual([
+        'hover a',
+        'leave a',
+        'hover a',
+        'leave a',
+      ]);
+    }));
 
   test('a failing link does not strand terminal references or hide addon errors', () =>
     withLinks({ cols: 20, rows: 4 }, async ({ term, hover }) => {

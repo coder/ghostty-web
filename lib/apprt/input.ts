@@ -244,7 +244,16 @@ export interface MouseTrackingConfig {
   getPixelRatio?: () => number;
 }
 
-const APPLE_PLATFORM = /Mac|iPhone|iPad|iPod/;
+const isApple = () =>
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/.test(navigator.platform);
+
+/** beforeinput output of the text-editing commands Ctrl letters perform on macOS. */
+const DECLINED_CTRL_EDITS: Readonly<Record<string, string>> = {
+  h: '\x7F',
+  d: '\x1B[3~',
+  m: '\r',
+  o: '\r',
+};
 
 export class BrowserInput {
   private readonly listeners: BrowserSurface;
@@ -430,10 +439,8 @@ export class BrowserInput {
 
     if (this.customKeyEventHandler?.(event) === false) {
       // The browser may still deliver an editing event for a declined key.
-      if (event.key === 'Enter') this.recordKeyDownData('\r');
-      else if (event.key === 'Backspace') this.recordKeyDownData('\x7F');
-      else if (event.key === 'Delete') this.recordKeyDownData('\x1B[3~');
-      else if (Array.from(event.key).length === 1) this.recordKeyDownData(event.key);
+      const data = BrowserInput.declinedKeyInput(event);
+      if (data) this.recordKeyDownData(data);
       return;
     }
 
@@ -462,6 +469,24 @@ export class BrowserInput {
     const key = this.translateKey(event, KeyAction.RELEASE, name);
     if (key) this.surface.keyCallback(key);
     else this.surface.forgetKey(id);
+  }
+
+  /**
+   * The beforeinput output a host-declined key may still cause, so the
+   * terminal does not send what the host kept. A Ctrl or Meta chord types no
+   * text (unless it is AltGraph), so recording its letter would only suppress
+   * unrelated soft-keyboard text; macOS maps Ctrl+H/D/M/O to editing commands.
+   */
+  private static declinedKeyInput(event: KeyboardEvent): string | undefined {
+    const name = event.key;
+    if (name === 'Enter') return '\r';
+    if (name === 'Backspace') return '\x7F';
+    if (name === 'Delete') return '\x1B[3~';
+    if (Array.from(name).length !== 1) return undefined;
+    const altGraph = event.getModifierState?.('AltGraph') === true;
+    if (altGraph || (!event.ctrlKey && !event.metaKey)) return name;
+    if (!event.ctrlKey || event.metaKey || event.altKey || !isApple()) return undefined;
+    return DECLINED_CTRL_EDITS[name.toLowerCase()];
   }
 
   /**
@@ -534,7 +559,7 @@ export class BrowserInput {
       },
       modifier: modifier !== undefined,
       bindingMods,
-      apple: typeof navigator !== 'undefined' && APPLE_PLATFORM.test(navigator.platform),
+      apple: isApple(),
       copy: this.onCopyCallback,
       consume: (by) => {
         event.preventDefault();
