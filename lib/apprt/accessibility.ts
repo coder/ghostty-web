@@ -186,8 +186,9 @@ export class BrowserAccessibility {
     if (focused) {
       if (following) output.setSelectionRange(this.caret, this.caret);
       else if (textChanged) {
-        const map = (offset: number) => mapOffset(offset, prev, next, change);
-        output.setSelectionRange(map(start), map(end), direction);
+        const from = mapOffset(start, prev, next, change);
+        const to = start === end ? from : mapOffset(end, prev, next, change, true);
+        output.setSelectionRange(from, Math.max(from, to), direction);
       }
     }
     if (change && !next.text.trim()) this.announcer.replaceChildren();
@@ -279,17 +280,17 @@ export class BrowserAccessibility {
   private announce(prev: ViewportText, next: ViewportText, change: TextChange): void {
     if (!change.insert) return;
     const [start, end] = change.insert;
-    let text = next.text.slice(utf16Offset(next.text, start), utf16Offset(next.text, end));
+    const from = utf16Offset(next.text, start);
+    const to = utf16Offset(next.text, end);
+    let text = next.text.slice(from, to);
     // A single frame can contain the final echo, command output and prompt.
-    // Only skip the first line when its entire width matches pending input.
-    const newline = text.indexOf('\n');
-    if (
-      this.submitted &&
-      newline > 0 &&
-      performance.now() <= this.echoDeadline &&
-      Array.from(text.slice(0, newline)).length === this.pendingEcho
-    ) {
-      text = text.slice(newline + 1);
+    // Only skip the echo line when its entire width matches pending input.
+    const echoed =
+      this.submitted && performance.now() <= this.echoDeadline
+        ? submittedEchoLine(prev, next, this.pendingEcho)
+        : null;
+    if (echoed && from <= echoed[1] && echoed[2] <= to) {
+      text = next.text.slice(from, Math.max(from, echoed[0])) + next.text.slice(echoed[2], to);
       this.pendingEcho = 0;
     }
     const echo =
@@ -331,6 +332,45 @@ export class BrowserAccessibility {
 }
 
 /**
+ * UTF-16 offsets in `next.text` of the line that echoes `count` submitted
+ * codepoints after the prompt at `prev.caret`: its start, the echo's start and
+ * the end of its newline. Null when no such line exists or it is ambiguous.
+ * The prompt line may have scrolled up: the rows above it must reappear
+ * unchanged directly above the echo line, and at least one must survive to
+ * fix the scroll distance. Without that, or without visible prompt text (as
+ * after a no-echo password moved the caret to a new line), output of the
+ * same width is indistinguishable from the echo, so it stays audible.
+ */
+function submittedEchoLine(
+  prev: ViewportText,
+  next: ViewportText,
+  count: number
+): [number, number, number] | null {
+  if (count <= 0) return null;
+  const caret = utf16Offset(prev.text, prev.caret);
+  const before = prev.text.slice(0, caret).split('\n');
+  const prompt = before.pop() ?? '';
+  if (!prompt.trim()) return null;
+  const promptLength = Array.from(prompt).length;
+  const lines = next.text.split('\n');
+  for (let scrolled = 0; scrolled <= before.length; scrolled++) {
+    const row = before.length - scrolled;
+    if (scrolled > 0 && row === 0) break;
+    // The echo line must be followed by another row: the command ran.
+    if (row + 1 >= lines.length) continue;
+    const line = lines[row];
+    if (!line.startsWith(prompt) || Array.from(line).length !== promptLength + count) continue;
+    let same = true;
+    for (let i = 0; i < row && same; i++) same = lines[i] === before[scrolled + i];
+    if (!same) continue;
+    let offset = 0;
+    for (let i = 0; i < row; i++) offset += lines[i].length + 1;
+    return [offset, offset + prompt.length, offset + line.length + 1];
+  }
+  return null;
+}
+
+/**
  * Where a UTF-16 offset of `prev.text` lands in `next.text`: shifted by the
  * removed and inserted ranges, staying with the text after it.
  */
@@ -338,7 +378,8 @@ function mapOffset(
   offset: number,
   prev: ViewportText | null,
   next: ViewportText,
-  change: TextChange | null
+  change: TextChange | null,
+  selectionEnd = false
 ): number {
   if (!prev || !change) return Math.min(offset, next.text.length);
   let mapped = offset;
@@ -351,7 +392,7 @@ function mapOffset(
   if (change.insert) {
     const start = utf16Offset(next.text, change.insert[0]);
     const end = utf16Offset(next.text, change.insert[1]);
-    if (mapped >= start) mapped += end - start;
+    if (mapped > start || (!selectionEnd && mapped === start)) mapped += end - start;
   }
   return Math.min(mapped, next.text.length);
 }
