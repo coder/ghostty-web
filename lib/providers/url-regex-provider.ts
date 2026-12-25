@@ -8,9 +8,14 @@
  * take precedence over regex-detected URLs.
  */
 
-import type { ILink, ILinkProvider } from '../types';
+import type { ILinkProvider } from '../types';
 import { type LineSource, logicalLines } from './line-map';
-import { type BuiltInLinkOptions, activateBuiltInLink, builtInLink } from './link-activation';
+import {
+  type BuiltInLink,
+  type BuiltInLinkOptions,
+  activateBuiltInLink,
+  builtInLink,
+} from './link-activation';
 
 /** Detects plain text URLs across soft wraps, but not across shell prompt boundaries. */
 export class UrlRegexProvider implements ILinkProvider {
@@ -32,8 +37,8 @@ export class UrlRegexProvider implements ILinkProvider {
   constructor(private terminal: ITerminalForUrlProvider) {}
 
   /** Provide all regex-detected URLs that touch the given row. */
-  provideLinks(y: number, callback: (links: ILink[] | undefined) => void): void {
-    const links: ILink[] = [];
+  provideLinks(y: number, callback: (links: BuiltInLink[] | undefined) => void): void {
+    const links: BuiltInLink[] = [];
     for (const line of logicalLines(this.terminal, y)) {
       for (const match of line.text.matchAll(UrlRegexProvider.URL_REGEX)) {
         // Never offer a partial destination or a URL nested in a clipped one.

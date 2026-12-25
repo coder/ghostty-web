@@ -3,9 +3,12 @@
  * native wrap-continuation flag (in history too), hard breaks never join, and
  * link ranges cover the cells that wide and combining glyphs occupy, for both
  * hover (pointer cursor and underline range) and Ctrl+click activation.
+ * xterm.js public providers are adapted to the zero-based LinkDetector.
  */
 import { describe, expect, test } from 'bun:test';
 import { type Terminal, UrlRegexProvider } from '../../lib/index';
+import { LinkDetector, adaptLinkProvider } from '../../lib/link-detector';
+import type { ILink, XtermLink } from '../../lib/types';
 import { withTerminal } from './support/terminal';
 
 type Range = { startX: number; startY: number; endX: number; endY: number } | null;
@@ -293,4 +296,266 @@ describe('links: plain-text URLs', () => {
         'https://example.com/abcdefghi日/x',
       ]);
     }));
+});
+
+describe('links: xterm.js public providers', () => {
+  const cells = { length: 12, getCell: () => ({}) };
+  const buffer = { buffer: { active: { getLine: (y: number) => (y < 8 ? cells : undefined) } } };
+  /** A zero-based provider standing in for OSC 8: columns 0-2 of row 1. */
+  const explicit = {
+    provideLinks: (y: number, done: (links: ILink[] | undefined) => void) =>
+      done(
+        y === 1
+          ? [{ text: 'osc8', range: { start: { x: 0, y: 1 }, end: { x: 2, y: 1 } }, activate() {} }]
+          : undefined
+      ),
+  };
+
+  test('lines and inclusive ranges are one-based; callbacks get the text; built-ins win', async () => {
+    const detector = new LinkDetector(buffer);
+    detector.registerProvider(explicit);
+    const asked: number[] = [];
+    const calls: unknown[] = [];
+    const link: XtermLink = {
+      text: 'custom',
+      // From column 0 of row 1 through column 1 of row 2, zero-based.
+      range: { start: { x: 1, y: 2 }, end: { x: 2, y: 3 } },
+      activate: (event, text) => calls.push(['activate', event.type, text]),
+      hover: (event, text) => calls.push(['hover', event.type, text]),
+      leave: (event, text) => calls.push(['leave', event.type, text]),
+    };
+    detector.registerProvider(
+      adaptLinkProvider({
+        provideLinks(y, done) {
+          asked.push(y);
+          done(y === 2 || y === 3 ? [link] : undefined);
+        },
+      })
+    );
+
+    expect((await detector.getLinkAt(1, 1))?.text).toBe('osc8');
+    const found = await detector.getLinkAt(3, 1);
+    expect(found?.range).toEqual({ start: { x: 0, y: 1 }, end: { x: 1, y: 2 } });
+    expect((await detector.getLinkAt(1, 2))?.text).toBe('custom');
+    expect(await detector.getLinkAt(2, 2)).toBeUndefined();
+    expect(asked).toEqual([2, 3]);
+
+    found?.hover?.(true, new MouseEvent('mousemove'));
+    found?.activate(new MouseEvent('click'));
+    found?.hover?.(false, new MouseEvent('mouseleave'));
+    expect(calls).toEqual([
+      ['hover', 'mousemove', 'custom'],
+      ['activate', 'click', 'custom'],
+      ['leave', 'mouseleave', 'custom'],
+    ]);
+  });
+
+  test('unregistering or disposing drops pending replies; a silent provider never delays an earlier one', async () => {
+    const detector = new LinkDetector(buffer);
+    detector.registerProvider(explicit);
+    const pending: ((links: XtermLink[] | undefined) => void)[] = [];
+    const late: XtermLink = {
+      text: 'late',
+      range: { start: { x: 1, y: 1 }, end: { x: 12, y: 1 } },
+      activate() {},
+    };
+    const registration = detector.registerProvider(
+      adaptLinkProvider({ provideLinks: (_y, done) => pending.push(done) })
+    );
+
+    // The explicit link answers although the custom provider has not.
+    expect((await detector.getLinkAt(0, 1))?.text).toBe('osc8');
+    const unregistered = detector.getLinkAt(5, 0);
+    registration.dispose();
+    registration.dispose();
+    for (const done of pending.splice(0)) done([late]);
+    expect(await unregistered).toBeUndefined();
+    expect(await detector.getLinkAt(5, 0)).toBeUndefined();
+    expect(pending).toEqual([]);
+
+    const revision = detector.revision;
+    detector.registerProvider(
+      adaptLinkProvider({ provideLinks: (_y, done) => pending.push(done) })
+    );
+    expect(detector.revision).not.toBe(revision);
+    const disposed = detector.getLinkAt(5, 0);
+    detector.dispose();
+    for (const done of pending.splice(0)) done([late]);
+    expect(await disposed).toBeUndefined();
+  });
+});
+
+describe('links: link disposal', () => {
+  const cells = { length: 12, getCell: () => ({}) };
+  const buffer = { buffer: { active: { getLine: (y: number) => (y < 8 ? cells : undefined) } } };
+
+  /**
+   * A public provider with a fresh link on columns 0-3 of every row it is
+   * asked about, named `<one-based line>#<ask>`. Disposal is logged, then
+   * `onDispose` runs. Replies are held back while `defer` is set.
+   */
+  function counting(log: string[], onDispose?: (name: string) => void) {
+    const asks = new Map<number, number>();
+    const deferred: (() => void)[] = [];
+    const provider = {
+      defer: false,
+      deferred,
+      provideLinks(y: number, done: (links: XtermLink[] | undefined) => void) {
+        const ask = (asks.get(y) ?? 0) + 1;
+        asks.set(y, ask);
+        const name = `${y}#${ask}`;
+        const link: XtermLink = {
+          text: name,
+          range: { start: { x: 1, y }, end: { x: 4, y } },
+          activate() {},
+          dispose() {
+            log.push(name);
+            onDispose?.(name);
+          },
+        };
+        if (provider.defer) deferred.push(() => done([link]));
+        else done([link]);
+      },
+    };
+    return provider;
+  }
+
+  test('evicted, stale, repeated, outranked and unregistered links are disposed once; retained ones on release', async () => {
+    const log: string[] = [];
+    const detector = new LinkDetector(buffer);
+    // Outranks the counting provider's link on row 1, which is disposed on arrival.
+    detector.registerProvider({
+      provideLinks: (y, done) =>
+        done(
+          y === 1
+            ? [
+                {
+                  text: 'first',
+                  range: { start: { x: 0, y: 1 }, end: { x: 3, y: 1 } },
+                  activate() {},
+                },
+              ]
+            : undefined
+        ),
+    });
+    const provider = counting(log);
+    const registration = detector.registerProvider(adaptLinkProvider(provider));
+
+    const held = await detector.getLinkAt(0, 0);
+    expect((await detector.getLinkAt(0, 1))?.text).toBe('first');
+    expect((await detector.getLinkAt(0, 2))?.text).toBe('3#1');
+    expect(log).toEqual(['2#1']);
+
+    // Only the invalidated row's link, and a retained link only once released.
+    detector.invalidateRows(2, 2);
+    const retains = [detector.retainLink(held!), detector.retainLink(held!)];
+    detector.invalidateCache();
+    expect(log).toEqual(['2#1', '3#1']);
+    expect((await detector.getLinkAt(0, 0))?.text).toBe('1#2');
+    retains[0].dispose();
+    retains[0].dispose();
+    expect(log).toEqual(['2#1', '3#1']);
+    retains[1].dispose();
+    expect(log).toEqual(['2#1', '3#1', '1#1']);
+
+    // A reply that arrives after its row changed, and a repeated reply.
+    provider.defer = true;
+    const stale = detector.getLinkAt(0, 3);
+    detector.invalidateRows(0, 0);
+    for (const reply of provider.deferred.splice(0)) {
+      reply();
+      reply();
+    }
+    expect(await stale).toBeUndefined();
+    expect(log).toEqual(['2#1', '3#1', '1#1', '1#2', '4#1']);
+
+    provider.defer = false;
+    expect((await detector.getLinkAt(0, 3))?.text).toBe('4#2');
+    registration.dispose();
+    expect(log).toEqual(['2#1', '3#1', '1#1', '1#2', '4#1', '4#2']);
+  });
+
+  test('disposing the detector disposes every link, retained and late ones included', async () => {
+    const log: string[] = [];
+    const detector = new LinkDetector(buffer);
+    const provider = counting(log);
+    detector.registerProvider(adaptLinkProvider(provider));
+    const retain = detector.retainLink((await detector.getLinkAt(0, 0))!);
+    await detector.getLinkAt(0, 1);
+    provider.defer = true;
+    const late = detector.getLinkAt(0, 2);
+    detector.dispose();
+    expect(log).toEqual(['1#1', '2#1']);
+    for (const reply of provider.deferred.splice(0)) reply();
+    expect(await late).toBeUndefined();
+    retain.dispose();
+    expect(log).toEqual(['1#1', '2#1', '3#1']);
+  });
+
+  test.each(['resize', 'reset'])('link eviction can reenter the terminal during %s', (operation) =>
+    withLinks({ cols: 20, rows: 4 }, async ({ term, hover }) => {
+      term.write('link');
+      let disposed = 0;
+      term.registerLinkProvider({
+        provideLinks(y, done) {
+          done([
+            {
+              text: 'link',
+              range: { start: { x: 0, y }, end: { x: 3, y } },
+              activate() {},
+              dispose() {
+                disposed++;
+                if (operation === 'resize') term.resize(32, 6);
+                else term.dispose();
+              },
+            },
+          ]);
+        },
+      });
+      expect(await hover(1, 0)).toBe('pointer');
+      term.element!.dispatchEvent(new MouseEvent('mouseleave'));
+      expect(disposed).toBe(0);
+      if (operation === 'resize') {
+        const widths: number[] = [];
+        term.onResize(({ cols }) => widths.push(cols));
+        term.resize(24, 5);
+        expect([term.cols, term.rows]).toEqual([32, 6]);
+        expect(widths).toEqual([32]);
+      } else {
+        term.reset();
+        expect(term.element).toBeUndefined();
+      }
+      expect(disposed).toBe(1);
+    })
+  );
+
+  test('a dispose callback may reenter the detector or throw', async () => {
+    const log: string[] = [];
+    const detector = new LinkDetector(buffer);
+    const provider = counting(log, (name) => {
+      // Reenter while the detector is releasing a batch of links.
+      if (name === '1#1') {
+        detector.invalidateCache();
+        void detector.getLinkAt(0, 1);
+      }
+      if (name === '2#1') registration.dispose();
+    });
+    const registration = detector.registerProvider(adaptLinkProvider(provider));
+    await detector.getLinkAt(0, 0);
+    await detector.getLinkAt(0, 1);
+    detector.invalidateCache();
+    // 2#2 was cached while 1#1 was disposed, then evicted by the unregistration.
+    expect(log).toEqual(['1#1', '2#1', '2#2']);
+    expect(await detector.getLinkAt(0, 0)).toBeUndefined();
+
+    const throwing = counting(log, (name) => {
+      detector.dispose();
+      throw new Error(`dispose ${name}`);
+    });
+    detector.registerProvider(adaptLinkProvider(throwing));
+    detector.retainLink((await detector.getLinkAt(0, 0))!);
+    await detector.getLinkAt(0, 1);
+    expect(() => detector.dispose()).toThrow('dispose 1#1');
+    expect(log).toEqual(['1#1', '2#1', '2#2', '1#1', '2#1']);
+  });
 });

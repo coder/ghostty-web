@@ -457,41 +457,55 @@ test('a stationary pointer tracks a link through in-place alternate-screen updat
   expect(underlined).toBe(false);
 });
 
-test('a custom hover survives unrelated output and leaves when the cell moves', async () => {
-  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
-  const { term, host, frame, renderer } = await open({ fontSize: 15 });
-  const events: boolean[] = [];
-  term.registerLinkProvider({
-    provideLinks(y, done) {
-      done([
-        {
-          text: 'x',
-          range: { start: { x: 1, y }, end: { x: 1, y } },
-          activate: () => {},
-          hover: (active) => events.push(active),
-        },
-      ]);
-    },
-  });
-  const settle = async () => {
+test.each(['font change', 'mouseleave'])(
+  'a custom hover survives unrelated output until %s',
+  async (exit) => {
+    cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+    const { term, host, frame, renderer } = await open({ fontSize: 15 });
+    const events: string[] = [];
+    term.registerLinkProvider({
+      provideLinks(y, done) {
+        // A rescan can return another object for the same logical link.
+        let entered = false;
+        done([
+          {
+            text: 'x',
+            range: { start: { x: 1, y }, end: { x: 1, y } },
+            activate: () => {},
+            hover: (active) => {
+              if (active) entered = true;
+              events.push(active ? 'enter' : 'leave');
+            },
+            dispose: () => {
+              if (entered) events.push('dispose');
+            },
+          },
+        ]);
+      },
+    });
+    const settle = async () => {
+      frame();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      frame();
+    };
+    term.write(' x');
     frame();
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    frame();
-  };
-  term.write(' x');
-  frame();
-  host.dispatchEvent(new MouseEvent('mousemove', { clientX: renderer.charWidth + 1, clientY: 1 }));
-  await settle();
-  expect(events).toEqual([true]);
-  term.write('\x1b[2;1Hother output');
-  await settle();
-  expect(events).toEqual([true]);
-  expect(renderer.getCanvas().style.cursor).toBe('pointer');
-  term.options.fontSize = 30;
-  await settle();
-  expect(events).toEqual([true, false]);
-  expect(renderer.getCanvas().style.cursor).toBe('text');
-});
+    host.dispatchEvent(
+      new MouseEvent('mousemove', { clientX: renderer.charWidth + 1, clientY: 1 })
+    );
+    await settle();
+    expect(events).toEqual(['enter']);
+    term.write('\x1b[2;1Hother output');
+    await settle();
+    expect(events).toEqual(['enter']);
+    expect(renderer.getCanvas().style.cursor).toBe('pointer');
+    if (exit === 'mouseleave') host.dispatchEvent(new MouseEvent('mouseleave'));
+    else term.options.fontSize = 30;
+    await settle();
+    expect(events).toEqual(['enter', 'leave', 'dispose']);
+    expect(renderer.getCanvas().style.cursor).toBe('text');
+  }
+);
 
 test('DPR media changes re-arm at the new scale without an intersection observer', async () => {
   const { devicePixelRatio, matchMedia, IntersectionObserver } = window;

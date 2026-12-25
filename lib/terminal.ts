@@ -98,6 +98,7 @@ export class Terminal implements ITerminalCore {
   // Link detection system
   private linkDetector?: LinkDetector;
   private currentHoveredLink?: ILink;
+  private hoverRetain?: IDisposable;
   private hoverFrame?: {
     clientX: number;
     clientY: number;
@@ -1080,7 +1081,6 @@ export class Terminal implements ITerminalCore {
     try {
       this.wasmTerm!.resize(cols, rows);
       this.buffers.invalidate();
-      this.linkDetector?.invalidateCache();
       this.cols = cols;
       this.rows = rows;
       generation = ++this.resizeGeneration;
@@ -1088,6 +1088,8 @@ export class Terminal implements ITerminalCore {
       this.surface!.resetWheel();
       this.renderer!.resize(cols, rows);
       this.syncNativeCellSize(false);
+      // Link disposal can resize again. Commit geometry before calling providers.
+      this.linkDetector?.invalidateCache();
       // A nested successful resize supersedes remaining notifications from
       // this one. An invalid nested request must not cancel the outer event.
       this.resizeEmitter.fire(
@@ -1170,6 +1172,7 @@ export class Terminal implements ITerminalCore {
     this.handleMouseLeave();
     if (this.isDisposed) return;
     this.linkDetector?.invalidateCache();
+    if (this.isDisposed) return;
     this.currentTitle = undefined;
 
     // Discard pre-reset effects, including those pending in a reentrant write.
@@ -1431,18 +1434,21 @@ export class Terminal implements ITerminalCore {
 
     // Dispose addons. A failing addon must not stop the remaining cleanup;
     // its error is rethrown once everything has been released.
-    const addonErrors: unknown[] = [];
+    const disposeErrors: unknown[] = [];
     for (const addon of this.addons) {
       try {
         addon.dispose();
       } catch (error) {
-        addonErrors.push(error);
+        disposeErrors.push(error);
       }
     }
     this.addons = [];
 
-    // Clean up components
-    this.cleanupComponents();
+    try {
+      this.cleanupComponents();
+    } catch (error) {
+      disposeErrors.push(error);
+    }
 
     // Dispose event emitters
     this.dataEmitter.dispose();
@@ -1461,10 +1467,10 @@ export class Terminal implements ITerminalCore {
     this.cursorMoveEmitter.dispose();
     this.fontMetricsChangeEmitter.dispose();
 
-    if (addonErrors.length === 1) throw addonErrors[0];
-    if (addonErrors.length > 1) {
-      const error = new Error(`${addonErrors.length} addons failed to dispose`);
-      (error as Error & { errors: unknown[] }).errors = addonErrors;
+    if (disposeErrors.length === 1) throw disposeErrors[0];
+    if (disposeErrors.length > 1) {
+      const error = new Error(`${disposeErrors.length} errors during terminal disposal`);
+      (error as Error & { errors: unknown[] }).errors = disposeErrors;
       throw error;
     }
   }
@@ -1825,22 +1831,19 @@ export class Terminal implements ITerminalCore {
     this.scrollbar = undefined;
     this.browserSurface = undefined;
 
-    // Dispose link detector
-    if (this.linkDetector) {
-      this.linkDetector.dispose();
-      this.linkDetector = undefined;
-    }
-
-    // Free WASM terminal
-    if (this.wasmTerm) {
-      this.wasmTerm.free();
+    const links = this.linkDetector;
+    this.linkDetector = undefined;
+    this.currentHoveredLink = this.hoverRetain = undefined;
+    try {
+      links?.dispose();
+    } finally {
+      const terminal = this.wasmTerm;
       this.wasmTerm = undefined;
+      this.ghostty = undefined;
+      this.element = undefined;
+      this.textarea = undefined;
+      terminal?.free();
     }
-
-    // Clear references
-    this.ghostty = undefined;
-    this.element = undefined;
-    this.textarea = undefined;
   }
 
   /**
@@ -1960,8 +1963,14 @@ export class Terminal implements ITerminalCore {
         // enter/leave callback pair for the same link after unrelated output.
         if (!previous || !link || !this.linkDetector?.sameHover(previous, link)) {
           // A custom hover callback can reset the terminal or move the pointer.
+          const previousRetain = this.hoverRetain;
+          this.hoverRetain = link && this.linkDetector?.retainLink(link);
           this.currentHoveredLink = link;
-          previous?.hover?.(false);
+          try {
+            previous?.hover?.(false);
+          } finally {
+            previousRetain?.dispose();
+          }
           if (generation !== this.hoverGeneration || this.isDisposed) return;
           link?.hover?.(true);
           if (generation !== this.hoverGeneration || this.isDisposed) return;
@@ -2035,7 +2044,13 @@ export class Terminal implements ITerminalCore {
           this.canvas.style.cursor = 'text';
         }
       }
-      previous.hover?.(false);
+      const retain = this.hoverRetain;
+      this.hoverRetain = undefined;
+      try {
+        previous.hover?.(false);
+      } finally {
+        retain?.dispose();
+      }
     }
   };
 
