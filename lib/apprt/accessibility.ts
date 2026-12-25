@@ -381,7 +381,10 @@ function readerChange(prev: ViewportText, next: ViewportText, change: TextChange
   const { suffixLen } = prefixSuffix(prev.utf8, next.utf8);
   const newline = prev.utf8.indexOf(0x0a, prev.utf8.length - suffixLen);
   if (newline < 0) return change;
-  const footer = prev.utf8.length - newline;
+  // Keep the last scrolling row's newline with its text, so the caret at
+  // the end of that row stays before any newly inserted rows.
+  const footer = prev.utf8.length - newline - 1;
+  if (!footer) return change;
   const body = textChange(prev.utf8.subarray(0, -footer), next.utf8.subarray(0, -footer));
   return body.remove && body.insert && body.remove[0] !== body.insert[0] ? body : change;
 }

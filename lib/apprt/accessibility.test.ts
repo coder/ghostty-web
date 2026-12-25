@@ -212,6 +212,7 @@ describe('BrowserAccessibility', () => {
   test('a reader caret and selection follow rows scrolling above a fixed status line', () => {
     for (const [start, end] of [
       [6, 6],
+      [8, 8],
       [3, 5],
       [9, 11],
     ]) {
