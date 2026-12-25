@@ -301,6 +301,38 @@ describe('dispose and remount', () => {
     );
   });
 
+  test('a failing link provider does not strand terminal references or hide addon errors', () => {
+    const session = openTerminal({ cols: 10, rows: 2 });
+    const { term } = session;
+    const addon = new Error('addon failed');
+    const provider = new Error('provider failed');
+    term.loadAddon({
+      activate() {},
+      dispose() {
+        throw addon;
+      },
+    });
+    term.registerLinkProvider({
+      provideLinks(_y, done) {
+        done(undefined);
+      },
+      dispose() {
+        throw provider;
+      },
+    });
+    let failure: unknown;
+    try {
+      term.dispose();
+    } catch (error) {
+      failure = error;
+    } finally {
+      session.dispose();
+    }
+    expect(term.element).toBeUndefined();
+    expect(term.wasmTerm).toBeUndefined();
+    expect(failure).toMatchObject({ errors: [addon, provider] });
+  });
+
   test('after dispose() queries are inert and mutations throw', () => {
     const session = openTerminal({ cols: 10, rows: 2 });
     session.dispose();

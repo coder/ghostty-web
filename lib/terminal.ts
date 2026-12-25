@@ -1432,18 +1432,21 @@ export class Terminal implements ITerminalCore {
 
     // Dispose addons. A failing addon must not stop the remaining cleanup;
     // its error is rethrown once everything has been released.
-    const addonErrors: unknown[] = [];
+    const disposeErrors: unknown[] = [];
     for (const addon of this.addons) {
       try {
         addon.dispose();
       } catch (error) {
-        addonErrors.push(error);
+        disposeErrors.push(error);
       }
     }
     this.addons = [];
 
-    // Clean up components
-    this.cleanupComponents();
+    try {
+      this.cleanupComponents();
+    } catch (error) {
+      disposeErrors.push(error);
+    }
 
     // Dispose event emitters
     this.dataEmitter.dispose();
@@ -1462,10 +1465,10 @@ export class Terminal implements ITerminalCore {
     this.cursorMoveEmitter.dispose();
     this.fontMetricsChangeEmitter.dispose();
 
-    if (addonErrors.length === 1) throw addonErrors[0];
-    if (addonErrors.length > 1) {
-      const error = new Error(`${addonErrors.length} addons failed to dispose`);
-      (error as Error & { errors: unknown[] }).errors = addonErrors;
+    if (disposeErrors.length === 1) throw disposeErrors[0];
+    if (disposeErrors.length > 1) {
+      const error = new Error(`${disposeErrors.length} errors during terminal disposal`);
+      (error as Error & { errors: unknown[] }).errors = disposeErrors;
       throw error;
     }
   }
@@ -1832,14 +1835,13 @@ export class Terminal implements ITerminalCore {
     try {
       links?.dispose();
     } finally {
-      this.wasmTerm?.free();
+      const terminal = this.wasmTerm;
       this.wasmTerm = undefined;
+      this.ghostty = undefined;
+      this.element = undefined;
+      this.textarea = undefined;
+      terminal?.free();
     }
-
-    // Clear references
-    this.ghostty = undefined;
-    this.element = undefined;
-    this.textarea = undefined;
   }
 
   /**
