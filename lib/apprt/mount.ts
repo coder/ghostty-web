@@ -769,10 +769,10 @@ export class BrowserMount {
   /**
    * Write data to terminal
    */
-  write(data: string | Uint8Array): void {
+  write(data: string | Uint8Array, progress?: { committed: boolean }): void {
     this.assertOpen();
 
-    this.writeInternal(data);
+    this.writeInternal(data, undefined, progress);
   }
 
   /**
@@ -788,7 +788,8 @@ export class BrowserMount {
 
   private writeInternal(
     data: string | Uint8Array,
-    boundaries?: readonly VTBoundary[]
+    boundaries?: readonly VTBoundary[],
+    progress?: { committed: boolean }
   ): VTWriteResult | undefined {
     // Note: We intentionally do NOT clear selection on write - most modern terminals
     // preserve selection when new data arrives. Selection is cleared by user actions
@@ -800,7 +801,7 @@ export class BrowserMount {
     let failed = false;
     let firstError: unknown;
     try {
-      stop = this.termio!.processOutput(data, boundaries);
+      stop = this.termio!.processOutput(data, boundaries, progress);
     } catch (error) {
       failed = true;
       firstError = error;
@@ -887,13 +888,16 @@ export class BrowserMount {
         },
         apply: (size) => {
           this.buffer.invalidate();
-          this.linkDetector?.invalidateCache();
           this.options.cols = size.cols;
           this.options.rows = size.rows;
           this.renderer!.resize(size.cols, size.rows);
           return this.measureCell();
         },
-        publish: (size, current) => this.actions.resize?.(size, current),
+        publish: (size, current) => {
+          // Eviction can resize or dispose the mount. Commit geometry first.
+          this.linkDetector?.invalidateCache();
+          if (current()) this.actions.resize?.(size, current);
+        },
         resume: () => this.termio?.resume(),
         redraw: () => this.render(true),
         restart: () => this.startRenderLoop(),

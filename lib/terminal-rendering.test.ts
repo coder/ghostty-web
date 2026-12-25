@@ -76,6 +76,92 @@ async function open(options: ITerminalOptions = {}) {
   };
 }
 
+test('ending a search repaints highlights without disturbing a newer selection', async () => {
+  const { term, frame, draws } = await open();
+  term.write('match other');
+  const search = new SearchAddon();
+  term.loadAddon(search);
+  let changes = 0;
+  term.onSelectionChange(() => changes++);
+  for (const end of [
+    () => search.clear(),
+    () => search.findNext('missing'),
+    () => search.dispose(),
+  ]) {
+    expect(search.findNext('match')).toBe(true);
+    term.select(6, 0, 5);
+    frame();
+    const before = changes;
+    draws.length = 0;
+    end();
+    frame();
+    expect(draws).toHaveLength(1);
+    expect(term.getSelection()).toBe('other');
+    expect(changes).toBe(before);
+  }
+});
+
+test('a throwing listener cannot strand a committed write or its nested queue', async () => {
+  const { term, frame } = await open();
+  const log: string[] = [];
+  const line = () => term.buffer.active.getLine(0)!.translateToString(true);
+  term.onWriteParsed(() => log.push(`parsed:${line()}`));
+  term.onBell(() => {
+    term.write('c', () => log.push(line()));
+    throw new Error('listener failed');
+  });
+  term.write('a\x07', () => {
+    log.push(line());
+    throw new Error('callback failed');
+  });
+  term.write('b', () => log.push(line()));
+  expect(frame).toThrow('listener failed');
+  expect(log).toEqual(['a', 'parsed:a']);
+  frame();
+  expect(log).toEqual(['a', 'parsed:a', 'ab', 'abc', 'parsed:abc']);
+});
+
+test('a rejected write is not acknowledged and the next write still drains', async () => {
+  const { term, frame } = await open();
+  const vt = term.wasmTerm!;
+  const write = vt.write;
+  vt.write = () => {
+    vt.write = write;
+    throw new Error('parser unavailable');
+  };
+  const log: string[] = [];
+  term.onWriteParsed(() => log.push('parsed'));
+  term.write('lost', () => log.push('lost'));
+  term.write('next', () => log.push(term.buffer.active.getLine(0)!.translateToString(true)));
+  expect(frame).toThrow('parser unavailable');
+  expect(log).toEqual([]);
+  frame();
+  expect(log).toEqual(['next', 'parsed']);
+});
+
+test('a failed synchronous echo paint preserves the exact parser stop', async () => {
+  const { term, renderer } = await open();
+  const error = new Error('paint failed');
+  const render = renderer.render;
+  renderer.render = () => {
+    renderer.render = render;
+    throw error;
+  };
+  term.input('x', true);
+  const bytes = new TextEncoder().encode('x\x1b]2;title\x07tail');
+  let failure: unknown;
+  try {
+    term.writeUntil(bytes, ['osc-end']);
+  } catch (cause) {
+    failure = cause;
+  }
+  expect(failure).toMatchObject({
+    name: 'VTWriteError',
+    cause: error,
+    result: { consumed: bytes.length - 4 },
+  });
+});
+
 test('idle frames and input alone do not draw; output, selection and search wake once', async () => {
   const { term, host, draws, frame, frames, deadlines } = await open();
   for (let i = 1; i < 60; i++) frame(i * 16);
@@ -489,49 +575,55 @@ test('a stationary pointer tracks a link through in-place alternate-screen updat
   expect(underlined).toBe(false);
 });
 
-test('a custom hover survives unrelated output and leaves when the cell moves', async () => {
-  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
-  const { term, host, frame, renderer } = await open({ fontSize: 15 });
-  const events: Array<boolean | 'disposed'> = [];
-  term.registerLinkProvider({
-    provideLinks(y, done) {
-      let hovered = false;
-      done([
-        {
-          text: 'x',
-          range: { start: { x: 2, y }, end: { x: 2, y } },
-          activate: () => {},
-          hover: () => {
-            hovered = true;
-            events.push(true);
+test.each(['font change', 'mouseleave'])(
+  'a custom hover survives unrelated output until %s',
+  async (exit) => {
+    cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+    const { term, host, frame, renderer } = await open({ fontSize: 15 });
+    const events: Array<boolean | 'disposed'> = [];
+    term.registerLinkProvider({
+      provideLinks(y, done) {
+        let hovered = false;
+        done([
+          {
+            text: 'x',
+            range: { start: { x: 2, y }, end: { x: 2, y } },
+            activate: () => {},
+            hover: () => {
+              hovered = true;
+              events.push(true);
+            },
+            leave: () => events.push(false),
+            dispose: () => {
+              if (hovered) events.push('disposed');
+            },
           },
-          leave: () => events.push(false),
-          dispose: () => {
-            if (hovered) events.push('disposed');
-          },
-        },
-      ]);
-    },
-  });
-  const settle = async () => {
+        ]);
+      },
+    });
+    const settle = async () => {
+      frame();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      frame();
+    };
+    term.write(' x');
     frame();
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    frame();
-  };
-  term.write(' x');
-  frame();
-  host.dispatchEvent(new MouseEvent('mousemove', { clientX: renderer.charWidth + 1, clientY: 1 }));
-  await settle();
-  expect(events).toEqual([true]);
-  term.write('\x1b[2;1Hother output');
-  await settle();
-  expect(events).toEqual([true]);
-  expect(renderer.getCanvas().style.cursor).toBe('pointer');
-  term.options.fontSize = 30;
-  await settle();
-  expect(events).toEqual([true, false, 'disposed']);
-  expect(renderer.getCanvas().style.cursor).toBe('text');
-});
+    host.dispatchEvent(
+      new MouseEvent('mousemove', { clientX: renderer.charWidth + 1, clientY: 1 })
+    );
+    await settle();
+    expect(events).toEqual([true]);
+    term.write('\x1b[2;1Hother output');
+    await settle();
+    expect(events).toEqual([true]);
+    expect(renderer.getCanvas().style.cursor).toBe('pointer');
+    if (exit === 'mouseleave') host.dispatchEvent(new MouseEvent('mouseleave'));
+    else term.options.fontSize = 30;
+    await settle();
+    expect(events).toEqual([true, false, 'disposed']);
+    expect(renderer.getCanvas().style.cursor).toBe('text');
+  }
+);
 
 test('DPR media changes re-arm at the new scale without an intersection observer', async () => {
   const { devicePixelRatio, matchMedia, IntersectionObserver } = window;

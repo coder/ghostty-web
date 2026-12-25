@@ -16,7 +16,8 @@
  * }
  * ```
  *
- * Differences from xterm.js, all imposed by the native buffer:
+ * Differences from xterm.js:
+ * - A line view follows its row index, not the original content, when history is pruned.
  * - Only the active screen is readable. The inactive buffer reads as empty
  *   (length 0, no lines, zero coordinates), as xterm's inactive alternate
  *   buffer does; xterm keeps the inactive normal buffer readable.
@@ -89,6 +90,7 @@ export class BufferNamespace implements IBufferNamespace, IDisposable {
   /** The screen active at the last sync(). */
   private syncedType: BufferType = 'normal';
   private writeGeneration = 0;
+  private notificationGeneration = 0;
 
   constructor(private readonly source: BufferSource) {
     this.normalBuffer = new Buffer(this, 'normal');
@@ -134,10 +136,13 @@ export class BufferNamespace implements IBufferNamespace, IDisposable {
     const type = this.activeType;
     if (type === this.syncedType && !reset) return;
     this.syncedType = type;
-    this.bufferChangeEmitter.fire(this.active);
+    // A nested screen change supersedes this notification; an ordinary write does not.
+    const generation = ++this.notificationGeneration;
+    this.bufferChangeEmitter.fire(this.active, () => generation === this.notificationGeneration);
   }
 
   dispose(): void {
+    this.notificationGeneration++;
     this.bufferChangeEmitter.dispose();
   }
 
@@ -253,7 +258,7 @@ export class Buffer implements IBuffer {
 // ============================================================================
 
 /**
- * A view of one absolute buffer row. Like xterm.js, it shows the row's current
+ * A view of one absolute buffer row. It shows the row's current
  * content: it reads the row again after each write boundary while its buffer
  * is active, and otherwise keeps the content it last read.
  */
