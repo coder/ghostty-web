@@ -408,6 +408,12 @@ describe('keyboard: browser and host ownership', () => {
         return event;
       };
       term.attachCustomKeyEventHandler((event) => !event.ctrlKey);
+      // AltGr+Q produces layout text even when reported as Ctrl+Alt.
+      key(container, { key: '@', code: 'KeyQ', ctrlKey: true, altKey: true }, 'keydown', [
+        'AltGraph',
+      ]);
+      input('insertText', '@');
+      expect(data).toEqual([]);
       const platform = Object.getOwnPropertyDescriptor(navigator, 'platform');
       try {
         Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
