@@ -1,8 +1,10 @@
 /**
- * Buffer API - xterm.js-compatible buffer access
+ * Buffer API - the xterm.js 5.5.0 public buffer contract (`term.buffer`)
  *
- * Provides read-only access to terminal buffer contents, cursor state,
- * and viewport position. Wraps Ghostty WASM terminal state.
+ * A read-only view of the native libghostty-vt screens. The native terminal
+ * is the only authority: nothing here mirrors the grid. Coordinates and lines
+ * are read from the native terminal when queried, and a line view keeps only
+ * the row it last read, refreshed after the next write boundary.
  *
  * Usage:
  * ```typescript
@@ -13,6 +15,21 @@
  *   console.log('Full-screen app running');
  * }
  * ```
+ *
+ * Differences from xterm.js:
+ * - A line view follows its row index, not the original content, when history is pruned.
+ * - Only the active screen is readable. The inactive buffer reads as empty
+ *   (length 0, no lines, zero coordinates), as xterm's inactive alternate
+ *   buffer does; xterm keeps the inactive normal buffer readable.
+ * - Native cells carry resolved RGB colors, so palette colors report the RGB
+ *   color mode and value rather than CM_P16/CM_P256 and an index.
+ * - The cursor stays on the last column while a wrap is pending, where xterm
+ *   reports cursorX === cols.
+ * - The blank last column left by a wide character that wrapped (a native
+ *   spacer head) has width 0, where xterm reports 1. Link detection relies on
+ *   skipping it.
+ * - onBufferChange is derived at write and reset boundaries (`sync()`), so
+ *   several screen switches inside one write coalesce into the net change.
  */
 
 import { EventEmitter } from './event-emitter';
@@ -26,8 +43,37 @@ import type {
   IDisposable,
   IEvent,
 } from './interfaces';
-import type { Terminal } from './terminal';
+
+import { bufferRow } from './terminal/point';
 import { type GhosttyCell, UnderlineStyle } from './types';
+
+type BufferType = 'normal' | 'alternate';
+
+interface BufferSource {
+  readonly wasmTerm?: GhosttyTerminal;
+}
+
+/** xterm.js `Attributes` color modes (common/buffer/Constants.ts). */
+const CM_DEFAULT = 0;
+const CM_RGB = 0x3000000;
+
+const NULL_CELL: GhosttyCell = {
+  codepoint: 0,
+  fg_r: 0,
+  fg_g: 0,
+  fg_b: 0,
+  bg_r: 0,
+  bg_g: 0,
+  bg_b: 0,
+  flags: 0,
+  width: 1,
+  hyperlink_id: 0,
+  grapheme_len: 0,
+  fg_default: true,
+  bg_default: true,
+  underline_style: UnderlineStyle.NONE,
+  underline_color: -1,
+};
 
 // ============================================================================
 // BufferNamespace - Top-level buffer API
@@ -37,52 +83,82 @@ import { type GhosttyCell, UnderlineStyle } from './types';
  * Top-level buffer API namespace
  * Provides access to active, normal, and alternate screen buffers
  */
-export class BufferNamespace implements IBufferNamespace {
-  private terminal: Terminal;
-  private bufferChangeEmitter = new EventEmitter<IBuffer>();
+export class BufferNamespace implements IBufferNamespace, IDisposable {
+  private readonly bufferChangeEmitter = new EventEmitter<IBuffer>();
+  private readonly normalBuffer: Buffer;
+  private readonly alternateBuffer: Buffer;
+  /** The screen active at the last sync(). */
+  private syncedType: BufferType = 'normal';
+  private writeGeneration = 0;
+  private notificationGeneration = 0;
 
-  // Lazy-initialized buffer wrappers (stateless, so we can cache them)
-  private _normalBuffer?: Buffer;
-  private _alternateBuffer?: Buffer;
+  constructor(private readonly source: BufferSource) {
+    this.normalBuffer = new Buffer(this, 'normal');
+    this.alternateBuffer = new Buffer(this, 'alternate');
+  }
 
-  constructor(terminal: Terminal) {
-    this.terminal = terminal;
+  /** @internal Establish the restored screen without emitting a change. */
+  initialize(): void {
+    this.syncedType = this.activeType;
+    this.invalidate();
+  }
+
+  /** @internal Refresh line views after changes that cannot switch screens. */
+  invalidate(): void {
+    this.writeGeneration++;
   }
 
   get active(): IBuffer {
-    // Query WASM to determine which buffer is active
-    const wasmTerm = (this.terminal as any).wasmTerm as GhosttyTerminal | undefined;
-    if (!wasmTerm) {
-      return this.normal; // Default to normal if not initialized
-    }
-
-    return wasmTerm.isAlternateScreen() ? this.alternate : this.normal;
+    return this.activeType === 'alternate' ? this.alternateBuffer : this.normalBuffer;
   }
 
   get normal(): IBuffer {
-    if (!this._normalBuffer) {
-      this._normalBuffer = new Buffer(this.terminal, 'normal');
-    }
-    return this._normalBuffer;
+    return this.normalBuffer;
   }
 
   get alternate(): IBuffer {
-    if (!this._alternateBuffer) {
-      this._alternateBuffer = new Buffer(this.terminal, 'alternate');
-    }
-    return this._alternateBuffer;
+    return this.alternateBuffer;
   }
 
+  /** Fires with the new active buffer when the active screen changes, and on every reset. */
   get onBufferChange(): IEvent<IBuffer> {
     return this.bufferChangeEmitter.event;
   }
 
   /**
-   * Internal: Fire buffer change event when screen switches
-   * Should be called by Terminal when detecting screen change
+   * @internal Call after each write and each reset (`reset = true`, also for
+   * RIS inside a write). Line views read again after the next sync, and
+   * onBufferChange fires if the active screen differs from the last sync, or
+   * always after a reset, as xterm.js does.
    */
-  _fireBufferChange(buffer: IBuffer): void {
-    this.bufferChangeEmitter.fire(buffer);
+  sync(reset = false): void {
+    this.invalidate();
+    const type = this.activeType;
+    if (type === this.syncedType && !reset) return;
+    this.syncedType = type;
+    // A nested screen change supersedes this notification; an ordinary write does not.
+    const generation = ++this.notificationGeneration;
+    this.bufferChangeEmitter.fire(this.active, () => generation === this.notificationGeneration);
+  }
+
+  dispose(): void {
+    this.notificationGeneration++;
+    this.bufferChangeEmitter.dispose();
+  }
+
+  /** @internal */
+  get generation(): number {
+    return this.writeGeneration;
+  }
+
+  /** @internal The native terminal while `type` is the active screen. */
+  nativeFor(type: BufferType): GhosttyTerminal | undefined {
+    const wasmTerm = this.source.wasmTerm;
+    return wasmTerm && this.activeType === type ? wasmTerm : undefined;
+  }
+
+  private get activeType(): BufferType {
+    return this.source.wasmTerm?.isAlternateScreen() ? 'alternate' : 'normal';
   }
 }
 
@@ -90,134 +166,90 @@ export class BufferNamespace implements IBufferNamespace {
 // Buffer - Represents a terminal buffer (normal or alternate)
 // ============================================================================
 
+/** One native row as read at a write boundary. */
+interface RowSnapshot {
+  readonly cells: readonly GhosttyCell[];
+  readonly wrapped: boolean;
+  /** Full grapheme clusters (2+ codepoints) by column. */
+  readonly clusters: ReadonlyMap<number, string>;
+  readonly stamp: string;
+}
+
 /**
  * A terminal buffer (normal or alternate screen)
  */
 export class Buffer implements IBuffer {
-  private terminal: Terminal;
-  private bufferType: 'normal' | 'alternate';
-  private nullCell: BufferCell;
-
-  constructor(terminal: Terminal, type: 'normal' | 'alternate') {
-    this.terminal = terminal;
-    this.bufferType = type;
-
-    // Create a null cell (codepoint=0, default colors, no flags)
-    const nullCellData: GhosttyCell = {
-      codepoint: 0,
-      fg_r: 204,
-      fg_g: 204,
-      fg_b: 204,
-      bg_r: 0,
-      bg_g: 0,
-      bg_b: 0,
-      flags: 0,
-      width: 1,
-      hyperlink_id: 0,
-      grapheme_len: 0,
-    };
-    this.nullCell = new BufferCell(nullCellData, 0);
-  }
-
-  get type(): 'normal' | 'alternate' {
-    return this.bufferType;
-  }
+  constructor(
+    private readonly owner: BufferNamespace,
+    readonly type: BufferType
+  ) {}
 
   get cursorX(): number {
-    const wasmTerm = this.getWasmTerm();
-    if (!wasmTerm) return 0;
-    return wasmTerm.getCursor().x;
+    return this.native()?.getCursor().x ?? 0;
   }
 
+  /** Relative to baseY, like xterm.js. */
   get cursorY(): number {
-    const wasmTerm = this.getWasmTerm();
-    if (!wasmTerm) return 0;
-    return wasmTerm.getCursor().y;
+    return this.native()?.getCursor().y ?? 0;
   }
 
   get viewportY(): number {
-    if (this.bufferType === 'alternate') return 0;
-    // Public buffer coordinates count from oldest history, while Terminal's
-    // internal viewport offset counts upward from the live screen. Match the
-    // renderer's whole-row compatibility mapping.
-    const base = this.baseY;
-    return Math.max(0, Math.min(base, base - Math.floor(this.terminal.getViewportY())));
+    return this.native()?.getScrollState().offset ?? 0;
   }
 
   get baseY(): number {
-    // The active screen starts immediately after the retained history. General
-    // inactive-screen access remains limited by the underlying native API.
-    return this.bufferType === 'alternate' ? 0 : (this.getWasmTerm()?.getScrollbackLength() ?? 0);
+    return this.native()?.getScrollbackLength() ?? 0;
   }
 
   get length(): number {
-    const wasmTerm = this.getWasmTerm();
-    if (!wasmTerm) return 0;
-
-    if (this.bufferType === 'alternate') {
-      // Alternate buffer has no scrollback, just visible rows
-      return wasmTerm.rows;
-    } else {
-      // Normal buffer: scrollback + visible rows
-      const scrollback = wasmTerm.getScrollbackLength();
-      return scrollback + wasmTerm.rows;
-    }
+    const wasmTerm = this.native();
+    return wasmTerm ? wasmTerm.getScrollbackLength() + wasmTerm.rows : 0;
   }
 
   getLine(y: number): IBufferLine | undefined {
-    const wasmTerm = this.getWasmTerm();
-    if (!wasmTerm) return undefined;
+    const row = this.readRow(y);
+    return row && new BufferLine(this, y, row);
+  }
 
-    // Check bounds
-    if (y < 0 || y >= this.length) {
-      return undefined;
-    }
+  /** A new empty cell, e.g. to pass to IBufferLine.getCell(x, cell) for reuse. */
+  getNullCell(): IBufferCell {
+    return new BufferCell(NULL_CELL, 0);
+  }
 
-    // Determine if accessing scrollback or visible screen
-    const scrollbackLength = wasmTerm.getScrollbackLength();
-    let cells: GhosttyCell[] | null;
-    let lineNumber = y;
-    const fromHistory = this.bufferType === 'normal' && y < scrollbackLength;
-    let isWrapped: boolean;
-
-    if (fromHistory) {
-      // Accessing scrollback
-      // WASM getScrollbackLine: offset 0 = oldest, offset (length-1) = newest
-      // Buffer coords: y=0 = oldest, y=(length-1) = newest
-      // So scrollbackOffset = y directly!
-      const scrollbackOffset = y;
-      cells = wasmTerm.getScrollbackLine(scrollbackOffset);
-      isWrapped = wasmTerm.isScrollbackRowWrapped(scrollbackOffset);
-    } else {
-      // Accessing visible screen
-      lineNumber = this.bufferType === 'normal' ? y - scrollbackLength : y;
-      cells = wasmTerm.getLine(lineNumber);
-      isWrapped = wasmTerm.isRowWrapped(lineNumber);
-    }
-
-    if (!cells) {
-      return undefined;
-    }
-
-    // BufferLine is a retained snapshot. Capture clusters while the cell and
-    // row coordinates still refer to this write, never lazily after mutation.
+  /** @internal Read absolute row `y` now, if this buffer is active and has it. */
+  readRow(y: number): RowSnapshot | undefined {
+    const wasmTerm = this.native();
+    if (!wasmTerm || !Number.isInteger(y) || y < 0) return undefined;
+    const history = wasmTerm.getScrollbackLength();
+    if (y >= history + wasmTerm.rows) return undefined;
+    const row = bufferRow(y, history);
+    const fromHistory = row.space === 'history';
+    const cells = fromHistory ? wasmTerm.getScrollbackLine(row.y) : wasmTerm.getLine(row.y);
+    if (!cells) return undefined;
+    const wrapped = fromHistory
+      ? wasmTerm.isScrollbackRowWrapped(row.y)
+      : wasmTerm.isRowWrapped(row.y);
     const clusters = new Map<number, string>();
     for (let x = 0; x < cells.length; x++) {
       if (cells[x].grapheme_len === 0) continue;
       const codepoints = fromHistory
-        ? wasmTerm.getScrollbackGrapheme(y, x)
-        : wasmTerm.getGrapheme(lineNumber, x);
-      if (codepoints?.length) clusters.set(x, String.fromCodePoint(...codepoints));
+        ? wasmTerm.getScrollbackGrapheme(row.y, x)
+        : wasmTerm.getGrapheme(row.y, x);
+      if (codepoints && codepoints.length > 1) {
+        clusters.set(x, String.fromCodePoint(...codepoints));
+      }
     }
-    return new BufferLine(cells, isWrapped, wasmTerm.cols, clusters);
+    return { cells, wrapped, clusters, stamp: this.stamp() };
   }
 
-  getNullCell(): IBufferCell {
-    return this.nullCell;
+  /** @internal Changes whenever a row read may differ. */
+  stamp(): string {
+    const wasmTerm = this.owner.nativeFor(this.type);
+    return `${this.owner.generation}:${wasmTerm?.cols ?? 0}:${wasmTerm?.rows ?? 0}`;
   }
 
-  private getWasmTerm(): GhosttyTerminal | undefined {
-    return (this.terminal as any).wasmTerm as GhosttyTerminal | undefined;
+  private native(): GhosttyTerminal | undefined {
+    return this.owner.nativeFor(this.type);
   }
 }
 
@@ -226,78 +258,74 @@ export class Buffer implements IBuffer {
 // ============================================================================
 
 /**
- * A single line in the buffer
+ * A view of one absolute buffer row. It shows the row's current
+ * content: it reads the row again after each write boundary while its buffer
+ * is active, and otherwise keeps the content it last read.
  */
 export class BufferLine implements IBufferLine {
-  private cells: GhosttyCell[];
-  private _isWrapped: boolean;
-  private _length: number;
-
   constructor(
-    cells: GhosttyCell[],
-    isWrapped: boolean,
-    length: number,
-    private readonly clusters: ReadonlyMap<number, string> = new Map()
-  ) {
-    this.cells = cells;
-    this._isWrapped = isWrapped;
-    this._length = length;
-  }
+    private readonly buffer: Buffer,
+    private readonly y: number,
+    private row: RowSnapshot
+  ) {}
 
   get length(): number {
-    return this._length;
+    return this.current().cells.length;
   }
 
   get isWrapped(): boolean {
-    return this._isWrapped;
+    return this.current().wrapped;
   }
 
-  getCell(x: number): IBufferCell | undefined {
-    if (x < 0 || x >= this._length) {
-      return undefined;
-    }
-
-    if (x >= this.cells.length) {
-      // Cell beyond what was returned (empty/null cell)
-      return new BufferCell(
-        {
-          codepoint: 0,
-          fg_r: 204,
-          fg_g: 204,
-          fg_b: 204,
-          bg_r: 0,
-          bg_g: 0,
-          bg_b: 0,
-          flags: 0,
-          width: 1,
-          hyperlink_id: 0,
-          grapheme_len: 0,
-        },
-        x
-      );
-    }
-
-    return new BufferCell(this.cells[x], x, this.clusters.get(x));
+  getCell(x: number, cell?: IBufferCell): IBufferCell | undefined {
+    const row = this.current();
+    if (!Number.isInteger(x) || x < 0 || x >= row.cells.length) return undefined;
+    const target = cell instanceof BufferCell ? cell : new BufferCell(NULL_CELL, 0);
+    target.load(row.cells[x], row.cells[x].width, row.clusters.get(x));
+    return target;
   }
 
-  translateToString(trimRight = false, startColumn = 0, endColumn = this._length): string {
-    // Clamp bounds
-    const start = Math.max(0, Math.min(startColumn, this._length));
-    const end = Math.max(start, Math.min(endColumn, this._length));
-
+  translateToString(trimRight = false, startColumn = 0, endColumn?: number): string {
+    const row = this.current();
+    const length = row.cells.length;
+    let end = Math.min(endColumn ?? length, length);
+    if (trimRight) end = Math.min(end, trimmedLength(row));
     let result = '';
-    for (let x = start; x < end; ) {
-      const cell = this.getCell(x)!;
-      result += cell.getChars() || ' ';
-      // Skip the trailing spacer when starting at a wide glyph. Starting on a
-      // spacer itself yields one blank cell, matching xterm's column-slice API.
-      x += cell.getWidth() || 1;
+    // Each cell contributes its cluster, or a space when empty. Starting on a
+    // wide spacer yields one blank column, as in xterm.js.
+    for (let x = Math.max(0, startColumn); x < end; ) {
+      result += cellChars(row.cells[x], row.clusters.get(x)) || ' ';
+      x += row.cells[x].width || 1;
     }
-
-    // Preserve ghostty-web's established trimRight policy (all trailing
-    // whitespace), while fixing interior blanks and cell/cluster iteration.
-    return trimRight ? result.trimEnd() : result;
+    return result;
   }
+
+  private current(): RowSnapshot {
+    const stamp = this.buffer.stamp();
+    if (stamp !== this.row.stamp) {
+      this.row = this.buffer.readRow(this.y) ?? { ...this.row, stamp };
+    }
+    return this.row;
+  }
+}
+
+/** xterm.js getTrimmedLength(): the end of the last cell with content. */
+function trimmedLength(row: RowSnapshot): number {
+  for (let x = row.cells.length - 1; x >= 0; x--) {
+    if (row.cells[x].codepoint !== 0) return x + row.cells[x].width;
+  }
+  return 0;
+}
+
+function cellChars(cell: GhosttyCell, cluster: string | undefined): string {
+  if (cluster !== undefined) return cluster;
+  const codepoint = cell.codepoint;
+  if (codepoint === 0) return '';
+  // Valid: 0x0000 to 0x10FFFF, excluding surrogates (0xD800-0xDFFF)
+  if (codepoint < 0 || codepoint > 0x10ffff || (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
+    return '\uFFFD';
+  }
+  return String.fromCodePoint(codepoint);
 }
 
 // ============================================================================
@@ -305,80 +333,106 @@ export class BufferLine implements IBufferLine {
 // ============================================================================
 
 /**
- * A single cell in the buffer
+ * A copy of one cell. Reloaded in place when passed to getCell(x, cell).
  */
 export class BufferCell implements IBufferCell {
-  private cell: GhosttyCell;
-  private x: number;
+  private chars: string | undefined;
 
   constructor(
-    cell: GhosttyCell,
-    x: number,
-    private readonly chars?: string
+    private cell: GhosttyCell,
+    private width: number,
+    chars?: string
   ) {
+    this.chars = chars;
+  }
+
+  /** @internal */
+  load(cell: GhosttyCell, width: number, chars: string | undefined): void {
     this.cell = cell;
-    this.x = x;
+    this.width = width;
+    this.chars = chars;
   }
 
   getChars(): string {
-    if (this.chars !== undefined) return this.chars;
-    const codepoint = this.cell.codepoint;
-
-    // Return empty string for null character or invalid codepoints
-    if (codepoint === 0) {
-      return '';
-    }
-
-    // Validate codepoint is within valid Unicode range
-    // Valid: 0x0000 to 0x10FFFF, excluding surrogates (0xD800-0xDFFF)
-    if (codepoint < 0 || codepoint > 0x10ffff || (codepoint >= 0xd800 && codepoint <= 0xdfff)) {
-      // Return replacement character for invalid codepoints
-      return '\uFFFD';
-    }
-
-    return String.fromCodePoint(codepoint);
+    return cellChars(this.cell, this.chars);
   }
 
+  /** The codepoint, or for a cluster its last UTF-16 code unit, as in xterm.js. */
   getCode(): number {
+    if (this.chars !== undefined) return this.chars.charCodeAt(this.chars.length - 1);
     return this.cell.codepoint;
   }
 
   getWidth(): number {
-    return this.cell.width;
+    return this.width;
   }
 
   getFgColorMode(): number {
-    // Return -1 for RGB (we always use RGB in our WASM implementation)
-    // xterm.js uses different values:
-    // 0 = default, 1 = palette 16, 2 = palette 256, 3 = RGB
-    // For simplicity, we return -1 for RGB
-    return -1;
+    return this.isFgDefault() ? CM_DEFAULT : CM_RGB;
   }
 
   getBgColorMode(): number {
-    return -1;
+    return this.isBgDefault() ? CM_DEFAULT : CM_RGB;
   }
 
   getFgColor(): number {
-    // Pack RGB into a single number: 0xRRGGBB
+    if (this.isFgDefault()) return -1;
     return (this.cell.fg_r << 16) | (this.cell.fg_g << 8) | this.cell.fg_b;
   }
 
   getBgColor(): number {
-    // Pack RGB into a single number: 0xRRGGBB
+    if (this.isBgDefault()) return -1;
     return (this.cell.bg_r << 16) | (this.cell.bg_g << 8) | this.cell.bg_b;
   }
 
+  isFgRGB(): boolean {
+    return !this.isFgDefault();
+  }
+
+  isBgRGB(): boolean {
+    return !this.isBgDefault();
+  }
+
+  isFgPalette(): boolean {
+    return false;
+  }
+
+  isBgPalette(): boolean {
+    return false;
+  }
+
+  isFgDefault(): boolean {
+    return this.cell.fg_default !== false;
+  }
+
+  isBgDefault(): boolean {
+    return this.cell.bg_default !== false;
+  }
+
+  isAttributeDefault(): boolean {
+    return (
+      this.isFgDefault() &&
+      this.isBgDefault() &&
+      this.cell.flags === 0 &&
+      this.cell.hyperlink_id === 0 &&
+      (this.cell.underline_color ?? -1) === -1
+    );
+  }
+
   isBold(): number {
-    return (this.cell.flags & CellFlags.BOLD) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.BOLD);
   }
 
   isItalic(): number {
-    return (this.cell.flags & CellFlags.ITALIC) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.ITALIC);
+  }
+
+  isDim(): number {
+    return this.flag(CellFlags.FAINT);
   }
 
   isUnderline(): number {
-    return (this.cell.flags & CellFlags.UNDERLINE) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.UNDERLINE);
   }
 
   getUnderlineStyle(): UnderlineStyle {
@@ -387,50 +441,38 @@ export class BufferCell implements IBufferCell {
   }
 
   isOverline(): number {
-    return (this.cell.flags & CellFlags.OVERLINE) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.OVERLINE);
   }
 
   isStrikethrough(): number {
-    return (this.cell.flags & CellFlags.STRIKETHROUGH) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.STRIKETHROUGH);
   }
 
   isBlink(): number {
-    return (this.cell.flags & CellFlags.BLINK) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.BLINK);
   }
 
   isInverse(): number {
-    return (this.cell.flags & CellFlags.INVERSE) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.INVERSE);
   }
 
   isInvisible(): number {
-    return (this.cell.flags & CellFlags.INVISIBLE) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.INVISIBLE);
   }
 
   isFaint(): number {
-    return (this.cell.flags & CellFlags.FAINT) !== 0 ? 1 : 0;
+    return this.flag(CellFlags.FAINT);
   }
 
-  /**
-   * Get hyperlink ID for this cell (0 = no link)
-   * Used by link detection system
-   */
   getHyperlinkId(): number {
     return this.cell.hyperlink_id;
   }
 
-  /**
-   * Get the Unicode codepoint for this cell
-   * Used by link detection system
-   */
   getCodepoint(): number {
     return this.cell.codepoint;
   }
 
-  /**
-   * Check if cell has dim/faint attribute
-   * Added for IBufferCell compatibility
-   */
-  isDim(): boolean {
-    return (this.cell.flags & CellFlags.FAINT) !== 0;
+  private flag(bit: number): number {
+    return (this.cell.flags & bit) !== 0 ? 1 : 0;
   }
 }

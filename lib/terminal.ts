@@ -60,7 +60,8 @@ export class Terminal implements ITerminalCore {
   public textarea?: HTMLTextAreaElement;
 
   // Buffer API (xterm.js compatibility)
-  public readonly buffer: IBufferNamespace;
+  private readonly buffers = new BufferNamespace(this);
+  public readonly buffer: IBufferNamespace = this.buffers;
 
   // Unicode API (xterm.js compatibility)
   public readonly unicode: IUnicodeVersionProvider = {
@@ -289,9 +290,6 @@ export class Terminal implements ITerminalCore {
 
     this.cols = this.options.cols;
     this.rows = this.options.rows;
-
-    // Initialize buffer API
-    this.buffer = new BufferNamespace(this);
   }
 
   // ==========================================================================
@@ -318,6 +316,7 @@ export class Terminal implements ITerminalCore {
         break;
 
       case 'scrollback':
+        this.buffers.invalidate();
         this.linkDetector?.invalidateCache();
         this.rendererThread?.wakeup();
         this.surface?.sync();
@@ -395,6 +394,7 @@ export class Terminal implements ITerminalCore {
   private handleThemeChange(): void {
     if (!this.renderer || !this.wasmTerm) return;
     this.wasmTerm.setColors(this.buildWasmConfig());
+    this.buffers.invalidate();
     this.renderer.setTheme(this.options.theme ?? {});
     this.render();
   }
@@ -584,6 +584,7 @@ export class Terminal implements ITerminalCore {
       // Synchronized output (2026): the renderer presents the frame each hold
       // began with (see GhosttyTerminal.getPresentation); buffer reads stay live.
       this.wasmTerm.enableRenderHold();
+      this.buffers.initialize();
 
       this.termio = new Termio(this.wasmTerm, {
         disposed: () => this.isDisposed || !this.isOpen,
@@ -614,6 +615,7 @@ export class Terminal implements ITerminalCore {
         focusReport: () => this.surface?.reportFocus(),
         reset: () => {
           this.currentTitle = undefined;
+          this.buffers.sync(true);
         },
         resetCursorBlink: () => this.renderer?.resetCursorBlink(),
       });
@@ -933,7 +935,13 @@ export class Terminal implements ITerminalCore {
     if (!this.isDisposed) {
       this.linkDetector?.invalidateCache();
       try {
-        this.surface!.sync();
+        this.buffers.sync();
+      } catch (error) {
+        if (!failed) firstError = error;
+        failed = true;
+      }
+      try {
+        this.surface?.sync();
       } catch (error) {
         if (!failed) {
           failed = true;
@@ -1071,6 +1079,7 @@ export class Terminal implements ITerminalCore {
     };
     try {
       this.wasmTerm!.resize(cols, rows);
+      this.buffers.invalidate();
       this.linkDetector?.invalidateCache();
       this.cols = cols;
       this.rows = rows;
@@ -1167,6 +1176,7 @@ export class Terminal implements ITerminalCore {
     // RIS itself reports progress removal and status clearing; keep those for
     // dispatch once host and native state agree.
     this.termio!.reset();
+    this.buffers.invalidate();
     this.lastCursorY = 0;
 
     this.renderer!.clear();
@@ -1411,6 +1421,7 @@ export class Terminal implements ITerminalCore {
     }
 
     this.isDisposed = true;
+    this.buffers.dispose();
     this.isOpen = false;
     this.snapshotOptions = undefined;
 
