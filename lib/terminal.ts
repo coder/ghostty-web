@@ -1081,7 +1081,6 @@ export class Terminal implements ITerminalCore {
     try {
       this.wasmTerm!.resize(cols, rows);
       this.buffers.invalidate();
-      this.linkDetector?.invalidateCache();
       this.cols = cols;
       this.rows = rows;
       generation = ++this.resizeGeneration;
@@ -1089,6 +1088,8 @@ export class Terminal implements ITerminalCore {
       this.surface!.resetWheel();
       this.renderer!.resize(cols, rows);
       this.syncNativeCellSize(false);
+      // Link disposal can resize again. Commit geometry before calling providers.
+      this.linkDetector?.invalidateCache();
       // A nested successful resize supersedes remaining notifications from
       // this one. An invalid nested request must not cancel the outer event.
       this.resizeEmitter.fire(
@@ -1171,6 +1172,7 @@ export class Terminal implements ITerminalCore {
     this.handleMouseLeave();
     if (this.isDisposed) return;
     this.linkDetector?.invalidateCache();
+    if (this.isDisposed) return;
     this.currentTitle = undefined;
 
     // Discard pre-reset effects, including those pending in a reentrant write.

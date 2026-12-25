@@ -492,6 +492,43 @@ describe('links: link disposal', () => {
     expect(log).toEqual(['1#1', '2#1', '3#1']);
   });
 
+  test.each(['resize', 'reset'])('link eviction can reenter the terminal during %s', (operation) =>
+    withLinks({ cols: 20, rows: 4 }, async ({ term, hover }) => {
+      term.write('link');
+      let disposed = 0;
+      term.registerLinkProvider({
+        provideLinks(y, done) {
+          done([
+            {
+              text: 'link',
+              range: { start: { x: 0, y }, end: { x: 3, y } },
+              activate() {},
+              dispose() {
+                disposed++;
+                if (operation === 'resize') term.resize(32, 6);
+                else term.dispose();
+              },
+            },
+          ]);
+        },
+      });
+      expect(await hover(1, 0)).toBe('pointer');
+      term.element!.dispatchEvent(new MouseEvent('mouseleave'));
+      expect(disposed).toBe(0);
+      if (operation === 'resize') {
+        const widths: number[] = [];
+        term.onResize(({ cols }) => widths.push(cols));
+        term.resize(24, 5);
+        expect([term.cols, term.rows]).toEqual([32, 6]);
+        expect(widths).toEqual([32]);
+      } else {
+        term.reset();
+        expect(term.element).toBeUndefined();
+      }
+      expect(disposed).toBe(1);
+    })
+  );
+
   test('a dispose callback may reenter the detector or throw', async () => {
     const log: string[] = [];
     const detector = new LinkDetector(buffer);
