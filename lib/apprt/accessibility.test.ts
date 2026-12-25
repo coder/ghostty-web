@@ -184,6 +184,31 @@ describe('BrowserAccessibility', () => {
     expect(g.announcements()).toEqual(['$ q1234\nl3']);
   });
 
+  test('a prompt alone after a hidden password stays audible', () => {
+    const f = setup(20, 4);
+    f.t.write('Password: ');
+    f.present();
+    f.a11y.noteInput('hunter2');
+    f.a11y.noteInput('\r');
+    f.t.write('\r\n');
+    f.present();
+    f.t.write('root# ');
+    f.present();
+    expect(f.announcements()).toEqual(['root# ']);
+  });
+
+  test('a reader caret keeps its codepoint position within a redrawn row', () => {
+    const f = setup(20, 4);
+    f.t.write('old value');
+    f.present();
+    f.a11y.focus();
+    const output = f.output();
+    output.setSelectionRange(2, 2);
+    f.t.write('\r\x1b[K😀changed');
+    f.present();
+    expect([output.selectionStart, output.selectionEnd]).toEqual([3, 3]);
+  });
+
   test('a reader caret and selection follow rows scrolling above a fixed status line', () => {
     for (const [start, end] of [
       [6, 6],

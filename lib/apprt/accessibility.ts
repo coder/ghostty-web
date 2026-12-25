@@ -187,8 +187,8 @@ export class BrowserAccessibility {
       if (following) output.setSelectionRange(this.caret, this.caret);
       else if (textChanged) {
         const movement = prev && change ? readerChange(prev, next, change) : change;
-        const from = mapOffset(start, prev, next, movement);
-        const to = start === end ? from : mapOffset(end, prev, next, movement, true);
+        const from = mapOffset(start, prev, next, movement, start === end ? 'caret' : 'start');
+        const to = start === end ? from : mapOffset(end, prev, next, movement, 'end');
         output.setSelectionRange(from, Math.max(from, to), direction);
       }
     }
@@ -294,7 +294,9 @@ export class BrowserAccessibility {
       text = next.text.slice(from, Math.max(from, echoed[0])) + next.text.slice(echoed[2], to);
       this.pendingEcho = 0;
     }
+    // After Enter, only the prompt-anchored check above can identify echo.
     const echo =
+      !this.submitted &&
       !change.remove &&
       end === next.caret &&
       next.caret - prev.caret === end - start &&
@@ -393,20 +395,31 @@ function mapOffset(
   prev: ViewportText | null,
   next: ViewportText,
   change: TextChange | null,
-  selectionEnd = false
+  edge: 'caret' | 'start' | 'end'
 ): number {
   if (!prev || !change) return Math.min(offset, next.text.length);
   let mapped = offset;
   if (change.remove) {
     const start = utf16Offset(prev.text, change.remove[0]);
     const end = utf16Offset(prev.text, change.remove[1]);
+    // Keep a reading caret inside an in-place redraw, but never extend a
+    // selection into replacement text. Count codepoints across surrogate pairs.
+    if (
+      edge === 'caret' &&
+      change.insert?.[0] === change.remove[0] &&
+      offset >= start &&
+      offset < end
+    ) {
+      const distance = Array.from(prev.text.slice(start, offset)).length;
+      return utf16Offset(next.text, Math.min(change.insert[0] + distance, change.insert[1]));
+    }
     if (mapped >= end) mapped -= end - start;
     else if (mapped > start) mapped = start;
   }
   if (change.insert) {
     const start = utf16Offset(next.text, change.insert[0]);
     const end = utf16Offset(next.text, change.insert[1]);
-    if (mapped > start || (!selectionEnd && mapped === start)) mapped += end - start;
+    if (mapped > start || (edge !== 'end' && mapped === start)) mapped += end - start;
   }
   return Math.min(mapped, next.text.length);
 }
