@@ -127,6 +127,42 @@ describe('RendererThread scheduling', () => {
 });
 
 describe('RendererThread errors', () => {
+  test('an immediate failure repairs the whole frame once and respects a reentrant redraw', () => {
+    const frames = controlledFrames();
+    const full: boolean[] = [];
+    const thread = new RendererThread(
+      (_, force) => {
+        full.push(force);
+        if (full.length === 1) throw new Error('glyph');
+        if (full.length === 2) thread.requestRedraw();
+      },
+      { scheduler: frames.scheduler }
+    );
+    thread.start();
+    expect(() => thread.drawNow()).toThrow('glyph');
+    frames.frame(16);
+    frames.frame(32);
+    thread.wakeup();
+    frames.frame(48);
+    expect(full).toEqual([false, true, true, false]);
+    expect(frames.handles()).toEqual([]);
+    thread.dispose();
+  });
+
+  test('a failed observer does not retry a successful paint', () => {
+    const frames = controlledFrames();
+    const thread = new RendererThread(() => {}, {
+      scheduler: frames.scheduler,
+      afterFrame: () => {
+        throw new Error('observer');
+      },
+    });
+    thread.start();
+    expect(() => frames.frame(1)).toThrow('observer');
+    expect(frames.handles()).toEqual([]);
+    thread.dispose();
+  });
+
   test('a persistent failure does not spin, but a new wakeup is still accepted', () => {
     const frames = controlledFrames();
     const thread = new RendererThread(
