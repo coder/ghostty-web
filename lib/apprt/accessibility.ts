@@ -33,7 +33,7 @@
  *   and probable keyboard echo at an advancing caret.
  */
 
-import { type TextChange, textChange, utf16Offset } from '../a11y/offsets';
+import { type TextChange, prefixSuffix, textChange, utf16Offset } from '../a11y/offsets';
 import {
   type ViewportFrame,
   type ViewportText,
@@ -186,8 +186,9 @@ export class BrowserAccessibility {
     if (focused) {
       if (following) output.setSelectionRange(this.caret, this.caret);
       else if (textChanged) {
-        const from = mapOffset(start, prev, next, change);
-        const to = start === end ? from : mapOffset(end, prev, next, change, true);
+        const movement = prev && change ? readerChange(prev, next, change) : change;
+        const from = mapOffset(start, prev, next, movement, start === end ? 'caret' : 'start');
+        const to = start === end ? from : mapOffset(end, prev, next, movement, 'end');
         output.setSelectionRange(from, Math.max(from, to), direction);
       }
     }
@@ -293,7 +294,9 @@ export class BrowserAccessibility {
       text = next.text.slice(from, Math.max(from, echoed[0])) + next.text.slice(echoed[2], to);
       this.pendingEcho = 0;
     }
+    // After Enter, only the prompt-anchored check above can identify echo.
     const echo =
+      !this.submitted &&
       !change.remove &&
       end === next.caret &&
       next.caret - prev.caret === end - start &&
@@ -370,6 +373,22 @@ function submittedEchoLine(
   return null;
 }
 
+/** A fixed status line can make a scroll look like a replacement of the whole
+ * body. Retry without the unchanged footer for navigation only. The ranges
+ * remain relative to the viewport because both slices start at byte zero. */
+function readerChange(prev: ViewportText, next: ViewportText, change: TextChange): TextChange {
+  if (!change.remove || !change.insert || change.remove[0] !== change.insert[0]) return change;
+  const { suffixLen } = prefixSuffix(prev.utf8, next.utf8);
+  const newline = prev.utf8.indexOf(0x0a, prev.utf8.length - suffixLen);
+  if (newline < 0) return change;
+  // Keep the last scrolling row's newline with its text, so the caret at
+  // the end of that row stays before any newly inserted rows.
+  const footer = prev.utf8.length - newline - 1;
+  if (!footer) return change;
+  const body = textChange(prev.utf8.subarray(0, -footer), next.utf8.subarray(0, -footer));
+  return body.remove && body.insert && body.remove[0] !== body.insert[0] ? body : change;
+}
+
 /**
  * Where a UTF-16 offset of `prev.text` lands in `next.text`: shifted by the
  * removed and inserted ranges, staying with the text after it.
@@ -379,20 +398,31 @@ function mapOffset(
   prev: ViewportText | null,
   next: ViewportText,
   change: TextChange | null,
-  selectionEnd = false
+  edge: 'caret' | 'start' | 'end'
 ): number {
   if (!prev || !change) return Math.min(offset, next.text.length);
   let mapped = offset;
   if (change.remove) {
     const start = utf16Offset(prev.text, change.remove[0]);
     const end = utf16Offset(prev.text, change.remove[1]);
+    // Keep a reading caret inside an in-place redraw, but never extend a
+    // selection into replacement text. Count codepoints across surrogate pairs.
+    if (
+      edge === 'caret' &&
+      change.insert?.[0] === change.remove[0] &&
+      offset >= start &&
+      offset < end
+    ) {
+      const distance = Array.from(prev.text.slice(start, offset)).length;
+      return utf16Offset(next.text, Math.min(change.insert[0] + distance, change.insert[1]));
+    }
     if (mapped >= end) mapped -= end - start;
     else if (mapped > start) mapped = start;
   }
   if (change.insert) {
     const start = utf16Offset(next.text, change.insert[0]);
     const end = utf16Offset(next.text, change.insert[1]);
-    if (mapped > start || (!selectionEnd && mapped === start)) mapped += end - start;
+    if (mapped > start || (edge !== 'end' && mapped === start)) mapped += end - start;
   }
   return Math.min(mapped, next.text.length);
 }

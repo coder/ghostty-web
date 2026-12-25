@@ -81,7 +81,7 @@ Provide a keyboard-accessible **Read terminal output** button that calls `term.f
 
 ### xterm.js compatibility
 
-The browser contract tests in `tests/browser/xterm*.pw.ts` run the same public API scenarios against this library and xterm.js 5.5.0. This is not a drop-in replacement for every xterm.js extension.
+The compatibility target is xterm.js 5.5.0. This is not a drop-in replacement for every xterm.js extension.
 
 - `input(data)` sends data to the PTY, not the screen. `input(data, false)` also sends data but does not follow output or clear selection. Use `write()` for PTY output.
 - Return `true` from custom key and wheel handlers to continue terminal handling, `false` to skip it. Remove any inversion used with earlier ghostty-web versions. Key handlers also receive releases. `onKey` reports the encoded key, not the DOM key name.

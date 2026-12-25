@@ -620,23 +620,29 @@ export class Terminal implements ITerminalCore {
     return this.wasmTerm!.hasMouseTracking();
   }
   dispose(): void {
-    this.mount.dispose(() => {
-      for (const event of Object.values(this.events)) event.dispose();
-      const errors: unknown[] = [];
-      this.writes.length = 0;
-      if (this.writeTimer !== undefined) clearTimeout(this.writeTimer);
-      this.writeTimer = undefined;
-      for (const release of [...this.addons.values()].reverse()) {
-        try {
-          release();
-        } catch (error) {
-          errors.push(error);
+    const errors: unknown[] = [];
+    try {
+      this.mount.dispose(() => {
+        for (const event of Object.values(this.events)) event.dispose();
+        this.writes.length = 0;
+        if (this.writeTimer !== undefined) clearTimeout(this.writeTimer);
+        this.writeTimer = undefined;
+        for (const release of [...this.addons.values()].reverse()) {
+          try {
+            release();
+          } catch (error) {
+            errors.push(error);
+          }
         }
-      }
-      this.addons.clear();
-      if (errors.length === 1) throw errors[0];
-      if (errors.length)
-        throw Object.assign(new Error(`${errors.length} addons failed to dispose`), { errors });
-    });
+        this.addons.clear();
+      });
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length)
+      throw Object.assign(new Error(`${errors.length} errors during terminal disposal`), {
+        errors,
+      });
   }
 }

@@ -646,6 +646,80 @@ describe('links: link disposal', () => {
       ]);
     }));
 
+  test('a failing link does not strand terminal references or hide addon errors', () =>
+    withLinks({ cols: 20, rows: 4 }, async ({ term, hover }) => {
+      const addon = new Error('addon failed');
+      const link = new Error('link failed');
+      term.loadAddon({
+        activate() {},
+        dispose() {
+          throw addon;
+        },
+      });
+      term.registerLinkProvider({
+        provideLinks(y, done) {
+          done([
+            {
+              text: 'link',
+              range: { start: { x: 1, y }, end: { x: 4, y } },
+              activate() {},
+              dispose() {
+                throw link;
+              },
+            },
+          ]);
+        },
+      });
+      term.write('link');
+      expect(await hover(1, 0)).toBe('pointer');
+      let failure: unknown;
+      try {
+        term.dispose();
+      } catch (error) {
+        failure = error;
+      }
+      expect(term.element).toBeUndefined();
+      expect(term.wasmTerm).toBeUndefined();
+      expect(failure).toMatchObject({ errors: [addon, link] });
+    }));
+
+  test.each(['resize', 'reset'])('link eviction can reenter the terminal during %s', (operation) =>
+    withLinks({ cols: 20, rows: 4 }, async ({ term, hover }) => {
+      term.write('link');
+      let disposed = 0;
+      term.registerLinkProvider({
+        provideLinks(y, done) {
+          done([
+            {
+              text: 'link',
+              range: { start: { x: 1, y }, end: { x: 4, y } },
+              activate() {},
+              dispose() {
+                disposed++;
+                if (operation === 'resize') term.resize(32, 6);
+                else term.dispose();
+              },
+            },
+          ]);
+        },
+      });
+      expect(await hover(1, 0)).toBe('pointer');
+      term.element!.dispatchEvent(new MouseEvent('mouseleave'));
+      expect(disposed).toBe(0);
+      if (operation === 'resize') {
+        const widths: number[] = [];
+        term.onResize(({ cols }) => widths.push(cols));
+        term.resize(24, 5);
+        expect([term.cols, term.rows]).toEqual([32, 6]);
+        expect(widths).toEqual([32]);
+      } else {
+        term.reset();
+        expect(term.element).toBeUndefined();
+      }
+      expect(disposed).toBe(1);
+    })
+  );
+
   test('a dispose callback may reenter the detector or throw', async () => {
     const log: string[] = [];
     const detector = new LinkDetector(buffer);

@@ -74,7 +74,7 @@ for (const scene of SCENES) {
     if (scene.lines) {
       const lines = await Promise.all(scene.lines.map((_, row) => term.bufferLineText(row)));
       // The reviewed visual fixtures store right-trimmed text. The public
-      // buffer preserves printed spaces (tested separately in xterm-buffer).
+      // buffer preserves printed spaces (tested separately in buffer.test.ts).
       expect(
         lines.map((line) => line?.trimEnd()),
         'scene-text'

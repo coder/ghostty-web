@@ -222,7 +222,7 @@ export interface IBuffer {
   readonly cursorX: number;
   /** Cursor row (0-indexed), relative to baseY. */
   readonly cursorY: number;
-  /** Absolute row at the top of the viewport, suitable for scrollToLine(). */
+  /** Absolute row at the top of the viewport. */
   readonly viewportY: number;
   /** Absolute row where the active grid begins, after retained history. */
   readonly baseY: number;
@@ -230,7 +230,8 @@ export interface IBuffer {
   readonly length: number;
 
   /**
-   * Get a view of a line. The view shows the line's current content.
+   * Get a live view of row y. When history is pruned, the view stays at
+   * that index. Copy the text to keep the original content.
    * @param y Absolute line index (0 = oldest history line)
    * @returns Line view, or undefined if out of bounds or the buffer is inactive
    */
