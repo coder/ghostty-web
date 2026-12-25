@@ -184,6 +184,26 @@ describe('BrowserAccessibility', () => {
     expect(g.announcements()).toEqual(['$ q1234\nl3']);
   });
 
+  test('a reader caret and selection follow rows scrolling above a fixed status line', () => {
+    for (const [start, end] of [
+      [6, 6],
+      [3, 5],
+      [9, 11],
+    ]) {
+      const f = setup(10, 4);
+      f.t.write('aa\r\nbb\r\ncc\r\nS1');
+      f.present();
+      f.a11y.focus();
+      const output = f.output();
+      output.setSelectionRange(start, end);
+      f.t.write('\x1b[Hbb\r\ncc\r\ndddd');
+      f.present();
+      expect(output.value).toBe('bb\ncc\ndddd\nS1');
+      const shift = start === 9 ? 2 : -3;
+      expect([output.selectionStart, output.selectionEnd]).toEqual([start + shift, end + shift]);
+    }
+  });
+
   test('a reader selection after astral text survives a scroll', () => {
     const f = setup(20, 3);
     f.t.write('😀 one\r\n😀 two\r\n$ ');
