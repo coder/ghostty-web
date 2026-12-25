@@ -12,7 +12,7 @@
  * Uses createIsolatedTerminal() to ensure each test gets its own WASM instance.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import type { Terminal } from './terminal';
 import { createIsolatedTerminal, measureFontAs, setWindowDpr } from './test-helpers';
 
@@ -38,7 +38,7 @@ function viewportToAbsolute(term: Terminal, viewportRow: number): number {
   return scrollbackLength + viewportRow - Math.floor(viewportY);
 }
 
-describe('SelectionManager', () => {
+describe('Terminal selection', () => {
   let container: HTMLElement | null = null;
 
   beforeEach(async () => {
@@ -62,8 +62,7 @@ describe('SelectionManager', () => {
       const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
       term.open(container);
 
-      const selMgr = (term as any).selectionManager;
-      expect(selMgr.hasSelection()).toBe(false);
+      expect(term.hasSelection()).toBe(false);
 
       term.dispose();
     });
@@ -79,8 +78,7 @@ describe('SelectionManager', () => {
       // Set selection using absolute coordinates
       setSelectionAbsolute(term, 0, 0, 5, 0);
 
-      const selMgr = (term as any).selectionManager;
-      expect(selMgr.hasSelection()).toBe(true);
+      expect(term.hasSelection()).toBe(true);
 
       term.dispose();
     });
@@ -95,13 +93,12 @@ describe('SelectionManager', () => {
       // (e.g., triple-click on single-char line, or select(col, row, 1))
       setSelectionAbsolute(term, 5, 0, 5, 0);
 
-      const selMgr = (term as any).selectionManager;
-      expect(selMgr.hasSelection()).toBe(true);
+      expect(term.hasSelection()).toBe(true);
 
       term.dispose();
     });
 
-    test('clearSelection clears selection and marks rows dirty', async () => {
+    test('clearSelection clears selection', async () => {
       if (!container) return;
 
       const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
@@ -112,15 +109,12 @@ describe('SelectionManager', () => {
       const scrollbackLen = term.wasmTerm!.getScrollbackLength();
       setSelectionAbsolute(term, 0, scrollbackLen, 5, scrollbackLen + 2);
 
-      const selMgr = (term as any).selectionManager;
-      expect(selMgr.hasSelection()).toBe(true);
+      expect(term.hasSelection()).toBe(true);
 
-      selMgr.clearSelection();
+      term.clearSelection();
 
-      expect(selMgr.hasSelection()).toBe(false);
+      expect(term.hasSelection()).toBe(false);
       // Dirty rows should be marked for redraw
-      const dirtyRows = selMgr.getDirtySelectionRows();
-      expect(dirtyRows.size).toBeGreaterThan(0);
 
       term.dispose();
     });
@@ -133,8 +127,7 @@ describe('SelectionManager', () => {
       const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
       term.open(container);
 
-      const selMgr = (term as any).selectionManager;
-      expect(selMgr.getSelection()).toBe('');
+      expect(term.getSelection()).toBe('');
 
       term.dispose();
     });
@@ -151,8 +144,7 @@ describe('SelectionManager', () => {
       // Select "Hello" (first 5 characters)
       setSelectionAbsolute(term, 0, scrollbackLen, 4, scrollbackLen);
 
-      const selMgr = (term as any).selectionManager;
-      expect(selMgr.getSelection()).toBe('Hello');
+      expect(term.getSelection()).toBe('Hello');
 
       term.dispose();
     });
@@ -169,8 +161,7 @@ describe('SelectionManager', () => {
       // Select all three lines
       setSelectionAbsolute(term, 0, scrollbackLen, 5, scrollbackLen + 2);
 
-      const selMgr = (term as any).selectionManager;
-      const text = selMgr.getSelection();
+      const text = term.getSelection();
 
       expect(text).toContain('Line 1');
       expect(text).toContain('Line 2');
@@ -196,8 +187,7 @@ describe('SelectionManager', () => {
       // Select from scrollback (first few lines)
       setSelectionAbsolute(term, 0, 0, 10, 2);
 
-      const selMgr = (term as any).selectionManager;
-      const text = selMgr.getSelection();
+      const text = term.getSelection();
 
       expect(text).toContain('Line 000');
       expect(text).toContain('Line 001');
@@ -223,8 +213,7 @@ describe('SelectionManager', () => {
       // End of scrollback through beginning of screen
       setSelectionAbsolute(term, 0, scrollbackLen - 2, 10, scrollbackLen + 2);
 
-      const selMgr = (term as any).selectionManager;
-      const text = selMgr.getSelection();
+      const text = term.getSelection();
 
       // Should contain lines from both regions
       expect(text.split('\n').length).toBeGreaterThanOrEqual(4);
@@ -252,20 +241,19 @@ describe('SelectionManager', () => {
       const endAbsRow = scrollbackLen + 10;
       setSelectionAbsolute(term, 0, startAbsRow, 10, endAbsRow);
 
-      const selMgr = (term as any).selectionManager;
-      const textBefore = selMgr.getSelection();
+      const textBefore = term.getSelection();
 
       // Scroll up
       term.scrollLines(-10);
 
       // Selection should still return the same text
-      const textAfter = selMgr.getSelection();
+      const textAfter = term.getSelection();
       expect(textAfter).toBe(textBefore);
 
       term.dispose();
     });
 
-    test('selection coords convert correctly after scrolling', async () => {
+    test('selection coordinates remain absolute after scrolling', async () => {
       if (!container) return;
 
       const term = await createIsolatedTerminal({ cols: 80, rows: 24, scrollback: 1000 });
@@ -281,27 +269,15 @@ describe('SelectionManager', () => {
       // Set selection in screen buffer area
       setSelectionAbsolute(term, 0, scrollbackLen, 10, scrollbackLen + 5);
 
-      const selMgr = (term as any).selectionManager;
-
-      // Get viewport coords before scroll
-      const coordsBefore = selMgr.getSelectionCoords();
-      expect(coordsBefore).not.toBeNull();
-
-      // Scroll up 10 lines
+      const coordsBefore = term.getSelectionPosition();
+      expect(coordsBefore?.start.y).toBe(scrollbackLen);
       term.scrollLines(-10);
-
-      // Get viewport coords after scroll - they should have shifted
-      const coordsAfter = selMgr.getSelectionCoords();
-      expect(coordsAfter).not.toBeNull();
-
-      // Viewport row should have increased by the scroll amount
-      expect(coordsAfter!.startRow).toBe(coordsBefore!.startRow + 10);
-      expect(coordsAfter!.endRow).toBe(coordsBefore!.endRow + 10);
+      expect(term.getSelectionPosition()).toEqual(coordsBefore);
 
       term.dispose();
     });
 
-    test('selection outside viewport returns null coords but preserves text', async () => {
+    test('selection outside viewport retains both coordinates and text', async () => {
       if (!container) return;
 
       const term = await createIsolatedTerminal({ cols: 80, rows: 24, scrollback: 1000 });
@@ -316,75 +292,17 @@ describe('SelectionManager', () => {
       const scrollbackLen = term.wasmTerm!.getScrollbackLength();
       setSelectionAbsolute(term, 0, scrollbackLen + 10, 10, scrollbackLen + 15);
 
-      const selMgr = (term as any).selectionManager;
-      const text = selMgr.getSelection();
+      const text = term.getSelection();
 
       // Scroll to top - selection should be way off screen
       term.scrollToTop();
 
-      // Coords should be null (off screen) but text should still work
-      const coords = selMgr.getSelectionCoords();
-      expect(coords).toBeNull();
+      // Public ranges are not clipped to the viewport.
+      const coords = term.getSelectionPosition();
+      expect(coords?.start.y).toBe(scrollbackLen + 10);
 
       // Text extraction should still work
-      expect(selMgr.getSelection()).toBe(text);
-
-      term.dispose();
-    });
-  });
-
-  describe('Dirty row tracking', () => {
-    test('getDirtySelectionRows returns empty set initially', async () => {
-      if (!container) return;
-
-      const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
-      term.open(container);
-
-      const selMgr = (term as any).selectionManager;
-      expect(selMgr.getDirtySelectionRows().size).toBe(0);
-
-      term.dispose();
-    });
-
-    test('clearSelection marks selection rows as dirty', async () => {
-      if (!container) return;
-
-      const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
-      term.open(container);
-
-      term.write('Test content\r\n');
-
-      const scrollbackLen = term.wasmTerm!.getScrollbackLength();
-      setSelectionAbsolute(term, 0, scrollbackLen, 5, scrollbackLen + 3);
-
-      const selMgr = (term as any).selectionManager;
-      selMgr.clearSelection();
-
-      const dirtyRows = selMgr.getDirtySelectionRows();
-      expect(dirtyRows.size).toBeGreaterThan(0);
-
-      term.dispose();
-    });
-
-    test('clearDirtySelectionRows clears the set', async () => {
-      if (!container) return;
-
-      const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
-      term.open(container);
-
-      term.write('Test\r\n');
-
-      const scrollbackLen = term.wasmTerm!.getScrollbackLength();
-      setSelectionAbsolute(term, 0, scrollbackLen, 5, scrollbackLen);
-
-      const selMgr = (term as any).selectionManager;
-      selMgr.clearSelection();
-
-      expect(selMgr.getDirtySelectionRows().size).toBeGreaterThan(0);
-
-      selMgr.clearDirtySelectionRows();
-
-      expect(selMgr.getDirtySelectionRows().size).toBe(0);
+      expect(term.getSelection()).toBe(text);
 
       term.dispose();
     });
@@ -403,8 +321,7 @@ describe('SelectionManager', () => {
       // Select backwards (end before start)
       setSelectionAbsolute(term, 10, scrollbackLen, 0, scrollbackLen);
 
-      const selMgr = (term as any).selectionManager;
-      const text = selMgr.getSelection();
+      const text = term.getSelection();
 
       expect(text).toBe('Hello World');
 
@@ -423,8 +340,7 @@ describe('SelectionManager', () => {
       // Select backwards (end row before start row)
       setSelectionAbsolute(term, 5, scrollbackLen + 2, 0, scrollbackLen);
 
-      const selMgr = (term as any).selectionManager;
-      const text = selMgr.getSelection();
+      const text = term.getSelection();
 
       expect(text).toContain('Line 1');
       expect(text).toContain('Line 2');
@@ -443,16 +359,15 @@ describe('SelectionManager', () => {
 
       term.write('Hello\r\nWorld\r\n');
 
-      const selMgr = (term as any).selectionManager;
-      selMgr.selectAll();
+      term.selectAll();
 
-      expect(selMgr.hasSelection()).toBe(true);
+      expect(term.hasSelection()).toBe(true);
 
-      const coords = selMgr.getSelectionCoords();
-      expect(coords).not.toBeNull();
-      expect(coords!.startRow).toBe(0);
-      expect(coords!.startCol).toBe(0);
-      expect(coords!.endRow).toBe(23); // rows - 1
+      const coords = term.getSelectionPosition();
+      expect(coords).not.toBeUndefined();
+      expect(coords!.start.y).toBe(0);
+      expect(coords!.start.x).toBe(0);
+      expect(coords!.end.y).toBe(23); // rows - 1
 
       term.dispose();
     });
@@ -467,11 +382,10 @@ describe('SelectionManager', () => {
 
       term.write('Hello World\r\n');
 
-      const selMgr = (term as any).selectionManager;
-      selMgr.select(0, 0, 5);
+      term.select(0, 0, 5);
 
-      expect(selMgr.hasSelection()).toBe(true);
-      expect(selMgr.getSelection()).toBe('Hello');
+      expect(term.hasSelection()).toBe(true);
+      expect(term.getSelection()).toBe('Hello');
 
       term.dispose();
     });
@@ -486,12 +400,11 @@ describe('SelectionManager', () => {
 
       term.write('Line 1\r\nLine 2\r\nLine 3\r\n');
 
-      const selMgr = (term as any).selectionManager;
-      selMgr.selectLines(0, 1);
+      term.selectLines(0, 1);
 
-      expect(selMgr.hasSelection()).toBe(true);
+      expect(term.hasSelection()).toBe(true);
 
-      const text = selMgr.getSelection();
+      const text = term.getSelection();
       expect(text).toContain('Line 1');
       expect(text).toContain('Line 2');
 
@@ -545,8 +458,7 @@ describe('SelectionManager', () => {
 // ---------------------------------------------------------------------------
 // The terminal owns the selection: it stays on its content through output,
 // pruning, reflow and ED3, and Ghostty's formatter produces the copy text. The
-// public API keeps ghostty-web's row mapping: select() rows are viewportY + row,
-// selectLines() rows are viewport rows, selectAll() is the whole buffer.
+// public API uses absolute buffer rows and exclusive end columns.
 // ---------------------------------------------------------------------------
 
 const line = (i: number) => `R${String(i).padStart(5, '0')}`;
@@ -594,35 +506,34 @@ const bufferText = (term: Terminal, y: number) =>
   term.buffer.active.getLine(y)!.translateToString(true);
 
 describe('Selection anchored to content', () => {
-  test('select() and selectLines() keep the established row mapping and stay on their content', () =>
+  test('select() and selectLines() resolve absolute buffer rows and stay on their content', () =>
     withTerminal({ cols: 10, rows: 4 }, (term) => {
       term.write(lines(0, 20)); // 17 history rows; the screen shows rows 17..20
       term.scrollLines(-3); // the viewport shows rows 14..17
-      term.select(0, 0, 6);
-      expect(term.getSelection()).toBe(line(3));
-      term.select(4, 1, 9);
-      expect(term.getSelection()).toBe(`04\n${line(5).slice(0, 3)}`);
-      term.selectLines(2, 1);
+      term.select(0, 14, 6);
+      expect(term.getSelection()).toBe(line(14));
+      term.select(4, 15, 9);
+      expect(term.getSelection()).toBe(`15\n${line(16).slice(0, 3)}`);
+      term.selectLines(16, 15);
       expect(term.getSelection()).toBe(`${line(15)}\n${line(16)}`);
-      // Row arguments are clamped to the viewport height.
-      term.selectLines(0, 99);
+      term.selectLines(14, 17);
       expect(term.getSelection()).toBe([14, 15, 16, 17].map(line).join('\n'));
       // The resolved rows stay anchored to their content as output arrives.
       term.write(lines(20, 25));
       expect(term.getSelection()).toBe([14, 15, 16, 17].map(line).join('\n'));
     }));
 
-  test('getSelectionPosition reports viewport rows and follows the content', () =>
+  test('getSelectionPosition reports absolute rows and follows the content', () =>
     withTerminal({ cols: 20, rows: 4 }, (term) => {
       term.write('alpha\r\nbravo\r\ncharlie');
       term.select(0, 1, 5);
-      expect(term.getSelectionPosition()).toEqual({ start: { x: 0, y: 1 }, end: { x: 4, y: 1 } });
+      expect(term.getSelectionPosition()).toEqual({ start: { x: 0, y: 1 }, end: { x: 5, y: 1 } });
       term.write('\r\none\r\ntwo\r\nthree');
       // Output scrolled the selected row above the viewport (history row 1).
       expect(term.getSelection()).toBe('bravo');
-      expect(term.getSelectionPosition()).toBeUndefined();
+      expect(term.getSelectionPosition()).toEqual({ start: { x: 0, y: 1 }, end: { x: 5, y: 1 } });
       term.scrollLines(-2);
-      expect(term.getSelectionPosition()).toEqual({ start: { x: 0, y: 1 }, end: { x: 4, y: 1 } });
+      expect(term.getSelectionPosition()).toEqual({ start: { x: 0, y: 1 }, end: { x: 5, y: 1 } });
     }));
 
   test('copy text unwraps soft wraps and keeps wide characters and graphemes whole', () =>
@@ -635,17 +546,18 @@ describe('Selection anchored to content', () => {
       expect(term.getSelection()).toBe('\u4e2d\u6587');
     }));
 
-  test('selectAll selects the whole buffer including history and always fires', () =>
+  test('selectAll includes history and only notifies when its range changes', () =>
     withTerminal({ cols: 20, rows: 4 }, (term) => {
       let events = 0;
       term.onSelectionChange(() => events++);
+      term.selectAll();
       term.selectAll();
       // A blank buffer is still selected; its copy text is empty.
       expect([term.hasSelection(), term.getSelection(), events]).toEqual([true, '', 1]);
       for (let i = 0; i < 12; i++) term.write(`line${i}\r\n`);
       term.write('line12');
       term.selectAll();
-      expect(term.getSelectionPosition()).toEqual({ start: { x: 0, y: 0 }, end: { x: 19, y: 3 } });
+      expect(term.getSelectionPosition()).toEqual({ start: { x: 0, y: 0 }, end: { x: 20, y: 12 } });
       const text = term.getSelection().split('\n');
       expect([text[0], text.at(-1), text.length, events]).toEqual(['line0', 'line12', 13, 2]);
     }));
@@ -722,29 +634,14 @@ describe('Selection anchored to content', () => {
       expect(term.getSelection()).toBe('R');
     }));
 
-  test('a selection moved by output marks its previously painted row for redraw', () =>
+  test('output moves a selected row without changing the copied text', () =>
     withTerminal({ cols: 20, rows: 4 }, (term) => {
-      const manager = (
-        term as unknown as {
-          selectionManager: {
-            getSelectionCoords(): unknown;
-            getDirtySelectionRows(): Set<number>;
-            clearDirtySelectionRows(): void;
-          };
-        }
-      ).selectionManager;
       term.write('a\r\nb\r\nc\r\nd');
       term.select(0, 3, 1);
-      manager.getSelectionCoords();
-      manager.clearDirtySelectionRows();
+      expect(term.getSelectionPosition()?.start.y).toBe(3);
       term.write('\r\nnext');
-      expect(manager.getSelectionCoords()).toEqual({
-        startCol: 0,
-        startRow: 2,
-        endCol: 0,
-        endRow: 2,
-      });
-      expect([...manager.getDirtySelectionRows()]).toEqual([3]);
+      expect(term.getSelectionPosition()?.start.y).toBe(3);
+      expect(term.getSelection()).toBe('d');
     }));
 
   test('bell and title listeners see the selection as of the end of the write', () =>
@@ -759,7 +656,7 @@ describe('Selection anchored to content', () => {
       // ...and here the alternate screen has dropped the selection.
       term.write('\x1b[?1049h\x1b]2;t\x07');
       expect(seen).toEqual([
-        ['bell', { start: { x: 0, y: 0 }, end: { x: 19, y: 0 } }, 'bravo'],
+        ['bell', { start: { x: 0, y: 1 }, end: { x: 20, y: 1 } }, 'bravo'],
         ['title', false],
       ]);
     }));
@@ -781,8 +678,8 @@ describe('Selection anchored to content', () => {
       term.clearSelection();
       expect(wasm.getSelectionRange()).toBeNull();
       term.select(0, 0, 5);
-      (term as unknown as { selectionManager: { dispose(): void } }).selectionManager.dispose();
-      expect(wasm.getSelectionRange()).toBeNull();
+      term.dispose();
+      expect(term.hasSelection()).toBe(false);
     }));
 });
 
@@ -829,6 +726,36 @@ describe('Native selection gestures', () => {
       expect(selections).toEqual(['/src/long/path', 'cat /src/long/path']);
     }));
 
+  test('pointer cancellation publishes the changed selection without committing a copy', () =>
+    withTerminal({ cols: 16, rows: 4 }, (term, canvas) => {
+      const clipboard = controlClipboard();
+      try {
+        const changes: string[] = [];
+        term.onSelectionChange(() => changes.push(term.getSelection()));
+        term.write('primary');
+        mouseAtCell(term, 'mousedown', canvas, 0, 0);
+        mouseAtCell(term, 'mousemove', canvas, 4, 0);
+        const selected = term.getSelection();
+        expect(selected.length).toBeGreaterThan(0);
+        const commits: string[] = [];
+        term.onSelectionCommit(() => commits.push(term.getSelection()));
+        canvas.dispatchEvent(new Event('pointercancel'));
+        mouseAtCell(term, 'mouseup', document, 6, 0);
+        expect(changes).toEqual([selected]);
+        expect(clipboard.writes).toHaveLength(0);
+        term.options.copyOnSelect = false;
+        term.select(0, 0, 1);
+        expect(commits).toEqual([]);
+        mouseAtCell(term, 'mousedown', canvas, 1, 0);
+        mouseAtCell(term, 'mousemove', canvas, 4, 0);
+        mouseAtCell(term, 'mouseup', document, 4, 0);
+        expect(commits).toEqual(['rima']);
+        expect(clipboard.writes).toHaveLength(0);
+      } finally {
+        clipboard.restore();
+      }
+    }));
+
   test('a cancelled drag cannot extend or copy the next selection', () =>
     withTerminal({ cols: 16, rows: 4 }, (term, canvas) => {
       term.write('primary');
@@ -841,4 +768,175 @@ describe('Native selection gestures', () => {
       mouseAtCell(term, 'mouseup', document, 6, 0);
       expect([term.getSelection(), changes]).toEqual(['alt', 0]);
     }));
+});
+
+// ---------------------------------------------------------------------------
+// Selection copy: copySelection() answers synchronously whether there was text;
+// onCopy reports only a write the browser accepted.
+// ---------------------------------------------------------------------------
+
+/** Pending Clipboard API writes the test settles by hand. */
+function controlClipboard() {
+  const writes: { text: Promise<string>; resolve(): void; reject(): void }[] = [];
+  const write = spyOn(navigator.clipboard, 'write').mockImplementation(
+    (items) =>
+      new Promise<void>((resolve, reject) => {
+        const text = items[0].getType('text/plain').then((blob) => blob.text());
+        writes.push({
+          text,
+          resolve,
+          reject: () => reject(new DOMException('', 'NotAllowedError')),
+        });
+      })
+  );
+  const writeText = spyOn(navigator.clipboard, 'writeText').mockImplementation(() =>
+    Promise.reject(new DOMException('', 'NotAllowedError'))
+  );
+  return {
+    writes,
+    restore() {
+      write.mockRestore();
+      writeText.mockRestore();
+    },
+  };
+}
+
+/**
+ * A browser-like execCommand: 'copy' dispatches a copy event at the focused
+ * element and returns `enabled`. Records each call's clipboard text.
+ */
+function installCopyCommand(enabled = true) {
+  const doc = document as unknown as { execCommand?: (command: string) => boolean };
+  const copies: string[] = [];
+  doc.execCommand = (command) => {
+    if (command !== 'copy' || !enabled) return false;
+    const clipboardData = new DataTransfer();
+    (document.activeElement ?? document.body).dispatchEvent(
+      new ClipboardEvent('copy', { bubbles: true, cancelable: true, clipboardData })
+    );
+    copies.push(clipboardData.getData('text/plain'));
+    return true;
+  };
+  return {
+    copies,
+    restore: () => {
+      doc.execCommand = undefined;
+    },
+  };
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe('Selection copy', () => {
+  test('onCopy waits for an accepted Clipboard API write and ignores OSC 52', () =>
+    withTerminal({ cols: 20, rows: 3 }, async (term) => {
+      const clipboard = controlClipboard();
+      try {
+        let copies = 0;
+        const osc52: string[] = [];
+        term.onCopy(() => copies++);
+        term.onClipboardWrite((text) => osc52.push(text));
+        term.write('alpha bravo');
+        expect(term.copySelection()).toBe(false);
+
+        term.select(0, 0, 5);
+        expect(term.copySelection()).toBe(true);
+        await settle();
+        expect(copies).toBe(0);
+        clipboard.writes[0].resolve();
+        await settle();
+        expect([copies, await clipboard.writes[0].text]).toEqual([1, 'alpha']);
+
+        term.write(`\x1b]52;c;${btoa('osc')}\x07`);
+        await settle();
+        expect([copies, osc52, clipboard.writes.length]).toEqual([1, ['osc'], 1]);
+      } finally {
+        clipboard.restore();
+      }
+    }));
+
+  test('a denied write falls back to the copy event without touching focus or the input', () =>
+    withTerminal({ cols: 20, rows: 3 }, async (term) => {
+      const clipboard = controlClipboard();
+      const command = installCopyCommand();
+      let cleanup = () => {};
+      try {
+        let copies = 0;
+        term.onCopy(() => copies++);
+        const hostCopies: Event[] = [];
+        const hostCopy = (event: Event) => hostCopies.push(event);
+        document.addEventListener('copy', hostCopy);
+        cleanup = () => document.removeEventListener('copy', hostCopy);
+        term.write('alpha bravo');
+        term.focus();
+        const textarea = term.textarea!;
+        const focused = document.activeElement;
+        // Text an input method is still composing.
+        textarea.value = '\u314e';
+        const value = textarea.value;
+        term.select(6, 0, 5);
+
+        expect(term.copySelection()).toBe(true);
+        clipboard.writes[0].reject();
+        await settle();
+        expect(command.copies).toEqual(['bravo']);
+        expect(copies).toBe(1);
+        expect(document.activeElement).toBe(focused);
+        // The input keeps its text (an IME composition) and cursor anchoring.
+        expect([textarea.value, textarea.style.position]).toEqual([value, 'absolute']);
+        // The synthetic copy event is private to the fallback.
+        expect(hostCopies).toEqual([]);
+
+        // A refused command is not a copy.
+        command.restore();
+        const refused = installCopyCommand(false);
+        expect(term.copySelection()).toBe(true);
+        clipboard.writes[1].reject();
+        await settle();
+        expect([copies, refused.copies]).toEqual([1, []]);
+        refused.restore();
+      } finally {
+        cleanup();
+        command.restore();
+        clipboard.restore();
+      }
+    }));
+
+  test('a superseded or disposed copy neither reports nor falls back', async () => {
+    const clipboard = controlClipboard();
+    const command = installCopyCommand();
+    try {
+      await withTerminal({ cols: 20, rows: 3 }, async (term) => {
+        let copies = 0;
+        term.onCopy(() => copies++);
+        term.write('alpha bravo');
+        term.select(0, 0, 5);
+        term.copySelection();
+        term.select(6, 0, 5);
+        term.copySelection();
+        clipboard.writes[0].reject();
+        clipboard.writes[1].resolve();
+        await settle();
+        expect([copies, command.copies]).toEqual([1, []]);
+      });
+      // Disposing drops both outcomes of a pending write.
+      for (const outcome of ['resolve', 'reject'] as const) {
+        await withTerminal({ cols: 20, rows: 3 }, async (term) => {
+          let copies = 0;
+          term.onCopy(() => copies++);
+          term.write('alpha');
+          term.select(0, 0, 5);
+          const pending = clipboard.writes.length;
+          expect(term.copySelection()).toBe(true);
+          term.dispose();
+          clipboard.writes[pending][outcome]();
+          await settle();
+          expect([outcome, copies, command.copies]).toEqual([outcome, 0, []]);
+        });
+      }
+    } finally {
+      command.restore();
+      clipboard.restore();
+    }
+  });
 });

@@ -85,8 +85,8 @@ export interface NativeSearch {
     needle: string,
     direction: 'next' | 'previous'
   ): { resultIndex: number; resultCount: number } | null;
-  /** Free the session and remove highlights. Returns true if it also cleared an owned selection. */
-  dispose(): boolean | undefined;
+  /** Free the session and remove its highlights. Idempotent, also after the terminal is freed. */
+  dispose(): void;
 }
 
 /** Shared empty highlight row. */
@@ -1792,33 +1792,18 @@ export class NativeTerminal {
     return L.gestureScroll.get(abi.view().getInt32(s.out, true)) ?? 'none';
   }
 
-  private selectionOwner?: NativeSearch;
-
-  createSearch(select = false): NativeSearch {
+  createSearch(): NativeSearch {
     const ex = this.abi.exports;
     const handle = this.abi.newHandle(ex.ghostty_search_new, 'ghostty_search_new', this.handle);
     const search: NativeSearch = {
       find: (needle, direction) => {
         if (!this.searches.has(search)) throw new Error('libghostty-vt: search disposed');
-        const result = this.findMatch(search, handle, needle, direction);
-        if (result && select) {
-          const ptr = this.scratch!.selection;
-          this.abi.check(
-            ex.ghostty_search_get(handle, this.L.searchData.SELECTED_MATCH, ptr),
-            'search_get SELECTED_MATCH'
-          );
-          this.installSelection(ptr);
-          this.selectionOwner = search;
-        }
-        return result;
+        return this.findMatch(search, handle, needle, direction);
       },
       dispose: () => {
         if (!this.searches.delete(search)) return;
         ex.ghostty_search_free(handle);
         this.hideSearch(search);
-        if (this.selectionOwner !== search) return;
-        this.clearSelection();
-        return true;
       },
     };
     this.searches.set(search, handle);
@@ -2001,7 +1986,6 @@ export class NativeTerminal {
    * Returns whether the selection changed.
    */
   private installSelection(candidate: number): boolean {
-    this.selectionOwner = undefined;
     const { abi, L } = this;
     const s = this.scratch!;
     const installed = this.readSelection(s.currentSelection);

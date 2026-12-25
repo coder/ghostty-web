@@ -1,7 +1,60 @@
 /** Snapshots round-trip through the real libghostty-vt codec, never VT replay. */
 import { describe, expect, test } from 'bun:test';
-import { Ghostty, Terminal } from '../../lib/index';
-import { bufferLines, freshGhostty, guarded, wasmTerm, withTerminal } from './support/terminal';
+import { Ghostty, type GhosttyTerminal, Terminal, type VTBoundary } from '../../lib/index';
+import {
+  bufferLines,
+  utf8 as encode,
+  freshGhostty,
+  guarded,
+  wasmTerm,
+  withTerminal,
+} from './support/terminal';
+
+const STRING_STOPS: VTBoundary[] = [
+  'apc-start',
+  'apc-end',
+  'dcs-start',
+  'dcs-end',
+  'osc-start',
+  'osc-end',
+];
+
+/** Feed `bytes`, recording every control-string stop at its absolute input offset. */
+function feed(term: GhosttyTerminal, bytes: Uint8Array, offset: number, log: string[]): void {
+  for (let rest = bytes; rest.length; ) {
+    const stop = term.writeUntil(rest, STRING_STOPS);
+    if (!stop.reached.length) {
+      expect(stop.consumed).toBe(rest.length);
+      return;
+    }
+    // Only ground (not requested here) may stop without making progress.
+    expect(stop.consumed).toBeGreaterThan(0);
+    offset += stop.consumed;
+    log.push(`${offset}:${stop.reached.join('+')}:${stop.kind}:${stop.end ?? stop.introducer}`);
+    rest = rest.subarray(stop.consumed);
+  }
+}
+
+function replies(term: GhosttyTerminal, log: string[]): void {
+  for (let reply = term.readResponse(); reply !== null; reply = term.readResponse()) {
+    log.push(`reply:${JSON.stringify(reply)}`);
+  }
+}
+
+function observe(term: GhosttyTerminal, log: string[]) {
+  replies(term, log);
+  const lines = Array.from({ length: term.rows }, (_, y) =>
+    (term.getLine(y) ?? []).map((cell) => String.fromCodePoint(cell.codepoint || 32)).join('')
+  );
+  const { x, y } = term.getCursor();
+  return {
+    log,
+    lines,
+    cursor: [x, y],
+    title: term.getSnapshotMetadata().title,
+    ground: term.writeUntil(new Uint8Array(), ['ground']).reached.includes('ground'),
+  };
+}
 
 describe('native terminal snapshots', () => {
   test('restores both screens, history, cursor, modes and subsequent parser events', async () => {
@@ -109,6 +162,88 @@ describe('native terminal snapshots', () => {
       expect(utf8.getCursor().x).toBe(2);
     } finally {
       utf8.free();
+    }
+  });
+
+  // Restoring must be invisible to the stream: whatever the parser does with
+  // these bytes, a snapshot at any offset may not change it. This does not
+  // assert what Screen titles do, only that the native codec is transparent.
+  test.each([
+    ['APC', 'A\x1b_Gi=1;AAAA\x1b\\B'],
+    ['DCS', 'A\x1bP$qm\x1b\\B'],
+    ['UTF-8 OSC', 'A\x1b]2;中文 🐈\x07B'],
+    ['ordinary OSC with a title marker', 'A\x1b]k;ghostty-web;x\x1b\\B'],
+    ['UTF-8 text', 'A中🐈\x1b[1mB'],
+    ['GNU Screen title', 'A\x1bk中文 🐈\x1b\\B\x1b]2;after\x07C'],
+    ['GNU Screen title with BEL', 'A\x1bk52;c;YQ==\x07x\x1b\\B'],
+    ['CSI k and ESC ( k', 'A\r\n\x1b[k\x1b(kB'],
+  ])('a snapshot at every offset of %s matches an uninterrupted stream', (_, text) => {
+    const ghostty = freshGhostty();
+    const input = encode(text);
+    const direct = ghostty.createTerminal(12, 3);
+    const expected = guarded(
+      () => {
+        const log: string[] = [];
+        feed(direct, input, 0, log);
+        return observe(direct, log);
+      },
+      () => direct.free()
+    );
+    expect(expected.ground).toBe(true);
+    for (let cut = 0; cut <= input.length; cut++) {
+      const log: string[] = [];
+      const source = ghostty.createTerminal(12, 3);
+      const snapshot = guarded(
+        () => {
+          feed(source, input.subarray(0, cut), 0, log);
+          replies(source, log);
+          return source.snapshot();
+        },
+        () => source.free()
+      );
+      const restored = ghostty.restoreTerminal(snapshot);
+      const actual = guarded(
+        () => {
+          feed(restored, input.subarray(cut), cut, log);
+          return observe(restored, log);
+        },
+        () => restored.free()
+      );
+      expect({ cut, ...actual }).toEqual({ cut, ...expected });
+    }
+  });
+
+  // #153: GNU Screen consumes ESC k <title> ST without painting it (measured
+  // against screen 4.09). Run with `bun test --todo` once the parser supports it.
+  test.todo('a GNU Screen title split by a snapshot stays off the grid after restore', () => {
+    const ghostty = freshGhostty();
+    const title = encode('\x1bk中文 🐈\x1b\\');
+    // After ESC, after k, inside a UTF-8 character, and inside ST.
+    for (const cut of [1, 2, 3, title.length - 1]) {
+      const source = ghostty.createTerminal(12, 3);
+      const snapshot = guarded(
+        () => {
+          source.write(title.subarray(0, cut));
+          return source.snapshot();
+        },
+        () => source.free()
+      );
+      const term = ghostty.restoreTerminal(snapshot);
+      const log: string[] = [];
+      const { lines, title: windowTitle } = guarded(
+        () => {
+          feed(term, title.subarray(cut), 0, log);
+          feed(term, encode('A\x1b]2;real\x07B'), 0, log);
+          return observe(term, log);
+        },
+        () => term.free()
+      );
+      expect({ cut, log, line: lines[0].trimEnd(), windowTitle }).toEqual({
+        cut,
+        log: ['3:osc-start:osc:esc', '10:osc-end:osc:bel'],
+        line: 'AB',
+        windowTitle: 'real',
+      });
     }
   });
 

@@ -329,22 +329,25 @@ describe('Terminal', () => {
       term.dispose();
     });
 
-    test('dispose() calls addon dispose', async () => {
-      const term = await createIsolatedTerminal();
-      term.open(container!);
-
-      let disposeCalled = false;
-      const mockAddon = {
-        activate: (terminal: any) => {},
-        dispose: () => {
-          disposeCalled = true;
+    test('a reused addon is disposed once per activation', async () => {
+      let disposals = 0;
+      const addon = {
+        activate() {},
+        dispose() {
+          disposals++;
         },
       };
-
-      term.loadAddon(mockAddon);
-      term.dispose();
-
-      expect(disposeCalled).toBe(true);
+      for (let i = 1; i <= 2; i++) {
+        const term = await createIsolatedTerminal();
+        term.open(container!);
+        term.loadAddon(addon);
+        if (i === 1) {
+          addon.dispose();
+          addon.dispose();
+        }
+        term.dispose();
+        expect(disposals).toBe(i);
+      }
     });
   });
 
@@ -544,17 +547,17 @@ describe('input()', () => {
   });
 
   describe('Basic functionality', () => {
-    test('should write data to terminal', async () => {
+    test('input sends data to the PTY without writing to the screen', async () => {
       const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
       // Using shared container from beforeEach
       if (!container) return;
       term.open(container!);
 
+      const input: string[] = [];
+      term.onData((data) => input.push(data));
       term.input('test data');
-
-      // Verify cursor moved (data was written)
-      const cursor = term.wasmTerm!.getCursor();
-      expect(cursor.x).toBeGreaterThan(0);
+      expect(input).toEqual(['test data']);
+      expect(term.buffer.active.cursorX).toBe(0);
       term.dispose();
     });
 
@@ -575,7 +578,7 @@ describe('input()', () => {
       term.dispose();
     });
 
-    test('should not fire onData when wasUserInput is false', async () => {
+    test('should fire onData when wasUserInput is false', async () => {
       const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
       // Using shared container from beforeEach
       if (!container) return;
@@ -588,7 +591,7 @@ describe('input()', () => {
 
       term.input('programmatic input', false);
 
-      expect(receivedData).toBe('');
+      expect(receivedData).toBe('programmatic input');
       term.dispose();
     });
 
@@ -729,7 +732,7 @@ describe('selectLines()', () => {
       expect(pos).toBeTruthy();
       expect(pos!.start.x).toBe(0);
       expect(pos!.start.y).toBe(0);
-      expect(pos!.end.x).toBe(79); // Last column
+      expect(pos!.end.x).toBe(80); // Exclusive end column
       expect(pos!.end.y).toBe(2);
       term.dispose();
     });
@@ -2038,20 +2041,17 @@ describe('Selection with Scrollback', () => {
     // Using helper to convert viewport rows to absolute coordinates
     setSelectionViewportRelative(term, 0, 5, 20, 7);
 
-    const selMgr = (term as any).selectionManager;
-    if (selMgr) {
-      const selectedText = selMgr.getSelection();
+    const selectedText = term.getSelection();
 
-      // Should contain "Line 032", "Line 033", and start of "Line 034"
-      expect(selectedText).toContain('Line 032');
-      expect(selectedText).toContain('Line 033');
-      expect(selectedText).toContain('Line 034');
+    // Should contain "Line 032", "Line 033", and start of "Line 034"
+    expect(selectedText).toContain('Line 032');
+    expect(selectedText).toContain('Line 033');
+    expect(selectedText).toContain('Line 034');
 
-      // Should NOT contain current screen buffer content (lines 76-99)
-      expect(selectedText).not.toContain('Line 076');
-      expect(selectedText).not.toContain('Line 077');
-      expect(selectedText).not.toContain('Line 078');
-    }
+    // Should NOT contain current screen buffer content (lines 76-99)
+    expect(selectedText).not.toContain('Line 076');
+    expect(selectedText).not.toContain('Line 077');
+    expect(selectedText).not.toContain('Line 078');
 
     term.dispose();
   });
@@ -2079,19 +2079,16 @@ describe('Selection with Scrollback', () => {
     // Using helper to convert viewport rows to absolute coordinates
     setSelectionViewportRelative(term, 0, 8, 10, 12);
 
-    const selMgr = (term as any).selectionManager;
-    if (selMgr) {
-      const selectedText = selMgr.getSelection();
+    const selectedText = term.getSelection();
 
-      // Row 8 is in scrollback (scrollback offset: 77-10+8 = 75)
-      // Row 9 is in scrollback (offset 76)
-      // Rows 10-12 are in screen (screen rows 0-2, which are lines 77-79)
-      expect(selectedText).toContain('Line 075');
-      expect(selectedText).toContain('Line 076');
-      expect(selectedText).toContain('Line 077');
-      expect(selectedText).toContain('Line 078');
-      expect(selectedText).toContain('Line 079');
-    }
+    // Row 8 is in scrollback (scrollback offset: 77-10+8 = 75)
+    // Row 9 is in scrollback (offset 76)
+    // Rows 10-12 are in screen (screen rows 0-2, which are lines 77-79)
+    expect(selectedText).toContain('Line 075');
+    expect(selectedText).toContain('Line 076');
+    expect(selectedText).toContain('Line 077');
+    expect(selectedText).toContain('Line 078');
+    expect(selectedText).toContain('Line 079');
 
     term.dispose();
   });
@@ -2114,15 +2111,12 @@ describe('Selection with Scrollback', () => {
     // Using helper to convert viewport rows to absolute coordinates
     setSelectionViewportRelative(term, 0, 0, 10, 2);
 
-    const selMgr = (term as any).selectionManager;
-    if (selMgr) {
-      const selectedText = selMgr.getSelection();
+    const selectedText = term.getSelection();
 
-      // Should get lines from screen buffer (lines 77-99 visible, we select first 3)
-      expect(selectedText).toContain('Line 077');
-      expect(selectedText).toContain('Line 078');
-      expect(selectedText).toContain('Line 079');
-    }
+    // Should get lines from screen buffer (lines 77-99 visible, we select first 3)
+    expect(selectedText).toContain('Line 077');
+    expect(selectedText).toContain('Line 078');
+    expect(selectedText).toContain('Line 079');
 
     term.dispose();
   });
@@ -2143,7 +2137,7 @@ describe('Selection with Scrollback', () => {
     term.viewportY = 10.7;
     expect(term.getViewportY()).toBe(10);
 
-    // SelectionManager interprets viewport rows using Math.floor(viewportY),
+    // The facade converts viewportY to a whole-row offset,
     // matching CanvasRenderer. With viewportY=10.7, floor(viewportY)=10.
     // At this point scrollbackLength is 77 (lines 0-76) and the screen shows 77-99.
     // For viewport row 0:
@@ -2154,16 +2148,13 @@ describe('Selection with Scrollback', () => {
     // Using helper to convert viewport rows to absolute coordinates
     setSelectionViewportRelative(term, 0, 0, 10, 1);
 
-    const selMgr = (term as any).selectionManager;
-    if (selMgr) {
-      const selectedText = selMgr.getSelection();
+    const selectedText = term.getSelection();
 
-      expect(selectedText).toContain('Line 067');
-      expect(selectedText).toContain('Line 068');
-      // Ensure we didn't accidentally select from the wrong region (e.g. current screen)
-      expect(selectedText).not.toContain('Line 077');
-      expect(selectedText).not.toContain('Line 078');
-    }
+    expect(selectedText).toContain('Line 067');
+    expect(selectedText).toContain('Line 068');
+    // Ensure we didn't accidentally select from the wrong region (e.g. current screen)
+    expect(selectedText).not.toContain('Line 077');
+    expect(selectedText).not.toContain('Line 078');
 
     term.dispose();
   });
@@ -2189,19 +2180,16 @@ describe('Selection with Scrollback', () => {
     // Using helper to convert viewport rows to absolute coordinates
     setSelectionViewportRelative(term, 0, 0, 20, 2);
 
-    const selMgr = (term as any).selectionManager;
-    if (selMgr) {
-      const selectedText = selMgr.getSelection();
+    const selectedText = term.getSelection();
 
-      // Should get the oldest scrollback lines
-      expect(selectedText).toContain('Scrollback line 000');
-      expect(selectedText).toContain('Scrollback line 001');
-      expect(selectedText).toContain('Scrollback line 002');
+    // Should get the oldest scrollback lines
+    expect(selectedText).toContain('Scrollback line 000');
+    expect(selectedText).toContain('Scrollback line 001');
+    expect(selectedText).toContain('Scrollback line 002');
 
-      // Should NOT get recent lines
-      expect(selectedText).not.toContain('line 099');
-      expect(selectedText).not.toContain('line 098');
-    }
+    // Should NOT get recent lines
+    expect(selectedText).not.toContain('line 099');
+    expect(selectedText).not.toContain('line 098');
 
     term.dispose();
   });

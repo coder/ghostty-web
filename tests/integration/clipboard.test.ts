@@ -30,6 +30,20 @@ describe('clipboard writes', () => {
       expect(second).toEqual(['both', 'one']);
     }));
 
+  test('disposing the same subscription twice cannot revoke a second grant', () =>
+    withTerminal({}, ({ term }) => {
+      const writes: string[] = [];
+      const listener = (text: string) => writes.push(text);
+      const first = term.onClipboardWrite(listener);
+      const second = term.onClipboardWrite(listener);
+      first.dispose();
+      first.dispose();
+      term.write(osc52('c', b64('authorized')));
+      second.dispose();
+      term.write(osc52('c', b64('denied')));
+      expect(writes).toEqual(['authorized']);
+    }));
+
   // Upstream acknowledges Kitty clipboard writes, so the reply shows whether
   // the native callback is installed.
   test('the native callback is installed only while subscribed', () =>

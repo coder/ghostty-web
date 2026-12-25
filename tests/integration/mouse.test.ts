@@ -205,7 +205,7 @@ describe('mouse: wheel', () => {
       let calls = 0;
       term.attachCustomWheelEventHandler(() => {
         calls++;
-        return true;
+        return false;
       });
       wheel(0, -100);
       expect(calls).toBe(1);
@@ -222,6 +222,23 @@ describe('mouse: wheel', () => {
       { disableStdin: true }
     );
   });
+
+  // Surface.zig:scrollCallback (vt-1.1.0) checks 1007 and DECCKM. Keep the
+  // published browser fallback distinct from mode-aware physical cursor keys.
+  test('alternate wheel compatibility is CSI even when physical arrows are SS3', () =>
+    session(({ term, data, wheel }) => {
+      const container = term.element!;
+      term.write('\x1b[?1049h');
+      for (const alt of ['h', 'l'])
+        for (const cursor of ['h', 'l']) {
+          term.write(`\x1b[?1007${alt}\x1b[?1${cursor}`);
+          wheel(0, -33);
+          container.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'ArrowUp', code: 'ArrowUp', bubbles: true })
+          );
+          expect(data.splice(0)).toEqual(['\x1b[A', cursor === 'h' ? '\x1bOA' : '\x1b[A']);
+        }
+    }));
 
   test('without tracking, the wheel scrolls normal-screen history and sends alternate-screen arrows unless stdin is disabled', () =>
     session(({ term, data, wheel }) => {
@@ -321,7 +338,7 @@ describe('mouse: drag ownership', () => {
         const top = new Promise<void>((resolve) => {
           term.onScroll((offset) => {
             scrolls.push([offset, term.getSelection().split('\n')[0]]);
-            if (offset === 2) resolve();
+            if (offset === 0) resolve();
           });
         });
         mouse('mousedown', 4, 4, { buttons: 1 });
@@ -331,7 +348,7 @@ describe('mouse: drag ownership', () => {
         await top;
         expect(scrolls).toEqual([
           [1, 'ine1'],
-          [2, 'ine0'],
+          [0, 'ine0'],
         ]);
         expect(timers.pending()).not.toContain('interval');
         mouse('mousemove', 2, 11, { buttons: 1 }, true);
@@ -343,7 +360,7 @@ describe('mouse: drag ownership', () => {
       }
     }));
 
-  test('a search cancels a pending drag and clearing it leaves a later drag intact', () =>
+  test('a search neither cancels a pending drag nor changes the selection, even when cleared', () =>
     session(({ term, mouse }) => {
       const search = new SearchAddon();
       term.loadAddon(search);
@@ -354,14 +371,58 @@ describe('mouse: drag ownership', () => {
       mouse('mousemove', 4, 1, { buttons: 1 });
       search.findNext('text');
       mouse('mouseup', 4, 1);
-      expect(selections).toEqual(['text']);
+      expect([selections, term.getSelection()]).toEqual([['sam'], 'sam']);
 
-      mouse('mousedown', 1, 1, { buttons: 1 });
-      mouse('mousemove', 4, 1, { buttons: 1 });
-      mouse('mouseup', 4, 1);
+      search.findNext('text');
       search.clear();
-      expect(term.getSelection()).toBe('sam');
-      expect(selections).toEqual(['text', 'sam']);
+      expect([selections, term.getSelection()]).toEqual([['sam'], 'sam']);
+    }));
+
+  test('every pointer consumer of a press sees one owner even if a listener changes modes', async () => {
+    const outcomes: Record<string, [string[], string]> = {};
+    for (const [name, before, during] of [
+      ['tracking enabled mid-press', '', SGR],
+      ['tracking disabled mid-press', SGR, '\x1b[?1000l'],
+    ]) {
+      await session(({ term, data, mouse }) => {
+        term.write(`sample text${before}`);
+        // After the selection listener, before the input listener on the host.
+        const canvas = term.element!.querySelector('canvas')!;
+        const change = () => {
+          canvas.removeEventListener('mousedown', change);
+          term.write(during);
+        };
+        canvas.addEventListener('mousedown', change);
+        mouse('mousedown', 1, 1, { button: 0, buttons: 1 });
+        mouse('mousemove', 4, 1, { buttons: 1 });
+        mouse('mouseup', 4, 1, { button: 0 });
+        outcomes[name] = [[...data], term.getSelection()];
+      });
+    }
+    expect(outcomes).toEqual({
+      // A local press stays local: no orphan application press or release.
+      'tracking enabled mid-press': [[], 'sam'],
+      // An application press the encoder then drops owns nothing.
+      'tracking disabled mid-press': [[], ''],
+    });
+  });
+
+  test('motion reports keep the selection; accepted button and wheel reports clear it', () =>
+    session(({ term, data, mouse, wheel }) => {
+      term.write('hello\x1b[?1003h\x1b[?1006h');
+      const outcomes: Record<string, string> = {};
+      for (const [name, act] of [
+        ['hover', () => mouse('mousemove', 5, 2)],
+        ['wheel', () => wheel(0, -100)],
+        ['press', () => mouse('mousedown', 4, 2, { button: 0, buttons: 1 })],
+        ['drag', () => mouse('mousemove', 6, 2, { buttons: 1 })],
+      ] as const) {
+        term.select(0, 0, 5);
+        act();
+        outcomes[name] = term.getSelection();
+      }
+      expect(outcomes).toEqual({ hover: 'hello', wheel: '', press: '', drag: 'hello' });
+      expect(data).toEqual(['\x1b[<35;5;2M', '\x1b[<64;4;2M', '\x1b[<0;4;2M', '\x1b[<32;6;2M']);
     }));
 
   test('a tracking drag never starts a local selection and keeps its release outside the canvas', () =>
@@ -730,6 +791,21 @@ describe('mouse: link activation', () => {
       expect(activated).toEqual([]);
     }));
 
+  test('a TUI press cannot activate a link or menu when its report disables tracking', () =>
+    withLinks(async ({ term, activated, click, mouse, data }) => {
+      term.options.linkActivation = 'click';
+      term.onData(() => term.write('\x1b[?1000l'));
+      term.write(SGR);
+      await click(10, 1);
+      expect(data).toEqual(['\x1b[<0;10;1M']);
+      expect(activated).toEqual([]);
+      term.write(SGR);
+      mouse('mousedown', 10, 1, { button: 2, buttons: 2 });
+      const menu = new MouseEvent('contextmenu', { button: 2, cancelable: true });
+      term.renderer!.getCanvas().dispatchEvent(menu);
+      expect(menu.defaultPrevented).toBe(true);
+    }));
+
   test("linkActivation 'click' leaves custom provider activation unchanged", () =>
     withLinks(async ({ term, activated, mouse }) => {
       term.options.linkActivation = 'click';
@@ -737,11 +813,11 @@ describe('mouse: link activation', () => {
       term.registerLinkProvider({
         provideLinks: (y, done) =>
           done(
-            y === 3
+            y === 4
               ? [
                   {
                     text: 'custom',
-                    range: { start: { x: 10, y }, end: { x: 19, y } },
+                    range: { start: { x: 11, y }, end: { x: 20, y } },
                     activate: (event) => custom.push(event),
                   },
                 ]

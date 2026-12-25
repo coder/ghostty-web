@@ -68,12 +68,14 @@ export interface CreateOptions {
   fontFamily?: string;
   /** Defaults to the primary font lock size. */
   fontSize?: number;
+  screenReaderMode?: boolean;
   /** Open the terminal inside an open shadow root. */
   shadowRoot?: boolean;
 }
 
 /** Options changed at runtime through the public `terminal.options` proxy. */
 export interface RuntimeOptions {
+  screenReaderMode?: boolean;
   cursorStyle?: 'block' | 'bar' | 'underline';
   disableStdin?: boolean;
   fontFamily?: string;
@@ -201,6 +203,7 @@ export interface HarnessApi {
    * draws the focused cursor; the others draw a hollow block.
    */
   focus(id: number): void;
+  focusAccessibility(id: number): void;
   render(id: number, force: boolean, viewportY?: number): void;
   capture(id: number): Capture;
   events(id: number): TerminalEvents;

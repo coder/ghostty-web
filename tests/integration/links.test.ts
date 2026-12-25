@@ -6,7 +6,7 @@
  * xterm.js public providers are adapted to the zero-based LinkDetector.
  */
 import { describe, expect, test } from 'bun:test';
-import { type Terminal, UrlRegexProvider } from '../../lib/index';
+import { SearchAddon, type Terminal, UrlRegexProvider } from '../../lib/index';
 import { LinkDetector, adaptLinkProvider } from '../../lib/link-detector';
 import type { ILink, XtermLink } from '../../lib/types';
 import { withTerminal } from './support/terminal';
@@ -92,6 +92,41 @@ describe('links: plain-text URLs', () => {
       expect(await hover(1, 3)).toBe('text');
     }));
 
+  test('search, selection and OSC 8 agree across the history/active boundary and screen changes', () =>
+    withLinks({ cols: 24, rows: 3 }, async ({ term, activated, click }) => {
+      const search = new SearchAddon();
+      term.loadAddon(search);
+      const link = (name: string) => `\x1b]8;;https://${name}.test/\x07${name}\x1b]8;;\x07`;
+      term.write(`zero\r\none\r\n${link('past')}\r\n${link('live')}\r\nfour\r\nfive`);
+      term.scrollToLine(2);
+      const buffer = term.buffer.active;
+      expect([buffer.viewportY, buffer.baseY]).toEqual([2, 3]);
+      for (const [y, text] of ['past', 'live'].entries()) {
+        const row = buffer.viewportY + y;
+        expect(buffer.getLine(row)?.translateToString(true)).toBe(text);
+        term.select(0, row, 4);
+        expect(term.getSelection()).toBe(text);
+        expect(search.findNext(text)).toBe(true);
+        // Absolute buffer rows; the end is exclusive.
+        expect(term.getSelectionPosition()).toEqual({
+          start: { x: 0, y: row },
+          end: { x: 4, y: row },
+        });
+        await click(1, y);
+      }
+      term.write(`\x1b[?1049h\x1b[H${link('alt')}`);
+      await click(1, 0);
+      term.write('\x1b[?1049l');
+      expect(buffer.viewportY).toBe(2);
+      await click(1, 0);
+      expect(activated).toEqual([
+        'https://past.test/',
+        'https://live.test/',
+        'https://alt.test/',
+        'https://past.test/',
+      ]);
+    }));
+
   test('shell prompt and command links stay separate even on a shared wrapped row', () =>
     withLinks({ cols: 24, rows: 4 }, async ({ term, activated, click }) => {
       const prompt = 'https://prompt.test/';
@@ -157,8 +192,19 @@ describe('links: plain-text URLs', () => {
           kind === 'original'
             ? provider
             : {
+                // A public provider sees one-based lines and returns one-based ranges.
                 provideLinks: (y, done) =>
-                  provider.provideLinks(y, (links) => done(links?.map((link) => ({ ...link })))),
+                  provider.provideLinks(y - 1, (links) =>
+                    done(
+                      links?.map(({ range: { start, end }, ...link }) => ({
+                        ...link,
+                        range: {
+                          start: { x: start.x + 1, y: start.y + 1 },
+                          end: { x: end.x + 1, y: end.y + 1 },
+                        },
+                      }))
+                    )
+                  ),
               }
         );
         dispatch('click', 5, 1, { button: 0 });
@@ -492,6 +538,43 @@ describe('links: link disposal', () => {
     expect(log).toEqual(['1#1', '2#1', '3#1']);
   });
 
+  test('a failing link does not strand terminal references or hide addon errors', () =>
+    withLinks({ cols: 20, rows: 4 }, async ({ term, hover }) => {
+      const addon = new Error('addon failed');
+      const link = new Error('link failed');
+      term.loadAddon({
+        activate() {},
+        dispose() {
+          throw addon;
+        },
+      });
+      term.registerLinkProvider({
+        provideLinks(y, done) {
+          done([
+            {
+              text: 'link',
+              range: { start: { x: 1, y }, end: { x: 4, y } },
+              activate() {},
+              dispose() {
+                throw link;
+              },
+            },
+          ]);
+        },
+      });
+      term.write('link');
+      expect(await hover(1, 0)).toBe('pointer');
+      let failure: unknown;
+      try {
+        term.dispose();
+      } catch (error) {
+        failure = error;
+      }
+      expect(term.element).toBeUndefined();
+      expect(term.wasmTerm).toBeUndefined();
+      expect(failure).toMatchObject({ errors: [addon, link] });
+    }));
+
   test.each(['resize', 'reset'])('link eviction can reenter the terminal during %s', (operation) =>
     withLinks({ cols: 20, rows: 4 }, async ({ term, hover }) => {
       term.write('link');
@@ -501,7 +584,7 @@ describe('links: link disposal', () => {
           done([
             {
               text: 'link',
-              range: { start: { x: 0, y }, end: { x: 3, y } },
+              range: { start: { x: 1, y }, end: { x: 4, y } },
               activate() {},
               dispose() {
                 disposed++;

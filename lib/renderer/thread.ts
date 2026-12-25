@@ -113,7 +113,7 @@ export class RendererThread {
   }
 
   /** Replace the next visual deadline (performance.now() timebase; Infinity for idle). */
-  wakeupAt(deadline: number): void {
+  private wakeupAt(deadline: number): void {
     if (!this.running || this.armedToken !== null) return;
     this.clearTimer();
     if (!Number.isFinite(deadline)) return;

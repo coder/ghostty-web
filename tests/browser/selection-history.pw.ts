@@ -26,6 +26,7 @@ import {
   seedClipboard,
   wheelLines,
 } from './support/interaction';
+import { diffCells } from './support/pixels';
 
 test.use({ permissions: ['clipboard-read', 'clipboard-write'] });
 type Cell = { row: number; col: number };
@@ -185,4 +186,57 @@ test('dragging the second press extends by whole Unicode words and copies on rel
   await mouse.up();
   expect(await copiedText(harness, 'seed')).toBe('日本語 and café');
   expect(await term.selection()).toBe('日本語 and café');
+});
+
+/** Cells where the settled incremental frame differs from a full repaint of the same state. */
+async function staleCells(term: BrowserTerminal): Promise<string[]> {
+  await term.settle();
+  const incremental = await term.capture();
+  await term.render(true);
+  const full = await term.capture();
+  return diffCells(incremental.image, full.image, incremental.grid);
+}
+
+test('wide characters highlight from their spacer cells like Ghostty, and selection frames match a full repaint', async ({
+  harness,
+}) => {
+  // 宽 at (0, 1) with its spacer tail at (0, 2); another wraps from a spacer head at (1, 9).
+  const term = await textTerminal(harness, 10, 4, '\x1b[?25la宽b\r\nabcdefghi宽');
+  const none = expectedHighlight(4, 10, { row: 9, col: 0 }, { row: 9, col: 0 });
+  await term.select(2, 0, 2); // starts on the spacer tail
+  expect(await highlight(term), 'from-spacer-tail').toStrictEqual(['.SSS......', ...none.slice(1)]);
+  expect(await term.selection(), 'from-spacer-tail-text').toBe('宽b');
+  await term.select(7, 1, 3); // ends on the spacer head
+  expect(await highlight(term), 'to-spacer-head').toStrictEqual([
+    none[0],
+    '.......SSS',
+    'SS........',
+    none[3],
+  ]);
+  expect(await term.selection(), 'to-spacer-head-text').toBe('hi宽');
+  expect(await staleCells(term), 'replaced-incremental').toStrictEqual([]);
+
+  // A whole-screen highlight stays exact while output changes rows under it.
+  await term.write('\x1b[H');
+  await term.select(0, 0, 40);
+  expect(await highlight(term), 'all').toStrictEqual(
+    expectedHighlight(4, 10, { row: 0, col: 0 }, { row: 3, col: 9 })
+  );
+  await term.write('\x1b[2;1H\x1b[2Kz\x1b[4;1Hqq');
+  expect(await staleCells(term), 'output-under-selection').toStrictEqual([]);
+  await term.clearSelection();
+  expect(await highlight(term), 'cleared').toStrictEqual(none);
+  expect(await staleCells(term), 'cleared-incremental').toStrictEqual([]);
+
+  // A held synchronized-output frame never shows the highlight it replaced.
+  await term.write('\x1b[?2026h');
+  await term.select(0, 0, 3);
+  expect(await highlight(term), 'selection-during-hold').toStrictEqual([
+    'SSS.......',
+    ...none.slice(1),
+  ]);
+  await term.clearSelection();
+  expect(await highlight(term), 'held-frame-cleared').toStrictEqual(none);
+  await term.write('\x1b[?2026l');
+  expect(await staleCells(term), 'after-hold').toStrictEqual([]);
 });

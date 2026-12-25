@@ -230,7 +230,7 @@ describe('writeUntil', () => {
   test('a scroll observer failure reports the consumed prefix, not a nested write', () =>
     withTerminal({ rows: 2 }, ({ term }) => {
       term.write('line\r\n'.repeat(6));
-      term.scrollToTop();
+      // Following output moves the absolute viewport; a pinned top would not.
       const cause = new Error('scroll listener');
       const sub = term.onScroll(() => {
         sub.dispose();
@@ -249,6 +249,15 @@ describe('writeUntil', () => {
         cause,
         result: { consumed: input.length - 4 },
       });
+    }));
+
+  test('a synchronous boundary write cannot overtake a queued completion', () =>
+    withTerminal({}, async ({ term }) => {
+      const first = new Promise<void>((done) => term.write('a', done));
+      expect(() => term.writeUntil(utf8('b'), ['osc-end'])).toThrow('pending');
+      await first;
+      term.writeUntil(utf8('b'), ['osc-end']);
+      expect(bufferLines(term)[0]).toBe('ab');
     }));
 
   test('ground can consume zero bytes or finish a partial UTF-8 sequence', () =>

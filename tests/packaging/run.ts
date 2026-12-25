@@ -36,7 +36,6 @@ const expectedExports = [
   'FitAddon',
   'Ghostty',
   'GhosttyTerminal',
-  'InputHandler',
   'Key',
   'KeyAction',
   'KeyEncoder',
@@ -45,7 +44,6 @@ const expectedExports = [
   'Mods',
   'OSC8LinkProvider',
   'SearchAddon',
-  'SelectionManager',
   'Terminal',
   'UnderlineStyle',
   'UrlRegexProvider',
@@ -187,9 +185,27 @@ try {
     const result = await page.evaluate(
       async (wasmUrl) => {
         const api = (window as any).api;
-        await api.init(); // Exercises default WASM resolution from the packed JS, not a source-tree URL.
+        // A fresh module per page lets us exercise shared initialization and
+        // failure recovery without a production reset hook.
+        const load = api.Ghostty.load;
+        const rejected = new Error('initial load rejected');
+        let loads = 0;
+        api.Ghostty.load = async () => {
+          if (++loads === 1) throw rejected;
+          return load();
+        };
+        const concurrent = () => Array.from({ length: 4 }, () => api.init());
+        const failures = await Promise.allSettled(concurrent());
+        const sharedFailure = failures.every(
+          (r) => r.status === 'rejected' && r.reason === rejected
+        );
+        await Promise.all(concurrent());
+        await api.init();
+        api.Ghostty.load = load;
+        const shared = api.getGhostty();
         // An explicit base64 URL is decoded too, and a malformed one fails briefly.
-        const explicit = new api.Terminal({ ghostty: await api.Ghostty.load(wasmUrl), cols: 10 });
+        const independent = await api.Ghostty.load(wasmUrl);
+        const explicit = new api.Terminal({ ghostty: independent, cols: 10 });
         explicit.open(document.getElementById('terminal'));
         explicit.write('EXPLICIT');
         const explicitLine = explicit.buffer.active.getLine(0).translateToString(true);
@@ -207,25 +223,40 @@ try {
         restored.open(document.getElementById('terminal'));
         const search = new api.SearchAddon();
         restored.loadAddon(search);
-        search.findNext('pack');
+        restored.select(4, 0, 2);
+        const found = search.findNext('pack');
+        await new Promise(requestAnimationFrame);
         const selected = restored.getSelection();
         const line = restored.buffer.active.getLine(0).translateToString(true);
         const canvas = document.querySelector('canvas');
         const pixels = canvas?.getContext('2d')?.getImageData(0, 0, canvas.width, canvas.height);
+        const highlighted = pixels?.data.some(
+          (r, i, rgba) => i % 4 === 0 && r === 0xf2 && rgba[i + 1] === 0xa5 && rgba[i + 2] === 0x7e
+        );
         restored.dispose();
         return {
           line,
+          found,
+          highlighted,
           selected,
           canvas: !!canvas,
           pixelBytes: pixels?.data.length ?? 0,
+          loads,
+          sharedFailure,
+          independent: shared !== independent && api.getGhostty() === shared,
           explicitLine,
           malformed,
         };
       },
       `data:application/wasm;base64,${shippedWasm.toString('base64')}`
     );
+    assert.equal(result.sharedFailure, true, `${mode} all concurrent callers see the failure`);
+    assert.equal(result.loads, 2, `${mode} one failed load and one retry`);
+    assert.equal(result.independent, true, `${mode} explicit loading remains independent`);
     assert.equal(result.line, 'PACKED');
-    assert.equal(result.selected, 'PACK');
+    assert.equal(result.found, true);
+    assert.equal(result.highlighted, true, `${mode} current search match painted`);
+    assert.equal(result.selected, 'ED', `${mode} search preserved user selection`);
     assert.equal(result.canvas, true);
     assert.ok(result.pixelBytes > 0);
     assert.equal(result.explicitLine, 'EXPLICIT');

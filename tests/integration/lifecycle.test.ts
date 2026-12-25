@@ -123,8 +123,8 @@ describe('reset', () => {
     withTerminal({ cols: 10, rows: 4 }, (s) => {
       for (let i = 0; i < 20; i++) s.term.write(`L${i}\r\n`);
       s.term.scrollLines(-3);
-      s.term.select(0, 0, 2);
-      expect([s.term.getViewportY(), s.term.getSelection()]).toEqual([3, 'L3']);
+      s.term.select(0, s.term.buffer.active.viewportY, 3);
+      expect([s.term.getViewportY(), s.term.getSelection()]).toEqual([3, 'L14']);
       const observed: unknown[] = [];
       s.term.onScroll((viewportY) => {
         observed.push({
@@ -195,7 +195,7 @@ describe('dispose and remount', () => {
   function mount(container: HTMLElement, ghostty = freshGhostty()) {
     const term = new Terminal({ ghostty, cols: 10, rows: 2 });
     term.open(container);
-    (term as unknown as { cancelRenderLoop: () => void }).cancelRenderLoop();
+    (term as unknown as { mount: { cancelRenderLoop: () => void } }).mount.cancelRenderLoop();
     const data: string[] = [];
     term.onData((d) => data.push(d));
     return { term, data };
@@ -276,6 +276,24 @@ describe('dispose and remount', () => {
     );
   });
 
+  test('an addon that disposes its terminal during activation is released exactly once', () => {
+    const term = new Terminal({ ghostty: freshGhostty() });
+    const calls: string[] = [];
+    const addon = {
+      activate() {
+        calls.push('activate');
+        term.dispose();
+      },
+      dispose() {
+        calls.push('dispose');
+      },
+    };
+    term.loadAddon(addon);
+    term.dispose();
+    expect(() => term.loadAddon(addon)).toThrow('disposed');
+    expect(calls).toEqual(['activate', 'dispose']);
+  });
+
   test('dispose() rethrows an addon dispose error after releasing everything else', () => {
     const container = document.createElement('div');
     document.body.appendChild(container);
@@ -290,7 +308,7 @@ describe('dispose and remount', () => {
           },
         });
         term.open(container);
-        (term as unknown as { cancelRenderLoop: () => void }).cancelRenderLoop();
+        (term as unknown as { mount: { cancelRenderLoop: () => void } }).mount.cancelRenderLoop();
         expect(() => term.dispose()).toThrow('addon dispose failed');
         expect(tracker.live()).toEqual([]);
       },
@@ -299,38 +317,6 @@ describe('dispose and remount', () => {
         container.remove();
       }
     );
-  });
-
-  test('a failing link provider does not strand terminal references or hide addon errors', () => {
-    const session = openTerminal({ cols: 10, rows: 2 });
-    const { term } = session;
-    const addon = new Error('addon failed');
-    const provider = new Error('provider failed');
-    term.loadAddon({
-      activate() {},
-      dispose() {
-        throw addon;
-      },
-    });
-    term.registerLinkProvider({
-      provideLinks(_y, done) {
-        done(undefined);
-      },
-      dispose() {
-        throw provider;
-      },
-    });
-    let failure: unknown;
-    try {
-      term.dispose();
-    } catch (error) {
-      failure = error;
-    } finally {
-      session.dispose();
-    }
-    expect(term.element).toBeUndefined();
-    expect(term.wasmTerm).toBeUndefined();
-    expect(failure).toMatchObject({ errors: [addon, provider] });
   });
 
   test('after dispose() queries are inert and mutations throw', () => {

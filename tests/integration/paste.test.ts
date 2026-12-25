@@ -33,6 +33,31 @@ function paste(s: WebSession, source: Source, text: string): void {
   }
 }
 
+test('only an opted-in image-only paste signals a shared-clipboard application', () =>
+  withTerminal({}, ({ term, container, data }) => {
+    const imagePaste = (text = '', type = 'image/png', handled = false) => {
+      const event = new Event('paste', { bubbles: true, cancelable: true });
+      if (handled) event.preventDefault();
+      Object.defineProperty(event, 'clipboardData', {
+        value: { getData: () => text, items: [{ kind: 'file', type }] },
+      });
+      container.querySelector('textarea')!.dispatchEvent(event);
+    };
+    imagePaste();
+    expect(data).toEqual([]);
+    term.options.sendCtrlVOnImagePaste = true;
+    term.write('\x1b[?2004h');
+    imagePaste('', 'application/pdf');
+    imagePaste('', 'image/png', true);
+    imagePaste('text instead');
+    expect(data).toEqual(['\x1b[200~text instead\x1b[201~']);
+    imagePaste();
+    expect(data.at(-1)).toBe('\x16');
+    term.options.disableStdin = true;
+    imagePaste();
+    expect(data).toHaveLength(2);
+  }));
+
 test('every paste source sanitizes control bytes and converts newlines', async () => {
   for (const source of sources) {
     await withTerminal({}, (s) => {
@@ -87,6 +112,65 @@ test('disabled stdin suppresses every paste source without changing modes', asyn
       expect(s.data).toEqual(['\x1b[200~allowed\n\x1b[201~']);
     });
   }
+});
+
+test('a denied clipboard sends nothing, and paste keys never read the clipboard themselves', () =>
+  withTerminal({ win32InputMode: true }, ({ term, container, data }) => {
+    const clipboard = navigator.clipboard as Clipboard & Record<string, unknown>;
+    const reads: string[] = [];
+    const originals = { read: clipboard.read, readText: clipboard.readText };
+    clipboard.read = async () => {
+      reads.push('read');
+      return [];
+    };
+    clipboard.readText = async () => {
+      reads.push('readText');
+      return 'secret';
+    };
+    try {
+      for (const flags of ['', '\x1b[>11u', '\x1b[?9001h']) {
+        term.write(flags);
+        for (const mods of [
+          { ctrlKey: true },
+          { metaKey: true },
+          { ctrlKey: true, shiftKey: true },
+        ]) {
+          const event = new KeyboardEvent('keydown', {
+            key: 'v',
+            code: 'KeyV',
+            bubbles: true,
+            cancelable: true,
+            ...mods,
+          });
+          container.dispatchEvent(event);
+          // The browser performs (or denies) the paste: no default is cancelled.
+          expect(event.defaultPrevented).toBe(false);
+        }
+      }
+      // A paste event whose clipboard the browser withheld.
+      for (const clipboardData of [null, { getData: () => '', items: [] }]) {
+        const event = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'clipboardData', { value: clipboardData });
+        container.querySelector('textarea')!.dispatchEvent(event);
+      }
+      expect([data, reads]).toEqual([[], []]);
+    } finally {
+      Object.assign(clipboard, originals);
+    }
+  }));
+
+test('all paste sources clear the selection like typing', async () => {
+  const kept: Record<string, string> = {};
+  for (const source of sources) {
+    await withTerminal({}, (s) => {
+      s.term.write('hello');
+      s.term.selectAll();
+      paste(s, source, 'x');
+      kept[source] = s.term.getSelection();
+      expect(s.data).toEqual(['x']);
+    });
+  }
+  expect(kept).toEqual({ api: '', paste: '', beforeinput: '' });
 });
 
 test('an empty paste sends neither empty data nor bracket frames', () =>

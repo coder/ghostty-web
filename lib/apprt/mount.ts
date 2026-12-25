@@ -769,10 +769,10 @@ export class BrowserMount {
   /**
    * Write data to terminal
    */
-  write(data: string | Uint8Array): void {
+  write(data: string | Uint8Array, progress?: { committed: boolean }): void {
     this.assertOpen();
 
-    this.writeInternal(data);
+    this.writeInternal(data, undefined, progress);
   }
 
   /**
@@ -788,7 +788,8 @@ export class BrowserMount {
 
   private writeInternal(
     data: string | Uint8Array,
-    boundaries?: readonly VTBoundary[]
+    boundaries?: readonly VTBoundary[],
+    progress?: { committed: boolean }
   ): VTWriteResult | undefined {
     // Note: We intentionally do NOT clear selection on write - most modern terminals
     // preserve selection when new data arrives. Selection is cleared by user actions
@@ -800,7 +801,7 @@ export class BrowserMount {
     let failed = false;
     let firstError: unknown;
     try {
-      stop = this.termio!.processOutput(data, boundaries);
+      stop = this.termio!.processOutput(data, boundaries, progress);
     } catch (error) {
       failed = true;
       firstError = error;

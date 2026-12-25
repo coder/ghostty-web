@@ -82,7 +82,7 @@ export function openTerminal(options: OpenOptions = {}): WebSession {
   document.body.appendChild(container);
   term.open(container);
   // Tests drive rendering explicitly; a free-running frame loop would race assertions.
-  (term as unknown as { cancelRenderLoop(): void }).cancelRenderLoop();
+  (term as unknown as { mount: { cancelRenderLoop(): void } }).mount.cancelRenderLoop();
   const session: WebSession = {
     term,
     container,

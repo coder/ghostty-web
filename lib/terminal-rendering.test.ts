@@ -3,6 +3,7 @@ import { FitAddon } from './addons/fit';
 import { SearchAddon } from './addons/search';
 import { Ghostty } from './ghostty';
 import type { ITerminalOptions } from './interfaces';
+import type { CanvasRenderer } from './renderer';
 import { Terminal } from './terminal';
 import { measureFontAs, setWindowDpr } from './test-helpers';
 
@@ -100,6 +101,67 @@ test('ending a search repaints highlights without disturbing a newer selection',
   }
 });
 
+test('a throwing listener cannot strand a committed write or its nested queue', async () => {
+  const { term, frame } = await open();
+  const log: string[] = [];
+  const line = () => term.buffer.active.getLine(0)!.translateToString(true);
+  term.onWriteParsed(() => log.push(`parsed:${line()}`));
+  term.onBell(() => {
+    term.write('c', () => log.push(line()));
+    throw new Error('listener failed');
+  });
+  term.write('a\x07', () => {
+    log.push(line());
+    throw new Error('callback failed');
+  });
+  term.write('b', () => log.push(line()));
+  expect(frame).toThrow('listener failed');
+  expect(log).toEqual(['a', 'parsed:a']);
+  frame();
+  expect(log).toEqual(['a', 'parsed:a', 'ab', 'abc', 'parsed:abc']);
+});
+
+test('a rejected write is not acknowledged and the next write still drains', async () => {
+  const { term, frame } = await open();
+  const vt = term.wasmTerm!;
+  const write = vt.write;
+  vt.write = () => {
+    vt.write = write;
+    throw new Error('parser unavailable');
+  };
+  const log: string[] = [];
+  term.onWriteParsed(() => log.push('parsed'));
+  term.write('lost', () => log.push('lost'));
+  term.write('next', () => log.push(term.buffer.active.getLine(0)!.translateToString(true)));
+  expect(frame).toThrow('parser unavailable');
+  expect(log).toEqual([]);
+  frame();
+  expect(log).toEqual(['next', 'parsed']);
+});
+
+test('a failed synchronous echo paint preserves the exact parser stop', async () => {
+  const { term, renderer } = await open();
+  const error = new Error('paint failed');
+  const render = renderer.render;
+  renderer.render = () => {
+    renderer.render = render;
+    throw error;
+  };
+  term.input('x', true);
+  const bytes = new TextEncoder().encode('x\x1b]2;title\x07tail');
+  let failure: unknown;
+  try {
+    term.writeUntil(bytes, ['osc-end']);
+  } catch (cause) {
+    failure = cause;
+  }
+  expect(failure).toMatchObject({
+    name: 'VTWriteError',
+    cause: error,
+    result: { consumed: bytes.length - 4 },
+  });
+});
+
 test('idle frames and input alone do not draw; output, selection and search wake once', async () => {
   const { term, host, draws, frame, frames, deadlines } = await open();
   for (let i = 1; i < 60; i++) frame(i * 16);
@@ -144,6 +206,25 @@ test('idle frames and input alone do not draw; output, selection and search wake
     frame();
   }
   expect(frames.size).toBe(0);
+});
+
+test('content readiness ignores control-only writes, resizes and unpresented output', async () => {
+  const { term, frame } = await open();
+  let ready = 0;
+  term.onContentPainted(() => ready++);
+  term.write('\x1b]2;title\x07\x1b[?25l');
+  term.resize(25, 4);
+  frame();
+  await Promise.resolve();
+  expect(ready).toBe(0);
+  term.write('\x1b[?2026hhidden');
+  frame();
+  await Promise.resolve();
+  expect(ready).toBe(0);
+  term.write('\x1b[?2026l');
+  frame();
+  await Promise.resolve();
+  expect(ready).toBe(1);
 });
 
 test('onRender reports painted rows once per paint, never for idle or held frames', async () => {
@@ -250,6 +331,43 @@ test('a failed immediate paint is repaired by a bounded number of frames', async
   frame();
   expect(draws).toHaveLength(4);
   expect(draws.at(-1)?.full).toBe(true);
+});
+
+test('a failed open discards render notifications queued before autofocus', async () => {
+  const term = new Terminal({ ghostty: await Ghostty.load(), autoFocus: true });
+  cleanup.push(() => term.dispose());
+  const host = document.createElement('div');
+  host.focus = () => {
+    throw new Error('autofocus failed');
+  };
+  const paints: number[] = [];
+  term.onRender(({ end }) => paints.push(end));
+  expect(() => term.open(host)).toThrow('autofocus failed');
+  await Promise.resolve();
+  expect(paints).toEqual([]);
+  term.open(document.createElement('div'));
+  await Promise.resolve();
+  expect(paints).toEqual([term.rows - 1]);
+});
+
+test('the host can repair an exhausted renderer without new PTY output (#189)', async () => {
+  const { term, renderer, frames, frame, draws } = await open();
+  const paint = renderer.render;
+  renderer.render = () => {
+    throw new Error('lost canvas');
+  };
+  term.write('preserved');
+  expect(() => frame()).toThrow('lost canvas');
+  expect(() => frame()).toThrow('lost canvas');
+  expect(frames.size).toBe(0);
+  renderer.render = paint;
+  term.requestRedraw();
+  term.requestRedraw();
+  expect(frames.size).toBe(1);
+  frame();
+  expect(draws.map((d) => d.full)).toEqual([true]);
+  expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe('preserved');
+  expect(frames.size).toBe(0);
 });
 
 test('a visible cursor sleeps between blink boundaries; native hide and steady style stop it', async () => {
@@ -462,22 +580,22 @@ test.each(['font change', 'mouseleave'])(
   async (exit) => {
     cleanup.push(measureFontAs(0.6, 0.8, 0.2));
     const { term, host, frame, renderer } = await open({ fontSize: 15 });
-    const events: string[] = [];
+    const events: Array<boolean | 'disposed'> = [];
     term.registerLinkProvider({
       provideLinks(y, done) {
-        // A rescan can return another object for the same logical link.
-        let entered = false;
+        let hovered = false;
         done([
           {
             text: 'x',
-            range: { start: { x: 1, y }, end: { x: 1, y } },
+            range: { start: { x: 2, y }, end: { x: 2, y } },
             activate: () => {},
-            hover: (active) => {
-              if (active) entered = true;
-              events.push(active ? 'enter' : 'leave');
+            hover: () => {
+              hovered = true;
+              events.push(true);
             },
+            leave: () => events.push(false),
             dispose: () => {
-              if (entered) events.push('dispose');
+              if (hovered) events.push('disposed');
             },
           },
         ]);
@@ -494,15 +612,15 @@ test.each(['font change', 'mouseleave'])(
       new MouseEvent('mousemove', { clientX: renderer.charWidth + 1, clientY: 1 })
     );
     await settle();
-    expect(events).toEqual(['enter']);
+    expect(events).toEqual([true]);
     term.write('\x1b[2;1Hother output');
     await settle();
-    expect(events).toEqual(['enter']);
+    expect(events).toEqual([true]);
     expect(renderer.getCanvas().style.cursor).toBe('pointer');
     if (exit === 'mouseleave') host.dispatchEvent(new MouseEvent('mouseleave'));
     else term.options.fontSize = 30;
     await settle();
-    expect(events).toEqual(['enter', 'leave', 'dispose']);
+    expect(events).toEqual([true, false, 'disposed']);
     expect(renderer.getCanvas().style.cursor).toBe('text');
   }
 );
@@ -580,7 +698,7 @@ test('link clicks wait for a live paint and never cross a held-frame boundary', 
       done([
         {
           text: 'link',
-          range: { start: { x: 0, y }, end: { x: 3, y } },
+          range: { start: { x: 1, y }, end: { x: 4, y } },
           activate: () => activations++,
         },
       ]);
@@ -627,7 +745,7 @@ test('late link results cannot activate or repopulate the cache after output cha
         done([
           {
             text: 'stale',
-            range: { start: { x: 0, y }, end: { x: 4, y } },
+            range: { start: { x: 1, y }, end: { x: 5, y } },
             activate: () => activations++,
           },
         ]);
@@ -674,6 +792,61 @@ test('the IME anchor stays on the cursor a synchronized-output hold shows', asyn
   term.write('\x1b[?2026l');
   frame(48);
   expect(anchors()).toEqual(at(11, 2));
+});
+
+test('a resize from onRender cannot consume the pending DPR notification', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, frame, renderer } = await open();
+  const delivered: number[][] = [];
+  const resize = term.onRender(() => {
+    resize.dispose();
+    term.resize(30, 5);
+  });
+  term.onFontMetricsChange(() => {
+    delivered.push([term.cols, term.rows, renderer.getDevicePixelRatio()]);
+    term.resize(31, 6);
+  });
+  cleanup.push(setWindowDpr(1.5));
+  window.dispatchEvent(new Event('resize'));
+  frame();
+  await Promise.resolve();
+  expect(delivered).toEqual([[30, 5, 1.5]]);
+  const replies: string[] = [];
+  term.onData((data) => replies.push(data));
+  term.write('\x1b[16t');
+  frame();
+  await Promise.resolve();
+  expect(replies).toEqual(['\x1b[6;23;14t']);
+  expect(delivered).toHaveLength(1);
+});
+
+test('a failed held paint does not publish its cursor or acknowledge live output', async () => {
+  const { term, frame, renderer } = await open();
+  const ctx = (renderer as unknown as { ctx: CanvasRenderingContext2D }).ctx;
+  const first = renderer.getFrameCursorCell();
+  term.write('old\x1b[?2026h\x1b[2;6Hnew');
+  const held = term.wasmTerm!.getPresentation();
+  const live = term.wasmTerm!.getRenderView();
+  const draw = ctx.fillText;
+  ctx.fillText = () => {
+    throw new Error('failed held glyph');
+  };
+  try {
+    expect(() => frame()).toThrow('failed held glyph');
+  } finally {
+    ctx.fillText = draw;
+  }
+  expect(renderer.getFrameCursorCell()).toEqual(first);
+  expect(held.isRowDirty(0)).toBe(true);
+  frame();
+  expect(renderer.getFrameCursorCell()).toEqual({ x: 3, y: 0 });
+  expect(held.isRowDirty(0)).toBe(false);
+  expect(live.isRowDirty(1) || live.needsFullRedraw()).toBe(true);
+  term.write('\x1b[?2026l');
+  frame();
+  expect(renderer.getFrameCursorCell()).toEqual({ x: 8, y: 1 });
+  expect(live.isRowDirty(1)).toBe(false);
 });
 
 test('a DPR change during a hold ends it and paints the live screen without waiting for the timeout', async () => {
@@ -729,6 +902,26 @@ test('a throwing resize-report listener does not suppress a font-load repaint or
   expect({ changes, full: draws.map((draw) => draw.full) }).toEqual({ changes: 1, full: [true] });
 });
 
+test('a font change inside a mode 2048 report publishes only the final cell', async () => {
+  cleanup.push(setWindowDpr(1));
+  cleanup.push(measureFontAs(0.6, 0.8, 0.2));
+  const { term, frame, renderer } = await open();
+  term.write('\x1b[?2048h');
+  const changes: number[] = [];
+  term.onFontMetricsChange(() => changes.push(renderer.getCellMetrics().width));
+  const report = term.onData(() => {
+    report.dispose();
+    term.options.fontSize = 20;
+  });
+  cleanup.push(setWindowDpr(2));
+  window.dispatchEvent(new Event('resize'));
+  frame();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(renderer.getCellMetrics().width).toBe(24);
+  expect(changes).toEqual([24]);
+});
+
 test('a throwing resize-report listener does not suppress DPR notifications', async () => {
   cleanup.push(setWindowDpr(1));
   const { term, frame } = await open();
@@ -775,4 +968,183 @@ test('a DPR change that keeps the CSS cell still reports its new device-pixel ce
     changes: 1,
     backing: [term.cols * before[0] * 2, term.rows * before[1] * 2],
   });
+});
+
+const SELECTED = '#3355ff';
+const selectionTheme = { theme: { background: '#202020', selectionBackground: SELECTED } };
+
+/**
+ * What the canvas holds: each cell's last full-cell background fill, kept
+ * across frames like the real canvas, and the rows whose band the last frame
+ * repainted. Reads `S` for the selection background, `.` otherwise.
+ */
+function canvasCells(renderer: CanvasRenderer) {
+  const ctx = (renderer as unknown as { ctx: CanvasRenderingContext2D }).ctx;
+  const canvas = renderer.getCanvas();
+  const fills = new Map<number, string>();
+  const repainted = new Set<number>();
+  const cell = () => renderer.getCellMetrics();
+  const fillRect = ctx.fillRect.bind(ctx);
+  ctx.fillRect = (x: number, y: number, w: number, h: number) => {
+    fillRect(x, y, w, h);
+    const { width, height } = cell();
+    const cols = Math.round(canvas.width / width);
+    for (let row = 0; row * height < canvas.height; row++) {
+      const cy = (row + 0.5) * height;
+      if (cy < y || cy >= y + h) continue;
+      for (let col = 0; col < cols; col++) {
+        const cx = (col + 0.5) * width;
+        if (cx >= x && cx < x + w) fills.set(row * cols + col, String(ctx.fillStyle));
+      }
+    }
+  };
+  const clearRect = ctx.clearRect.bind(ctx);
+  ctx.clearRect = (x: number, y: number, w: number, h: number) => {
+    clearRect(x, y, w, h);
+    if (x === 0 && w >= canvas.width && h <= cell().height) {
+      repainted.add(Math.round(y / cell().height));
+    }
+  };
+  return {
+    map(): string[] {
+      const { width, height } = cell();
+      const cols = Math.round(canvas.width / width);
+      const rows = Math.round(canvas.height / height);
+      return Array.from({ length: rows }, (_, row) =>
+        Array.from({ length: cols }, (_, col) =>
+          fills.get(row * cols + col) === SELECTED ? 'S' : '.'
+        ).join('')
+      );
+    },
+    /** Rows repainted since the last call, sorted. */
+    repainted(): number[] {
+      const rows = [...repainted].sort((a, b) => a - b);
+      repainted.clear();
+      return rows;
+    },
+  };
+}
+
+/** Linear selection of viewport cells `from`..`to`, inclusive, clipped to the grid. */
+function linear(rows: number, cols: number, from?: [number, number], to?: [number, number]) {
+  return Array.from({ length: rows }, (_, row) =>
+    Array.from({ length: cols }, (_, col) => {
+      if (!from || !to) return '.';
+      const after = row > from[0] || (row === from[0] && col >= from[1]);
+      const before = row < to[0] || (row === to[0] && col <= to[1]);
+      return after && before ? 'S' : '.';
+    }).join('')
+  );
+}
+
+test('native row selections paint the linear range, except wide-character edges', async () => {
+  const { term, renderer } = await open({ cols: 10, rows: 8, ...selectionTheme });
+  // Text, a soft-wrapped line, a blank row, and wide characters: one away from
+  // the selection edges, one with its spacer tail at x=2 and one wrapped by a
+  // spacer head at (9, 6). Eight rows exactly, so SCREEN rows are viewport rows.
+  term.write('\x1b[?25lalpha one\r\n' + 'x'.repeat(14) + '\r\n\r\n日 b\r\na宽b\r\nabcdefghi宽');
+  const canvas = canvasCells(renderer);
+  const wasm = term.wasmTerm!;
+  expect(wasm.getScrollbackLength()).toBe(0);
+  const paint = () => {
+    renderer.render(wasm, true, 0);
+    return canvas.map();
+  };
+  /** The selection as a linear range of cells between its ordered endpoints. */
+  const linearRange = () => {
+    const selection = wasm.getSelectionRange();
+    if (!selection) return linear(8, 10);
+    let [a, b] = [selection.start, selection.end];
+    if (a.y > b.y || (a.y === b.y && a.x > b.x)) [a, b] = [b, a];
+    return linear(8, 10, [a.y, a.x], [b.y, b.x]);
+  };
+  const same: Array<() => void> = [
+    () => term.select(2, 0, 5),
+    () => term.select(3, 0, 25), // through the soft wrap onto the blank row
+    () => term.select(6, 1, 6), // across the wrap boundary
+    () => term.select(0, 3, 10), // the blank row alone
+    () => term.select(0, 4, 3), // a whole wide character and its neighbor
+    () => term.selectLines(1, 5),
+    () => term.selectAll(),
+    () => term.select(9, 7, 1), // past the content
+  ];
+  for (const select of same) {
+    select();
+    const native = paint();
+    expect(native).toEqual(linearRange());
+    expect(native.join('')).toContain('S');
+  }
+  // The selection starts on the spacer tail: Ghostty selects the character,
+  // a linear range would start on the tail.
+  term.select(2, 5, 2);
+  expect(paint()[5]).toBe('.SSS......');
+  expect(linearRange()[5]).toBe('..SS......');
+  // It ends on the spacer head: Ghostty also selects the wrapped character.
+  term.select(7, 6, 3);
+  expect(paint().slice(6)).toEqual(['.......SSS', 'SS........']);
+  expect(linearRange().slice(6)).toEqual(['.......SSS', '..........']);
+  term.clearSelection();
+  expect(paint().join('')).not.toContain('S');
+});
+
+test('selection frames repaint only changed highlights and stay exact through output, blink, holds and scrolling', async () => {
+  const rows = 5;
+  const cols = 12;
+  const { term, renderer, frame } = await open({
+    cols,
+    rows,
+    cursorBlink: true,
+    cursorStyle: 'bar',
+    ...selectionTheme,
+  });
+  term.focus();
+  term.write(Array.from({ length: 8 }, (_, i) => `row ${i}`).join('\r\n'));
+  frame(10);
+  const canvas = canvasCells(renderer);
+  canvas.repainted();
+  let now = 10;
+  const step = (change: () => void, at?: number) => {
+    now = at ?? now + 16;
+    change();
+    frame(now);
+    return canvas.repainted();
+  };
+
+  step(() => term.select(1, term.buffer.active.viewportY + 1, 15));
+  expect(canvas.map()).toEqual(linear(rows, cols, [1, 1], [2, 3]));
+  // Output on the cursor row repaints that row and the band above, not the selection.
+  expect(step(() => term.write('!'))).toEqual([3, 4]);
+  expect(canvas.map()).toEqual(linear(rows, cols, [1, 1], [2, 3]));
+  // A blink frame with a full-screen selection repaints only the cursor's bands.
+  step(() => term.selectAll());
+  expect(canvas.map()).toEqual(linear(rows, cols, [0, 0], [4, 11]));
+  const blink = Math.ceil((now + 1) / 530) * 530 + 1;
+  expect(step(() => {}, blink)).toEqual([3, 4]);
+  expect(canvas.map()).toEqual(linear(rows, cols, [0, 0], [4, 11]));
+
+  // Replacing and clearing erase the old highlight.
+  step(() => term.select(0, term.buffer.active.viewportY + 3, 2));
+  expect(canvas.map()).toEqual(linear(rows, cols, [3, 0], [3, 1]));
+  step(() => term.clearSelection());
+  expect(canvas.map()).toEqual(linear(rows, cols));
+
+  // During a hold a selection shows the live screen; clearing it returns to
+  // the held frame without the highlight.
+  step(() => term.write('\x1b[?2026h'));
+  step(() => {
+    term.write('\r\nheld');
+    term.select(0, term.buffer.active.viewportY, 3);
+  });
+  expect(canvas.map()).toEqual(linear(rows, cols, [0, 0], [0, 2]));
+  step(() => term.clearSelection());
+  expect(canvas.map()).toEqual(linear(rows, cols));
+  step(() => term.write('\x1b[?2026l'));
+  expect(canvas.map()).toEqual(linear(rows, cols));
+
+  // The highlight follows its content while the viewport scrolls.
+  step(() => term.select(2, term.buffer.active.viewportY + 1, 3));
+  step(() => term.scrollLines(-2));
+  expect(canvas.map()).toEqual(linear(rows, cols, [3, 2], [3, 4]));
+  step(() => term.scrollLines(2));
+  expect(canvas.map()).toEqual(linear(rows, cols, [1, 2], [1, 4]));
 });

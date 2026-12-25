@@ -589,7 +589,9 @@ describe('Buffer offsets', () => {
       expect(line.translateToString(true)).toBe('two');
       term.options.scrollback = 1000;
       term.write('\r\nsix');
-      term.scrollToTop();
+      // Reset must move the absolute viewport row for onScroll to fire.
+      term.scrollToBottom();
+      expect(term.buffer.active.viewportY).toBeGreaterThan(0);
       expect(line.translateToString(true)).toBe('two');
       const seen: string[] = [];
       term.onScroll(() => seen.push(line.translateToString(true)));
