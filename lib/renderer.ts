@@ -10,7 +10,12 @@
  * - Dirty line optimization for 60 FPS
  */
 
-import { type CellMetrics, type DecorationMetrics, measureCellMetrics } from './font/metrics';
+import {
+  type CellMetrics,
+  type DecorationMetrics,
+  measureCellMetrics,
+  validateLineHeight,
+} from './font/metrics';
 import { spriteBounds } from './font/sprite/canvas';
 import { type SpriteOp, drawSprite, hasSprite, renderSprite } from './font/sprite/face';
 import type { ITheme } from './interfaces';
@@ -111,6 +116,7 @@ function sameHighlights(a: readonly SearchHighlight[], b: readonly SearchHighlig
 export interface RendererOptions {
   fontSize?: number; // Default: 15
   fontFamily?: string; // Default: 'monospace'
+  lineHeight?: number; // Multiplier >= 1. Default: 1
   cursorBlink?: boolean; // Default: false
   theme?: ITheme;
   devicePixelRatio?: number; // Default: window.devicePixelRatio
@@ -260,6 +266,7 @@ export class CanvasRenderer {
   private ctx: CanvasRenderingContext2D;
   private fontSize: number;
   private fontFamily: string;
+  private lineHeight: number;
   private readonly cellFonts: string[] = [];
   private cursorBlink: boolean;
   // Theme of the frame being drawn (all drawing reads this)
@@ -380,6 +387,7 @@ export class CanvasRenderer {
     // Apply options
     this.fontSize = options.fontSize ?? 15;
     this.fontFamily = options.fontFamily ?? 'monospace';
+    this.lineHeight = validateLineHeight(options.lineHeight ?? 1);
     this.cursorBlink = options.cursorBlink ?? false;
     this.theme = { ...DEFAULT_THEME, ...options.theme };
     this.themeInputs.set(this.theme, { ...options.theme });
@@ -430,7 +438,13 @@ export class CanvasRenderer {
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d')!;
     const dpr = this.devicePixelRatio;
-    return measureCellMetrics(ctx, deviceExtent(this.fontSize, dpr), this.fontFamily, dpr);
+    return measureCellMetrics(
+      ctx,
+      deviceExtent(this.fontSize, dpr),
+      this.fontFamily,
+      dpr,
+      this.lineHeight
+    );
   }
 
   /** Cell size in CSS pixels (device pixels over the ratio). */
@@ -1691,6 +1705,15 @@ export class CanvasRenderer {
    */
   public setFontFamily(family: string): void {
     this.fontFamily = family;
+    this.cell = this.measureFont();
+    this.inkAscents.clear();
+  }
+
+  /**
+   * Update the line height multiplier (xterm.js semantics, values >= 1)
+   */
+  public setLineHeight(lineHeight: number): void {
+    this.lineHeight = validateLineHeight(lineHeight);
     this.cell = this.measureFont();
     this.inkAscents.clear();
   }

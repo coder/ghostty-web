@@ -6,6 +6,7 @@
  */
 
 import { BufferNamespace } from '../buffer';
+import { validateLineHeight } from '../font/metrics';
 import type { Ghostty, GhosttyTerminal, GhosttyTerminalConfig } from '../ghostty';
 import { BrowserAccessibility } from './accessibility';
 import { BrowserInput, type MouseTrackingConfig } from './input';
@@ -159,6 +160,7 @@ export class BrowserMount {
       scrollback: options.scrollback ?? 10000,
       fontSize: options.fontSize ?? 15,
       fontFamily: options.fontFamily ?? 'monospace',
+      lineHeight: validateLineHeight(options.lineHeight ?? 1),
       allowTransparency: options.allowTransparency ?? false,
       convertEol: options.convertEol ?? false,
       scrollOnUserInput: options.scrollOnUserInput ?? true,
@@ -191,6 +193,7 @@ export class BrowserMount {
     ) {
       Object.assign(this.snapshotOptions, { [key]: value });
     }
+    if (key === 'lineHeight') validateLineHeight(value as number);
     if (this.options[key] === value) return;
     if (key === 'cols' || key === 'rows') {
       if (this.isOpen) {
@@ -245,11 +248,18 @@ export class BrowserMount {
           this.handleFontChange();
         }
         break;
+
+      case 'lineHeight':
+        if (this.renderer) {
+          this.renderer.setLineHeight(this.options.lineHeight);
+          this.handleFontChange();
+        }
+        break;
     }
   }
 
   /**
-   * Handle font changes (fontSize or fontFamily)
+   * Handle font changes (fontSize, fontFamily or lineHeight)
    * Updates canvas size to match new font metrics and forces a full re-render
    */
   private handleFontChange(notifyMetrics = false): void {
@@ -597,6 +607,7 @@ export class BrowserMount {
       this.renderer = new CanvasRenderer(this.canvas, {
         fontSize: this.options.fontSize,
         fontFamily: this.options.fontFamily,
+        lineHeight: this.options.lineHeight,
         cursorBlink: this.options.cursorBlink,
         theme: this.options.theme,
       });

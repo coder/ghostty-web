@@ -2377,6 +2377,58 @@ describe('Options Proxy handleOptionChange', () => {
     term.dispose();
   });
 
+  test('changing lineHeight updates renderer metrics and canvas height', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ fontSize: 15, cols: 80, rows: 24 });
+    term.open(container);
+
+    // @ts-ignore - accessing private for test
+    const renderer = term.renderer;
+    const canvas = renderer.getCanvas() as HTMLCanvasElement;
+
+    expect(term.options.lineHeight).toBe(1);
+    const single = renderer.getMetrics();
+    expect(canvas.height).toBe(24 * renderer.getCellMetrics().height);
+
+    term.options.lineHeight = 1.5;
+
+    expect(term.options.lineHeight).toBe(1.5);
+    const spaced = renderer.getMetrics();
+    expect(spaced.width).toBe(single.width);
+    expect(spaced.height).toBe(Math.round(single.height * 1.5));
+    expect(canvas.height).toBe(24 * renderer.getCellMetrics().height);
+    // Row height grows while cols/rows stay put (the canvas grows instead).
+    expect([term.cols, term.rows]).toEqual([80, 24]);
+
+    term.dispose();
+  });
+
+  test('lineHeight is validated before the option is committed', async () => {
+    await expect(createIsolatedTerminal({ lineHeight: 0.5 })).rejects.toThrow(
+      'lineHeight cannot be less than 1'
+    );
+    await expect(createIsolatedTerminal({ lineHeight: Number.NaN })).rejects.toThrow(
+      'lineHeight must be a finite number'
+    );
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ lineHeight: 1.25, cols: 80, rows: 24 });
+    term.open(container);
+    expect(term.options.lineHeight).toBe(1.25);
+
+    expect(() => {
+      term.options.lineHeight = 0.5;
+    }).toThrow('lineHeight cannot be less than 1, value: 0.5');
+    expect(() => {
+      term.options.lineHeight = Number.POSITIVE_INFINITY;
+    }).toThrow('lineHeight must be a finite number');
+    // Invalid updates leave the committed option untouched.
+    expect(term.options.lineHeight).toBe(1.25);
+
+    term.dispose();
+  });
+
   test('changing fontFamily updates renderer', async () => {
     if (!container) return;
 
