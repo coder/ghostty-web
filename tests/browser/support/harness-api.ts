@@ -68,6 +68,8 @@ export interface CreateOptions {
   fontFamily?: string;
   /** Defaults to the primary font lock size. */
   fontSize?: number;
+  /** Line height multiplier (xterm.js semantics, minimum 1). Default: 1. */
+  lineHeight?: number;
   screenReaderMode?: boolean;
   /** Open the terminal inside an open shadow root. */
   shadowRoot?: boolean;
@@ -80,6 +82,7 @@ export interface RuntimeOptions {
   disableStdin?: boolean;
   fontFamily?: string;
   fontSize?: number;
+  lineHeight?: number;
   theme?: ThemeSpec;
 }
 

@@ -12,6 +12,7 @@ import {
   deriveMetrics,
   fitInk,
   measureCellMetrics,
+  validateLineHeight,
 } from './metrics';
 
 describe('calcMetrics', () => {
@@ -71,6 +72,70 @@ describe('calcMetrics', () => {
         faceHeight: 18,
       }),
     });
+  });
+
+  test('a lineHeight of 1 (or omitted) leaves the metrics unchanged', () => {
+    const face = { cellWidth: 9, ascent: 14, descent: -4, lineGap: 0 };
+    expect(calcMetrics(face, 1)).toEqual(calcMetrics(face));
+  });
+
+  test('lineHeight grows the line box with half-leading above and below the glyphs', () => {
+    const face = { cellWidth: 9, ascent: 12, descent: -3, lineGap: 0 }; // 15 px face
+    const single = calcMetrics(face);
+    expect([single.height, single.baseline]).toEqual([15, 12]);
+    const spaced = calcMetrics(face, 1.5);
+    // 15 * 1.5 = 22.5 -> 23 px: 8 extra rows split 4 above and 4 below.
+    expect([spaced.height, spaced.baseline]).toEqual([23, 16]);
+    // Glyphs, decorations and icon box keep their positions in the face.
+    expect([spaced.width, spaced.faceWidth, spaced.faceHeight]).toEqual([
+      single.width,
+      single.faceWidth,
+      single.faceHeight,
+    ]);
+    expect(spaced.faceY).toBe(single.faceY + 4);
+    expect(spaced.underlinePosition).toBe(single.underlinePosition + 4);
+    expect(spaced.strikethroughPosition).toBe(single.strikethroughPosition + 4);
+  });
+
+  test('an odd number of extra rows puts the remainder below the glyphs', () => {
+    const face = { cellWidth: 9, ascent: 12, descent: -3, lineGap: 0 }; // 15 px face
+    const single = calcMetrics(face);
+    const spaced = calcMetrics(face, 1.3); // 19.5 -> 20 px: 5 extra rows, 2 above / 3 below
+    expect([spaced.height, spaced.baseline]).toEqual([20, 14]);
+    expect(spaced.faceY).toBe(single.faceY + 3);
+  });
+
+  test('a fractional device-pixel face scales before rounding', () => {
+    // 17.46 px face at lineHeight 1.5: 26.19 -> 26 px; 17 px base leaves 9 rows.
+    const ascent = (1901 * 15) / 2048;
+    const descent = (-483 * 15) / 2048;
+    const face = { cellWidth: (1233 * 15) / 2048, ascent, descent, lineGap: 0 };
+    const single = calcMetrics(face);
+    const spaced = calcMetrics(face, 1.5);
+    expect([single.height, single.baseline]).toEqual([17, 13]);
+    expect([spaced.height, spaced.baseline]).toEqual([26, 17]);
+  });
+
+  test('values below 1 fall back to single spacing', () => {
+    const face = { cellWidth: 9, ascent: 12, descent: -3, lineGap: 0 };
+    expect(calcMetrics(face, 0.5)).toEqual(calcMetrics(face, 1));
+  });
+});
+
+describe('validateLineHeight', () => {
+  test('accepts multipliers of at least 1', () => {
+    expect([validateLineHeight(1), validateLineHeight(1.5), validateLineHeight(2)]).toEqual([
+      1, 1.5, 2,
+    ]);
+  });
+
+  test('rejects values below 1 and non-finite values', () => {
+    expect(() => validateLineHeight(0.5)).toThrow('lineHeight cannot be less than 1, value: 0.5');
+    expect(() => validateLineHeight(0)).toThrow('lineHeight cannot be less than 1, value: 0');
+    expect(() => validateLineHeight(Number.NaN)).toThrow('lineHeight must be a finite number');
+    expect(() => validateLineHeight(Number.POSITIVE_INFINITY)).toThrow(
+      'lineHeight must be a finite number'
+    );
   });
 });
 
@@ -206,6 +271,16 @@ describe('measureCellMetrics', () => {
   test('without any ink metrics, uses 0.8 / 0.2 of the size', () => {
     const cell = measureCellMetrics(context({}), 15, 'Mono');
     expect([cell.width, cell.height, cell.baseline]).toEqual([8, 17, 13]);
+  });
+
+  test('applies the lineHeight multiplier after measuring the face', () => {
+    const glyphs = { W: { width: 9.4 }, H: { ascent: 11, descent: 0 } };
+    const box = { ascent: 14, descent: 4 }; // 18 px face at 15 px
+    const single = measureCellMetrics(context(glyphs, box), 15, 'Mono');
+    const spaced = measureCellMetrics(context(glyphs, box), 15, 'Mono', 1, 1.5);
+    expect([single.height, single.baseline]).toEqual([18, 14]);
+    expect([spaced.height, spaced.baseline]).toEqual([27, 18]);
+    expect(spaced.width).toBe(single.width);
   });
 
   test.each([

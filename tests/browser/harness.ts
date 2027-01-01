@@ -198,6 +198,7 @@ const api: HarnessApi = {
       // Defaults only fill gaps; caller-supplied font options always win.
       fontFamily: options.fontFamily ?? `${lock.family}, monospace`,
       fontSize: options.fontSize ?? lock.sizePx,
+      ...(options.lineHeight === undefined ? {} : { lineHeight: options.lineHeight }),
       cursorBlink: options.cursorBlink ?? false,
       cursorStyle: options.cursorStyle ?? 'block',
       ...(options.snapshotFrom === undefined
@@ -372,6 +373,7 @@ const api: HarnessApi = {
     if (options.disableStdin !== undefined) target.disableStdin = options.disableStdin;
     if (options.fontFamily !== undefined) target.fontFamily = options.fontFamily;
     if (options.fontSize !== undefined) target.fontSize = options.fontSize;
+    if (options.lineHeight !== undefined) target.lineHeight = options.lineHeight;
     if (options.theme !== undefined) target.theme = options.theme;
   },
 

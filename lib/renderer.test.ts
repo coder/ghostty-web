@@ -107,7 +107,7 @@ describe('cell metrics', () => {
   });
 
   /** Measure with these glyph boxes by character; unknown characters have no ink metrics. */
-  function metrics(size: number, glyphs: Record<string, Glyph>): FontMetrics {
+  function metrics(size: number, glyphs: Record<string, Glyph>, lineHeight?: number): FontMetrics {
     HTMLCanvasElement.prototype.getContext = (() => ({
       font: '',
       measureText: (text: string) => {
@@ -119,7 +119,10 @@ describe('cell metrics', () => {
         };
       },
     })) as unknown as HTMLCanvasElement['getContext'];
-    const renderer = new CanvasRenderer(document.createElement('canvas'), { fontSize: size });
+    const renderer = new CanvasRenderer(document.createElement('canvas'), {
+      fontSize: size,
+      lineHeight,
+    });
     try {
       return renderer.getMetrics();
     } finally {
@@ -194,6 +197,41 @@ describe('cell metrics', () => {
       expect(metrics(size, glyphs)).toEqual(expected);
     });
   }
+
+  test('lineHeight scales the cell height and centres the face, keeping the width', () => {
+    const glyphs = ascii({ ascent: 8, descent: 0 }, { M: M15 });
+    expect(metrics(15, glyphs)).toEqual({ width: 9, height: 16, baseline: 12 });
+    // 16 * 1.5 = 24 px: 8 extra rows split 4 above and 4 below the glyphs.
+    expect(metrics(15, glyphs, 1.5)).toEqual({ width: 9, height: 24, baseline: 16 });
+  });
+
+  test('setLineHeight remeasures and resizes the canvas backing store', () => {
+    const canvas = document.createElement('canvas');
+    const renderer = new CanvasRenderer(canvas, { fontSize: 15, devicePixelRatio: 1 });
+    try {
+      const base = renderer.getCellMetrics();
+      renderer.resize(80, 24);
+      expect(canvas.height).toBe(24 * base.height);
+      renderer.setLineHeight(1.5);
+      const spaced = renderer.getCellMetrics();
+      expect([spaced.width, spaced.height]).toEqual([base.width, Math.round(base.height * 1.5)]);
+      expect(spaced.baseline).toBeGreaterThan(base.baseline);
+      renderer.resize(80, 24);
+      expect(canvas.height).toBe(24 * spaced.height);
+      expect(() => renderer.setLineHeight(0.5)).toThrow('lineHeight cannot be less than 1');
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  test('an invalid lineHeight is rejected at construction', () => {
+    expect(() => new CanvasRenderer(document.createElement('canvas'), { lineHeight: 0 })).toThrow(
+      'lineHeight cannot be less than 1, value: 0'
+    );
+    expect(
+      () => new CanvasRenderer(document.createElement('canvas'), { lineHeight: Number.NaN })
+    ).toThrow('lineHeight must be a finite number');
+  });
 });
 
 describe('setTheme', () => {

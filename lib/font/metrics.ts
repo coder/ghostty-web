@@ -144,10 +144,30 @@ export function deriveMetrics(
 }
 
 /**
+ * Validate the xterm.js `lineHeight` multiplier: a finite number of at least 1.
+ * Throws with xterm.js's wording for values below 1.
+ */
+export function validateLineHeight(value: number): number {
+  if (!Number.isFinite(value)) {
+    throw new Error(`lineHeight must be a finite number >= 1, value: ${value}`);
+  }
+  if (value < 1) {
+    throw new Error(`lineHeight cannot be less than 1, value: ${value}`);
+  }
+  return value;
+}
+
+/**
  * Ghostty's `Metrics.calc`: round the advance and line height to whole pixels
  * and centre the face vertically in the rounded cell.
+ *
+ * `lineHeight` is the xterm.js line-height multiplier (default 1). Values
+ * above 1 grow the row and split the extra rows evenly above and below the
+ * glyph box, like CSS half-leading; the glyphs and their decorations keep
+ * their position within the line box. Values below 1 are treated as 1 here
+ * (`validateLineHeight` rejects them at the option boundary).
  */
-export function calcMetrics(face: FaceMetrics): CellMetrics {
+export function calcMetrics(face: FaceMetrics, lineHeight = 1): CellMetrics {
   const faceWidth = face.cellWidth;
   const faceHeight = face.ascent - face.descent + face.lineGap;
   const width = Math.max(1, round(faceWidth));
@@ -157,14 +177,21 @@ export function calcMetrics(face: FaceMetrics): CellMetrics {
   const faceBaseline = face.lineGap / 2 - face.descent;
   const baselineFromBottom = round(faceBaseline - (height - faceHeight) / 2);
   const baseline = height - baselineFromBottom;
+  const lineBox = Math.max(
+    height,
+    Math.max(1, round(faceHeight * (Number.isFinite(lineHeight) ? lineHeight : 1)))
+  );
+  const leading = lineBox - height;
+  const leadingTop = Math.floor(leading / 2);
+  const cellBaseline = baseline + leadingTop;
   return {
     width,
-    height,
-    baseline,
+    height: lineBox,
+    baseline: cellBaseline,
     faceWidth: Math.max(1, faceWidth),
     faceHeight: Math.max(1, faceHeight),
-    faceY: baselineFromBottom - faceBaseline,
-    ...deriveMetrics(width, height, baseline, { ...face, faceHeight }),
+    faceY: baselineFromBottom + (leading - leadingTop) - faceBaseline,
+    ...deriveMetrics(width, lineBox, cellBaseline, { ...face, faceHeight }),
   };
 }
 
@@ -209,13 +236,15 @@ function finite(value: number | undefined): value is number {
 /**
  * Measure `family` at `sizePx` device pixels and return the cell metrics.
  * `scale` (device pixels per CSS pixel) only sizes the fallback padding used
- * when the browser reports no font bounding box.
+ * when the browser reports no font bounding box. `lineHeight` is the xterm.js
+ * row-height multiplier (default 1).
  */
 export function measureCellMetrics(
   ctx: MeasureContext,
   sizePx: number,
   family: string,
-  scale = 1
+  scale = 1,
+  lineHeight = 1
 ): CellMetrics {
   ctx.font = `${sizePx}px ${family}`;
   // Ghostty measures every printable ASCII glyph: the widest advance is the
@@ -270,5 +299,5 @@ export function measureCellMetrics(
     underlinePosition: TYPICAL_UNDERLINE.position * sizePx,
     underlineThickness: TYPICAL_UNDERLINE.thickness * sizePx,
   };
-  return fitInk(calcMetrics(face), ink);
+  return fitInk(calcMetrics(face, lineHeight), ink);
 }

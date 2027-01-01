@@ -343,6 +343,120 @@ test('a runtime fontFamily change matches a terminal created with it', async ({ 
   ]);
 });
 
+// --- Line height ---------------------------------------------------------------------
+
+test('lineHeight scales the row height and keeps glyphs at the reported baseline', async ({
+  harness,
+}) => {
+  const { primary } = families(harness);
+  const oracles = new GlyphOracles(harness);
+  const dpr = harness.info.dpr;
+  const base: CreateOptions = {
+    cols: GLYPH_COLS,
+    rows: 3,
+    theme: THEME_A,
+    fontFamily: primary,
+    fontSize: 15,
+  };
+  const single = await harness.create(base);
+  await writeGlyphScene(single);
+  const singleMetrics = await single.cellMetrics();
+  const singleCapture = await single.capture();
+
+  const tall = await harness.create({ ...base, lineHeight: 1.5 });
+  await writeGlyphScene(tall);
+  const tallMetrics = await tall.cellMetrics();
+  const tallCapture = await tall.capture();
+
+  // Width is unchanged; the device-pixel row height grows by the multiplier
+  // (rounded to whole device pixels).
+  expect(tallMetrics.width, 'cell-width').toStrictEqual(singleMetrics.width);
+  expect(tallMetrics.height, 'cell-height-grows').toBeGreaterThan(singleMetrics.height);
+  const expectedDeviceHeight = singleMetrics.height * 1.5 * dpr;
+  expect(
+    Math.abs(tallMetrics.height * dpr - expectedDeviceHeight),
+    `device-cell-height-${singleMetrics.height}px-by-1.5`
+  ).toBeLessThanOrEqual(1);
+  // Half-leading: the glyph box moves down by half the extra rows.
+  const added = (tallMetrics.height - singleMetrics.height) * dpr;
+  expect(
+    Math.abs((tallMetrics.baseline - singleMetrics.baseline) * dpr - added / 2),
+    'baseline-half-leading'
+  ).toBeLessThanOrEqual(1);
+
+  // The canvas backing store follows the taller rows.
+  const rect = await tall.canvasRect();
+  expect(
+    { css: [rect.width, rect.height], device: [tallCapture.raw.width, tallCapture.raw.height] },
+    'canvas-size'
+  ).toStrictEqual({
+    css: [GLYPH_COLS * tallMetrics.width, 3 * tallMetrics.height],
+    device: [
+      Math.round(GLYPH_COLS * tallMetrics.width * dpr),
+      Math.round(3 * tallMetrics.height * dpr),
+    ],
+  });
+
+  // Every glyph is drawn at the shifted baseline inside its taller band, with
+  // no clipping, and the row renders differently from the single-spaced one.
+  expect(
+    await checkGlyphs(oracles, tallCapture, tallMetrics, dpr, glyphProbes(primary, 15)),
+    'tall-glyphs-match-oracle'
+  ).toStrictEqual([]);
+  expect(
+    await checkGlyphs(oracles, singleCapture, singleMetrics, dpr, glyphProbes(primary, 15)),
+    'single-glyphs-match-oracle'
+  ).toStrictEqual([]);
+  expect(tallCapture.raw.height, 'control-height-changed').not.toStrictEqual(
+    singleCapture.raw.height
+  );
+});
+
+test('a runtime lineHeight change matches a terminal created with it', async ({ harness }) => {
+  const { primary } = families(harness);
+  const base: CreateOptions = {
+    cols: GLYPH_COLS,
+    rows: 3,
+    theme: THEME_A,
+    fontFamily: primary,
+    fontSize: 15,
+  };
+  const live = await harness.create(base);
+  await writeGlyphScene(live);
+  const before = await live.capture();
+  await live.setOptions({ lineHeight: 1.5 });
+  await live.settle();
+  // Only the focused terminal draws a solid cursor (the fresh one takes focus).
+  await live.focus();
+  const actual = await live.capture();
+  const fresh = await harness.create({ ...base, lineHeight: 1.5 });
+  await writeGlyphScene(fresh);
+  const expected = await fresh.capture();
+  const liveMetrics = await live.cellMetrics();
+  const liveRect = await live.canvasRect();
+  const freshRect = await fresh.canvasRect();
+  expect(
+    {
+      metrics: liveMetrics,
+      css: [liveRect.width, liveRect.height],
+      device: [actual.raw.width, actual.raw.height],
+    },
+    'live-lineHeight-matches-fresh'
+  ).toStrictEqual({
+    metrics: await fresh.cellMetrics(),
+    css: [freshRect.width, freshRect.height],
+    device: [expected.raw.width, expected.raw.height],
+  });
+  await expectSameCells(
+    'lineHeight-cells-equal-fresh',
+    actual.image,
+    expected.image,
+    expected.grid
+  );
+  expect(actual.raw.height, 'control-height-changed').not.toStrictEqual(before.raw.height);
+  await fresh.dispose();
+});
+
 test.describe('at DPR 2', () => {
   // A font change resizes the canvas; its backing store must stay in device
   // pixels and equal a fresh terminal's (fractional DPR is covered by dpr.pw.ts).

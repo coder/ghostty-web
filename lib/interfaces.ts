@@ -39,6 +39,13 @@ export interface ITerminalOptions {
   scrollback?: number;
   fontSize?: number; // Default: 15
   fontFamily?: string; // Default: 'monospace'
+  /**
+   * Line height multiplier for terminal rows, matching xterm.js. The cell
+   * height scales by this factor and glyphs stay vertically centred in the
+   * taller line box. Values below 1 (or non-finite values) are rejected.
+   * Changes apply immediately. Default: 1.
+   */
+  lineHeight?: number;
   allowTransparency?: boolean;
 
   // Phase 1 additions
